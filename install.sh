@@ -7,7 +7,9 @@
 #   1. 检测这台机器的配置、硬盘和网速
 #   2. 只有密钥、没有密码时，给系统账号设一个登录密码
 #   3. 配置反重力 CLI（始终批准 / 选模型与思考档 / 工作中立即发送 / 底部实时额度栏）
-#   4–9. 还没写，先占着位置
+#   4. 清理本机 CLI 聊天记录（扫描 Claude / 反重力 / Grok / Codex 等，交互选择清理）
+#   5. 清理本机垃圾（系统与开发缓存 / 卸载残留 / 无用代码仓库备份等，交互选择清理）
+#   6–9. 还没写，先占着位置
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -1362,6 +1364,2819 @@ PY_UPDATE_SETTINGS
     return 0
 }
 
+# ==================== 4. 清理本机 CLI 聊天记录 ====================
+clean_cli_chats() {
+    local py_bin="" py_script="" rc=0 scan_only=0
+    local arg=""
+    for arg in "$@"; do
+        [ "$arg" = "--scan" ] && scan_only=1
+    done
+
+    if [ "$scan_only" -eq 0 ] && [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
+        say_err "清理 CLI 聊天记录需要交互选择要清理的项目，不能用管道运行。"
+        return 1
+    fi
+
+    ensure_python3 || return 1
+    py_bin="$(command -v python3)"
+
+    py_script="$(mktemp /tmp/fuwuqi_chat_clean.XXXXXX.py)" || {
+        say_err "创建临时脚本失败"
+        return 1
+    }
+    ERR_FILE="$py_script"
+
+    cat >"$py_script" <<'PY_CLEAN_CLI_CHATS'
+#!/usr/bin/env python3
+"""Scan and selectively clean local AI CLI chat/session histories."""
+
+import glob
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import unicodedata
+from pathlib import Path
+
+C_RED = "\033[0;31m"
+C_GREEN = "\033[0;32m"
+C_YELLOW = "\033[1;33m"
+C_BLUE = "\033[0;34m"
+C_CYAN = "\033[0;36m"
+C_BOLD = "\033[1m"
+C_DIM = "\033[2m"
+C_NC = "\033[0m"
+
+if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+    C_RED = C_GREEN = C_YELLOW = C_BLUE = C_CYAN = C_BOLD = C_DIM = C_NC = ""
+
+
+def fmt_size(num: int) -> str:
+    n = float(max(0, num))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(n)} B"
+            return f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} TB"
+
+
+def display_width(text: str) -> int:
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    w = 0
+    for ch in clean:
+        if unicodedata.combining(ch):
+            continue
+        w += 2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1
+    return w
+
+
+def pad_right(text: str, width: int) -> str:
+    pad = max(0, width - display_width(text))
+    return text + (" " * pad)
+
+
+def path_size_and_files(path: Path):
+    """Return (total_bytes, file_count) without following symlinks."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 0, 0
+    if not os.path.isdir(path) or os.path.islink(path):
+        return st.st_size, 1
+    total = 0
+    count = 0
+    stack = [str(path)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            total += entry.stat(follow_symlinks=False).st_size
+                            count += 1
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+                            count += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total, count
+
+
+def get_running_proc_names() -> set:
+    names = set()
+    my_pid = os.getpid()
+    parent_pid = os.getppid()
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            for entry in os.scandir(proc_root):
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                if pid in (my_pid, parent_pid):
+                    continue
+                try:
+                    raw = Path(entry.path, "cmdline").read_bytes()
+                    if not raw:
+                        continue
+                    parts = [p.decode("utf-8", "ignore") for p in raw.split(b"\x00") if p]
+                    if not parts:
+                        continue
+                    exe = os.path.basename(parts[0])
+                    if exe:
+                        names.add(exe.lower())
+                    # Node/Python wrapped CLIs (e.g. node /.../claude)
+                    if exe.lower() in ("node", "bun", "deno", "python", "python3", "uv", "npx") and len(parts) > 1:
+                        for arg in parts[1:4]:
+                            if arg.startswith("-"):
+                                continue
+                            b = os.path.basename(arg).lower()
+                            if b:
+                                names.add(b)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return names
+
+    # Fallback for macOS / non-procfs
+    try:
+        out = subprocess.check_output(
+            ["ps", "-eo", "pid,comm,args"], stderr=subprocess.DEVNULL, text=True, timeout=3
+        )
+        for line in out.splitlines()[1:]:
+            cols = line.strip().split(None, 2)
+            if len(cols) < 2 or not cols[0].isdigit():
+                continue
+            if int(cols[0]) in (my_pid, parent_pid):
+                continue
+            names.add(os.path.basename(cols[1]).lower())
+            if len(cols) > 2:
+                toks = cols[2].split()
+                for t in toks[:3]:
+                    if not t.startswith("-"):
+                        names.add(os.path.basename(t).lower())
+    except Exception:
+        pass
+    return names
+
+
+def discover_target_homes(custom_home: str = ""):
+    if custom_home:
+        p = Path(custom_home).expanduser().resolve()
+        if not p.is_dir():
+            return []
+        return [(p.name or "custom", p)]
+
+    homes = []
+    seen = set()
+
+    def add_home(user: str, path: Path):
+        try:
+            real = str(path.resolve())
+        except OSError:
+            return
+        if real in seen or not path.is_dir():
+            return
+        seen.add(real)
+        homes.append((user, path))
+
+    if os.geteuid() == 0:
+        add_home("root", Path("/root"))
+        try:
+            for pw in pwd.getpwall():
+                hd = Path(pw.pw_dir)
+                if not hd.is_dir():
+                    continue
+                if hd.parent in (Path("/home"), Path("/Users")):
+                    add_home(pw.pw_name, hd)
+        except Exception:
+            pass
+        for base in (Path("/home"), Path("/Users")):
+            if base.is_dir():
+                try:
+                    for entry in os.scandir(base):
+                        if entry.is_dir(follow_symlinks=False):
+                            add_home(entry.name, Path(entry.path))
+                except OSError:
+                    pass
+    else:
+        try:
+            uname = pwd.getpwuid(os.geteuid()).pw_name
+        except Exception:
+            uname = os.environ.get("USER") or "user"
+        add_home(uname, Path.home())
+
+    return homes
+
+
+# Known AI CLI specifications.
+# Target action types:
+#   ("dir_contents", rel)           -> remove all children inside dir (keep dir)
+#   ("file", rel)                   -> remove exact file or symlink
+#   ("glob", rel_pattern)           -> remove matched files/dirs
+#   ("glob_dir_contents", pattern)  -> remove children of each matched dir
+#   ("json_reset_list", rel)        -> reset non-empty json file to "[]\n"
+#   ("symlink_in", rel, prefix_rel) -> remove symlink if target starts with prefix_rel
+KNOWN_CLIS = [
+    {
+        "id": "claude",
+        "name": "Claude Code (claude)",
+        "base_dirs": [".claude"],
+        "procs": {"claude"},
+        "targets": [
+            ("dir_contents", ".claude/projects"),
+            ("file", ".claude/history.jsonl"),
+            ("dir_contents", ".claude/sessions"),
+            ("dir_contents", ".claude/todos"),
+            ("dir_contents", ".claude/tasks"),
+            ("dir_contents", ".claude/file-history"),
+            ("dir_contents", ".claude/session-env"),
+            ("dir_contents", ".claude/shell-snapshots"),
+            ("dir_contents", ".claude/paste-cache"),
+            ("dir_contents", ".claude/debug"),
+            ("dir_contents", ".claude/transcripts"),
+            ("dir_contents", ".claude/session-memory"),
+        ],
+        "session_globs": [".claude/projects/*/*.jsonl", ".claude/sessions/*"],
+        "preserve": "保留 settings.json / 登录凭据 / CLAUDE.md / plugins / skills / hooks",
+    },
+    {
+        "id": "antigravity",
+        "name": "反重力 CLI (Antigravity / agy)",
+        "base_dirs": [".gemini/antigravity-cli"],
+        "procs": {"agy", "antigravity"},
+        "targets": [
+            ("dir_contents", ".gemini/antigravity-cli/conversations"),
+            ("dir_contents", ".gemini/antigravity-cli/brain"),
+            ("dir_contents", ".gemini/antigravity-cli/annotations"),
+            ("file", ".gemini/antigravity-cli/history.jsonl"),
+            ("file", ".gemini/antigravity-cli/conversation_summaries.db"),
+            ("file", ".gemini/antigravity-cli/conversation_summaries.db-wal"),
+            ("file", ".gemini/antigravity-cli/conversation_summaries.db-shm"),
+            ("file", ".gemini/antigravity-cli/jetbox_summaries_proto.pb"),
+            ("dir_contents", ".gemini/antigravity-cli/implicit"),
+            ("dir_contents", ".gemini/antigravity-cli/log"),
+            ("symlink_in", ".gemini/antigravity-cli/cli.log", "log/"),
+            ("dir_contents", ".gemini/antigravity-cli/crashes"),
+            ("file", ".gemini/antigravity-cli/cache/conversation_metadata.json"),
+            ("file", ".gemini/antigravity-cli/cache/last_conversations.json"),
+        ],
+        "session_globs": [".gemini/antigravity-cli/conversations/*.db", ".gemini/antigravity-cli/conversations/*.pb"],
+        "preserve": "保留 OAuth 登录令牌 / settings.json / 额度状态栏 / builtin 技能",
+    },
+    {
+        "id": "grok",
+        "name": "Grok CLI (grok)",
+        "base_dirs": [".grok"],
+        "procs": {"grok"},
+        "targets": [
+            ("dir_contents", ".grok/sessions"),
+            ("dir_contents", ".grok/process-records"),
+            ("dir_contents", ".grok/memtrace"),
+            ("dir_contents", ".grok/logs"),
+            ("file", ".grok/history.jsonl"),
+            ("glob", ".grok/chat_history*"),
+            ("json_reset_list", ".grok/active_sessions.json"),
+        ],
+        "session_globs": [".grok/sessions/*/*"],
+        "preserve": "保留 auth.json / config.toml / bin / installed-plugins",
+    },
+    {
+        "id": "codex",
+        "name": "Codex CLI (OpenAI / codex)",
+        "base_dirs": [".codex"],
+        "procs": {"codex"},
+        "targets": [
+            ("dir_contents", ".codex/sessions"),
+            ("dir_contents", ".codex/archived_sessions"),
+            ("file", ".codex/history.jsonl"),
+            ("dir_contents", ".codex/shell_snapshots"),
+            ("dir_contents", ".codex/log"),
+            ("dir_contents", ".codex/conversations"),
+        ],
+        "session_globs": [".codex/sessions/*/*/*/*.jsonl", ".codex/sessions/*.jsonl", ".codex/archived_sessions/*"],
+        "preserve": "保留 auth.json / config.toml / AGENTS.md / skills",
+    },
+    {
+        "id": "gemini",
+        "name": "Gemini CLI (gemini)",
+        "base_dirs": [".gemini"],
+        "procs": {"gemini"},
+        "targets": [
+            ("dir_contents", ".gemini/tmp"),
+            ("dir_contents", ".gemini/history"),
+            ("dir_contents", ".gemini/chats"),
+            ("file", ".gemini/history.jsonl"),
+        ],
+        "session_globs": [".gemini/tmp/*/chats/*.json", ".gemini/chats/*"],
+        "preserve": "保留 oauth_creds.json / settings.json / GEMINI.md / 反重力目录",
+    },
+    {
+        "id": "qwen",
+        "name": "Qwen Code (qwen)",
+        "base_dirs": [".qwen"],
+        "procs": {"qwen"},
+        "targets": [
+            ("dir_contents", ".qwen/tmp"),
+            ("dir_contents", ".qwen/projects"),
+            ("dir_contents", ".qwen/history"),
+            ("file", ".qwen/history.jsonl"),
+            ("dir_contents", ".qwen/chats"),
+            ("dir_contents", ".qwen/debug"),
+        ],
+        "session_globs": [".qwen/tmp/*/chats/*.json", ".qwen/projects/*/*.jsonl"],
+        "preserve": "保留 oauth_creds.json / settings.json / QWEN.md",
+    },
+    {
+        "id": "opencode",
+        "name": "OpenCode (opencode)",
+        "base_dirs": [".local/share/opencode", ".opencode"],
+        "procs": {"opencode"},
+        "targets": [
+            ("dir_contents", ".local/share/opencode/storage/session"),
+            ("dir_contents", ".local/share/opencode/storage/message"),
+            ("dir_contents", ".local/share/opencode/storage/part"),
+            ("dir_contents", ".local/share/opencode/storage/session_diff"),
+            ("dir_contents", ".local/share/opencode/storage/todo"),
+            ("file", ".local/share/opencode/opencode.db"),
+            ("file", ".local/share/opencode/opencode.db-wal"),
+            ("file", ".local/share/opencode/opencode.db-shm"),
+            ("dir_contents", ".local/share/opencode/log"),
+            ("dir_contents", ".local/share/opencode/snapshot"),
+            ("file", ".local/state/opencode/prompt-history.jsonl"),
+            ("dir_contents", ".opencode/sessions"),
+            ("glob", ".opencode/history*"),
+        ],
+        "session_globs": [".local/share/opencode/storage/session/*/*", ".local/share/opencode/opencode.db"],
+        "preserve": "保留 auth.json 与 ~/.config/opencode 配置",
+    },
+    {
+        "id": "cursor",
+        "name": "Cursor CLI / Agent (cursor-agent)",
+        "base_dirs": [".cursor"],
+        "procs": {"cursor-agent", "agent"},
+        "targets": [
+            ("dir_contents", ".cursor/chats"),
+            ("dir_contents", ".cursor/agent-transcripts"),
+            ("glob_dir_contents", ".cursor/projects/*/agent-transcripts"),
+            ("glob", ".cursor/cli-history*"),
+        ],
+        "session_globs": [".cursor/chats/*", ".cursor/agent-transcripts/*"],
+        "preserve": "保留 cli-config.json / mcp.json / extensions",
+    },
+    {
+        "id": "aider",
+        "name": "Aider (aider)",
+        "base_dirs": [],
+        "procs": {"aider"},
+        "targets": [
+            ("file", ".aider.chat.history.md"),
+            ("file", ".aider.input.history"),
+            ("file", ".aider.llm.history"),
+        ],
+        "aider_workspace_scan": True,
+        "session_globs": [],
+        "preserve": "保留 .aider.conf.yml / .aider.model.settings.yml / API Key",
+    },
+    {
+        "id": "kimi",
+        "name": "Kimi CLI (kimi)",
+        "base_dirs": [".kimi"],
+        "procs": {"kimi"},
+        "targets": [
+            ("dir_contents", ".kimi/sessions"),
+            ("glob", ".kimi/history*"),
+            ("dir_contents", ".kimi/logs"),
+        ],
+        "session_globs": [".kimi/sessions/*"],
+        "preserve": "保留 config.toml / 登录凭据",
+    },
+    {
+        "id": "copilot",
+        "name": "GitHub Copilot CLI (copilot)",
+        "base_dirs": [".copilot"],
+        "procs": {"copilot"},
+        "targets": [
+            ("dir_contents", ".copilot/session-state"),
+            ("glob", ".copilot/history*"),
+            ("dir_contents", ".copilot/logs"),
+        ],
+        "session_globs": [".copilot/session-state/*"],
+        "preserve": "保留 config.json / mcp-config.json",
+    },
+    {
+        "id": "goose",
+        "name": "Goose CLI (goose)",
+        "base_dirs": [".local/share/goose"],
+        "procs": {"goose"},
+        "targets": [
+            ("dir_contents", ".local/share/goose/sessions"),
+            ("dir_contents", ".local/share/goose/logs"),
+        ],
+        "session_globs": [".local/share/goose/sessions/*"],
+        "preserve": "保留 ~/.config/goose 配置",
+    },
+    {
+        "id": "amp",
+        "name": "Amp CLI (amp)",
+        "base_dirs": [".local/share/amp", ".amp"],
+        "procs": {"amp"},
+        "targets": [
+            ("dir_contents", ".local/share/amp/threads"),
+            ("dir_contents", ".local/share/amp/file-changes"),
+            ("glob", ".local/share/amp/history*"),
+            ("dir_contents", ".amp/threads"),
+            ("dir_contents", ".amp/sessions"),
+        ],
+        "session_globs": [".local/share/amp/threads/*"],
+        "preserve": "保留 secrets.json / settings.json",
+    },
+    {
+        "id": "droid",
+        "name": "Factory Droid CLI (droid)",
+        "base_dirs": [".factory"],
+        "procs": {"droid"},
+        "targets": [
+            ("dir_contents", ".factory/sessions"),
+            ("glob", ".factory/history*"),
+            ("dir_contents", ".factory/logs"),
+        ],
+        "session_globs": [".factory/sessions/*"],
+        "preserve": "保留 settings.json / 登录信息",
+    },
+    {
+        "id": "cline",
+        "name": "Cline CLI (cline)",
+        "base_dirs": [".cline"],
+        "procs": {"cline"},
+        "targets": [
+            ("dir_contents", ".cline/data/tasks"),
+            ("dir_contents", ".cline/sessions"),
+            ("glob", ".cline/history*"),
+        ],
+        "session_globs": [".cline/data/tasks/*", ".cline/sessions/*"],
+        "preserve": "保留全局配置与凭据",
+    },
+    {
+        "id": "continue",
+        "name": "Continue CLI (cn)",
+        "base_dirs": [".continue"],
+        "procs": {"cn"},
+        "targets": [
+            ("dir_contents", ".continue/sessions"),
+        ],
+        "session_globs": [".continue/sessions/*"],
+        "preserve": "保留 config.yaml / config.json",
+    },
+    {
+        "id": "pi",
+        "name": "Pi CLI (pi)",
+        "base_dirs": [".pi"],
+        "procs": {"pi"},
+        "targets": [
+            ("dir_contents", ".pi/agent/sessions"),
+            ("dir_contents", ".pi/sessions"),
+        ],
+        "session_globs": [".pi/agent/sessions/*", ".pi/sessions/*"],
+        "preserve": "保留 agent/auth.json 与 settings.json",
+    },
+    {
+        "id": "openclaw",
+        "name": "OpenClaw / Clawdbot (openclaw)",
+        "base_dirs": [".openclaw"],
+        "procs": {"openclaw", "clawdbot"},
+        "targets": [
+            ("dir_contents", ".openclaw/sessions"),
+            ("glob_dir_contents", ".openclaw/agents/*/sessions"),
+        ],
+        "session_globs": [".openclaw/sessions/*", ".openclaw/agents/*/sessions/*"],
+        "preserve": "保留配置文件与凭据",
+    },
+    {
+        "id": "aichat",
+        "name": "AIChat (aichat)",
+        "base_dirs": [".config/aichat"],
+        "procs": {"aichat"},
+        "targets": [
+            ("dir_contents", ".config/aichat/sessions"),
+            ("file", ".config/aichat/messages.md"),
+        ],
+        "session_globs": [".config/aichat/sessions/*"],
+        "preserve": "保留 config.yaml / roles",
+    },
+    {
+        "id": "sgpt",
+        "name": "Shell-GPT (sgpt)",
+        "base_dirs": [".config/shell_gpt"],
+        "procs": {"sgpt"},
+        "targets": [
+            ("dir_contents", ".config/shell_gpt/chat_cache"),
+        ],
+        "session_globs": [".config/shell_gpt/chat_cache/*"],
+        "preserve": "保留 .sgptrc 配置与 API Key",
+    },
+    {
+        "id": "llm",
+        "name": "LLM CLI (llm)",
+        "base_dirs": [".config/io.datasette.llm"],
+        "procs": {"llm"},
+        "targets": [
+            ("file", ".config/io.datasette.llm/logs.db"),
+            ("file", ".config/io.datasette.llm/logs.db-wal"),
+            ("file", ".config/io.datasette.llm/logs.db-shm"),
+        ],
+        "session_globs": [".config/io.datasette.llm/logs.db"],
+        "preserve": "保留 keys.json / templates / plugins",
+    },
+    {
+        "id": "mods",
+        "name": "Mods CLI (mods)",
+        "base_dirs": [".local/share/mods"],
+        "procs": {"mods"},
+        "targets": [
+            ("dir_contents", ".local/share/mods/conversations"),
+        ],
+        "session_globs": [".local/share/mods/conversations/*"],
+        "preserve": "保留 ~/.config/mods 配置",
+    },
+    {
+        "id": "augment",
+        "name": "Augment CLI (auggie)",
+        "base_dirs": [".augment"],
+        "procs": {"auggie"},
+        "targets": [
+            ("dir_contents", ".augment/sessions"),
+            ("glob", ".augment/history*"),
+            ("dir_contents", ".augment/logs"),
+        ],
+        "session_globs": [".augment/sessions/*"],
+        "preserve": "保留 settings.json / 登录信息",
+    },
+    {
+        "id": "kiro",
+        "name": "Kiro CLI (kiro)",
+        "base_dirs": [".kiro"],
+        "procs": {"kiro", "kiro-cli"},
+        "targets": [
+            ("dir_contents", ".kiro/sessions"),
+            ("glob", ".kiro/history*"),
+            ("dir_contents", ".kiro/logs"),
+        ],
+        "session_globs": [".kiro/sessions/*"],
+        "preserve": "保留 settings / 登录信息",
+    },
+    {
+        "id": "amazonq",
+        "name": "Amazon Q CLI (q)",
+        "base_dirs": [".local/share/amazon-q"],
+        "procs": {"q", "qterm"},
+        "targets": [
+            ("glob", ".local/share/amazon-q/history*"),
+            ("dir_contents", ".local/share/amazon-q/conversations"),
+            ("dir_contents", ".local/share/amazon-q/logs"),
+        ],
+        "session_globs": [".local/share/amazon-q/conversations/*"],
+        "preserve": "保留账号登录与配置",
+    },
+    {
+        "id": "vibe",
+        "name": "Mistral Vibe CLI (vibe)",
+        "base_dirs": [".vibe"],
+        "procs": {"vibe"},
+        "targets": [
+            ("dir_contents", ".vibe/logs/session"),
+            ("dir_contents", ".vibe/sessions"),
+            ("glob", ".vibe/history*"),
+        ],
+        "session_globs": [".vibe/logs/session/*", ".vibe/sessions/*"],
+        "preserve": "保留 config.toml / .env",
+    },
+]
+
+AUTO_DISCOVER_SKIP = {
+    ".ssh", ".gnupg", ".cache", ".local", ".config", ".npm", ".yarn", ".pnpm-store",
+    ".cargo", ".rustup", ".nvm", ".pyenv", ".rbenv", ".go", ".m2", ".gradle",
+    ".docker", ".kube", ".aws", ".azure", ".gcloud", ".vim", ".nvim", ".tmux",
+    ".mozilla", ".chrome", ".chromium", ".vscode", ".vscode-server", ".jetbrains",
+    ".oh-my-zsh", ".zinit", ".bash", ".fish", ".pki", ".dbus", ".gvfs", ".snap",
+    ".bun", ".deno", ".composer", ".gem", ".bundle", ".conda", ".miniconda3",
+    ".anaconda3", ".ipython", ".jupyter", ".matplotlib", ".keras", ".torch",
+    ".huggingface", ".ollama", ".mysql", ".psql", ".redis", ".mongodb",
+    "fish", "git", "gh", "htop", "procps", "pulse", "systemd", "dbus", "dconf",
+    "gtk-2.0", "gtk-3.0", "gtk-4.0", "fontconfig", "pip", "uv", "pnpm", "yarn",
+    "Trash", "applications", "icons", "fonts", "mime", "keyrings", "gvfs-metadata",
+    "nano", "less", "mc", "Code", "google-chrome", "chromium", "BraveSoftware",
+    "obsidian", "Slack", "discord", "TelegramDesktop", "antigravity", "antigravity-cli",
+    "go", "virtualenv", "node-gyp", "playwright", "puppeteer", "heroku", "vercel",
+    "netlify", "wrangler", "supabase", "firebase", "terraform", "ansible", "helm",
+    "minikube", "vagrant", "VirtualBox", "nvim", "vim", "tmux", "zsh", "bash",
+    "tmux-resurrect", "ranger", "mc", "btop", "lazygit", "bat", "ripgrep",
+}
+
+AI_CONFIG_MARKERS = {
+    "config.toml", "config.json", "config.yaml", "config.yml",
+    "settings.json", "auth.json", "credentials.json", ".credentials.json",
+    "models_cache.json", "history.jsonl", "mcp.json", "keys.json",
+}
+
+
+def scan_aider_project_files(home: Path):
+    found = []
+    skip_dirs = {
+        ".git", "node_modules", ".cache", ".local", ".config", ".venv", "venv",
+        ".cargo", ".rustup", ".npm", ".nvm", ".pyenv", ".conda", "snap", "go",
+        ".gemini", ".claude", ".grok", ".codex",
+    }
+    target_names = {".aider.chat.history.md", ".aider.input.history", ".aider.llm.history"}
+    stack = [(home, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > 3:
+            continue
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    name = entry.name
+                    if depth == 0 and name in target_names:
+                        continue  # Already covered by home-level targets
+                    if name in target_names and not entry.is_dir(follow_symlinks=False):
+                        found.append(Path(entry.path))
+                    elif entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
+                        if name in skip_dirs or (depth > 0 and name.startswith(".")):
+                            continue
+                        if depth < 3:
+                            stack.append((Path(entry.path), depth + 1))
+        except OSError:
+            pass
+    return found
+
+
+def resolve_spec_actions(home: Path, spec: dict):
+    """Return list of concrete action dicts: {op, path, size, files, display_rel}."""
+    actions = []
+    seen_paths = set()
+
+    def add_action(op: str, path: Path, size: int, files: int):
+        rp = str(path)
+        if rp in seen_paths or (size == 0 and files == 0):
+            return
+        seen_paths.add(rp)
+        try:
+            rel = str(path.relative_to(home))
+        except ValueError:
+            rel = str(path)
+        actions.append({
+            "op": op,
+            "path": path,
+            "size": size,
+            "files": files,
+            "rel": rel,
+        })
+
+    for tgt in spec.get("targets", []):
+        op = tgt[0]
+        if op == "dir_contents":
+            p = home / tgt[1]
+            if p.is_dir() and not p.is_symlink():
+                sz, cnt = path_size_and_files(p)
+                if cnt > 0:
+                    add_action("dir_contents", p, sz, cnt)
+        elif op == "file":
+            p = home / tgt[1]
+            if p.exists() or p.is_symlink():
+                sz, cnt = path_size_and_files(p)
+                add_action("file", p, sz, cnt)
+        elif op == "glob":
+            for m in sorted(glob.glob(str(home / tgt[1]))):
+                p = Path(m)
+                if p.exists() or p.is_symlink():
+                    sz, cnt = path_size_and_files(p)
+                    if cnt > 0:
+                        add_action("remove", p, sz, cnt)
+        elif op == "glob_dir_contents":
+            for m in sorted(glob.glob(str(home / tgt[1]))):
+                p = Path(m)
+                if p.is_dir() and not p.is_symlink():
+                    sz, cnt = path_size_and_files(p)
+                    if cnt > 0:
+                        add_action("dir_contents", p, sz, cnt)
+        elif op == "json_reset_list":
+            p = home / tgt[1]
+            if p.is_file() and not p.is_symlink():
+                try:
+                    raw = p.read_text(encoding="utf-8", errors="ignore").strip()
+                    if raw and raw not in ("[]", "{}"):
+                        sz = os.lstat(p).st_size
+                        add_action("json_reset_list", p, sz, 1)
+                except OSError:
+                    pass
+        elif op == "symlink_in":
+            p = home / tgt[1]
+            prefix = tgt[2]
+            if p.is_symlink():
+                try:
+                    target_str = os.readlink(p)
+                    if target_str.startswith(prefix) or f"/{prefix}" in target_str:
+                        add_action("file", p, 0, 1)
+                except OSError:
+                    pass
+
+    if spec.get("aider_workspace_scan"):
+        for fp in scan_aider_project_files(home):
+            sz, cnt = path_size_and_files(fp)
+            if cnt > 0:
+                add_action("file", fp, sz, cnt)
+
+    # Also check /tmp/chat_cache for Shell-GPT if owned by this user
+    if spec["id"] == "sgpt":
+        tmp_cache = Path("/tmp/chat_cache")
+        if tmp_cache.is_dir() and not tmp_cache.is_symlink():
+            try:
+                home_uid = os.lstat(home).st_uid
+                if os.lstat(tmp_cache).st_uid == home_uid:
+                    sz, cnt = path_size_and_files(tmp_cache)
+                    if cnt > 0:
+                        add_action("dir_contents", tmp_cache, sz, cnt)
+            except OSError:
+                pass
+
+    return actions
+
+
+def count_sessions(home: Path, spec: dict) -> int:
+    seen = set()
+    for pat in spec.get("session_globs", []):
+        for m in glob.glob(str(home / pat)):
+            p = Path(m)
+            if p.name.endswith(("-wal", "-shm")):
+                continue
+            seen.add(m)
+    return len(seen)
+
+
+def auto_discover_unknown_clis(home: Path, known_roots: set):
+    discovered = []
+    scan_bases = [
+        (home, True),
+        (home / ".config", False),
+        (home / ".local" / "share", False),
+    ]
+    for base, only_dot in scan_bases:
+        if not base.is_dir() or base.is_symlink():
+            continue
+        try:
+            entries = list(os.scandir(base))
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir(follow_symlinks=False) or entry.is_symlink():
+                continue
+            name = entry.name
+            if only_dot and not name.startswith("."):
+                continue
+            if name in AUTO_DISCOVER_SKIP:
+                continue
+            cand = Path(entry.path)
+            try:
+                real = str(cand.resolve())
+            except OSError:
+                continue
+            if real in known_roots:
+                continue
+            # Also skip if it's an ancestor of a known root (e.g. .gemini)
+            if any(kr.startswith(real + os.sep) for kr in known_roots):
+                continue
+
+            try:
+                child_names = {c.name for c in os.scandir(cand)}
+            except OSError:
+                continue
+
+            has_ai_marker = bool(child_names & AI_CONFIG_MARKERS)
+            actions = []
+            for cname in sorted(child_names):
+                cpath = cand / cname
+                low = cname.lower()
+                if low in ("conversations", "chats", "transcripts") and cpath.is_dir() and not cpath.is_symlink():
+                    sz, cnt = path_size_and_files(cpath)
+                    if cnt > 0:
+                        actions.append({
+                            "op": "dir_contents",
+                            "path": cpath,
+                            "size": sz,
+                            "files": cnt,
+                            "rel": str(cpath.relative_to(home)),
+                        })
+                elif low == "sessions" and cpath.is_dir() and not cpath.is_symlink():
+                    # Require AI marker or jsonl files inside sessions to avoid tmux/vim false positives
+                    has_jsonl = any(glob.glob(str(cpath / "*.jsonl"))) or any(glob.glob(str(cpath / "*" / "*.jsonl")))
+                    if has_ai_marker or has_jsonl:
+                        sz, cnt = path_size_and_files(cpath)
+                        if cnt > 0:
+                            actions.append({
+                                "op": "dir_contents",
+                                "path": cpath,
+                                "size": sz,
+                                "files": cnt,
+                                "rel": str(cpath.relative_to(home)),
+                            })
+                elif (low.startswith("chat_history") or low.startswith("chat-history")) and cpath.is_file() and not cpath.is_symlink():
+                    sz, cnt = path_size_and_files(cpath)
+                    if cnt > 0:
+                        actions.append({
+                            "op": "file",
+                            "path": cpath,
+                            "size": sz,
+                            "files": cnt,
+                            "rel": str(cpath.relative_to(home)),
+                        })
+
+            if actions:
+                clean_label = name.lstrip(".")
+                discovered.append({
+                    "id": f"auto_{clean_label}",
+                    "name": f"[自动发现] {clean_label}",
+                    "procs": {clean_label.lower()},
+                    "actions": actions,
+                    "sessions": 0,
+                    "preserve": "仅清理发现的会话/聊天目录，保留该目录下其他配置文件",
+                })
+    return discovered
+
+
+def scan_all_clis(homes):
+    running_procs = get_running_proc_names()
+    items = []
+    for user, home in homes:
+        known_roots = set()
+        for spec in KNOWN_CLIS:
+            for bd in spec.get("base_dirs", []):
+                p = home / bd
+                if p.exists():
+                    try:
+                        known_roots.add(str(p.resolve()))
+                    except OSError:
+                        pass
+            actions = resolve_spec_actions(home, spec)
+            if not actions:
+                continue
+            total_size = sum(a["size"] for a in actions)
+            total_files = sum(a["files"] for a in actions)
+            if total_files == 0:
+                continue
+            sessions = count_sessions(home, spec)
+            is_running = bool(spec.get("procs", set()) & running_procs)
+            items.append({
+                "id": spec["id"],
+                "name": spec["name"],
+                "user": user,
+                "home": home,
+                "actions": actions,
+                "size": total_size,
+                "files": total_files,
+                "sessions": sessions,
+                "running": is_running,
+                "preserve": spec["preserve"],
+            })
+
+        for auto_item in auto_discover_unknown_clis(home, known_roots):
+            total_size = sum(a["size"] for a in auto_item["actions"])
+            total_files = sum(a["files"] for a in auto_item["actions"])
+            is_running = bool(auto_item["procs"] & running_procs)
+            items.append({
+                "id": auto_item["id"],
+                "name": auto_item["name"],
+                "user": user,
+                "home": home,
+                "actions": auto_item["actions"],
+                "size": total_size,
+                "files": total_files,
+                "sessions": 0,
+                "running": is_running,
+                "preserve": auto_item["preserve"],
+            })
+
+    items.sort(key=lambda x: x["size"], reverse=True)
+    return items
+
+
+def parse_selection(raw: str, max_n: int):
+    raw = raw.strip().lower()
+    if not raw or raw in ("0", "q", "quit", "exit"):
+        return ("cancel", [])
+    if raw in ("a", "all"):
+        return ("select", list(range(1, max_n + 1)))
+    if raw.startswith("d ") or raw.startswith("detail "):
+        parts = raw.split(None, 1)
+        if len(parts) == 2 and parts[1].strip().isdigit():
+            idx = int(parts[1].strip())
+            if 1 <= idx <= max_n:
+                return ("detail", [idx])
+        return ("error", "查看明细请输入：d <编号>（例如 d 1）")
+
+    chosen = []
+    seen = set()
+    tokens = re.split(r"[\s,，]+", raw)
+    for tok in tokens:
+        if not tok:
+            continue
+        if "-" in tok:
+            m = re.match(r"^(\d+)-(\d+)$", tok)
+            if not m:
+                return ("error", f"无法识别的区间：{tok}")
+            a, b = int(m.group(1)), int(m.group(2))
+            if a < 1 or b > max_n or a > b:
+                return ("error", f"编号超出范围：{tok}（有效范围 1-{max_n}）")
+            for i in range(a, b + 1):
+                if i not in seen:
+                    seen.add(i)
+                    chosen.append(i)
+        elif tok.isdigit():
+            i = int(tok)
+            if i < 1 or i > max_n:
+                return ("error", f"编号超出范围：{i}（有效范围 1-{max_n}）")
+            if i not in seen:
+                seen.add(i)
+                chosen.append(i)
+        else:
+            return ("error", f"无法识别的输入：{tok}")
+    if not chosen:
+        return ("cancel", [])
+    return ("select", chosen)
+
+
+def show_detail(item: dict):
+    print("")
+    print(f"{C_BOLD}--- 明细：{item['name']}（用户：{item['user']}）---{C_NC}")
+    print(f"说明：{item['preserve']}")
+    rows = []
+    for act in item["actions"]:
+        p = act["path"]
+        if act["op"] == "dir_contents" and p.is_dir():
+            try:
+                for child in os.scandir(p):
+                    cp = Path(child.path)
+                    sz, cnt = path_size_and_files(cp)
+                    rows.append((sz, str(cp), f"目录 ({cnt} 个文件)" if child.is_dir(follow_symlinks=False) else "文件"))
+            except OSError:
+                rows.append((act["size"], str(p), "目录"))
+        else:
+            tag = "重置为 []" if act["op"] == "json_reset_list" else "文件"
+            rows.append((act["size"], str(p), tag))
+    rows.sort(key=lambda r: r[0], reverse=True)
+    for sz, pstr, kind in rows[:40]:
+        print(f"  {fmt_size(sz):>10}  [{kind}]  {pstr}")
+    if len(rows) > 40:
+        print(f"  … 其余 {len(rows) - 40} 项已省略（共 {len(rows)} 项）")
+    print("")
+
+
+def safe_delete_path(path: Path) -> bool:
+    real_check = str(path)
+    if real_check in ("/", "/root", "/home", "/etc", "/var", "/usr", "/tmp", "/var/tmp"):
+        return False
+    try:
+        if path.is_symlink() or not path.is_dir():
+            os.unlink(path)
+        else:
+            shutil.rmtree(path)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def execute_clean_item(item: dict):
+    freed = 0
+    removed_files = 0
+    errors = []
+
+    for act in item["actions"]:
+        op = act["op"]
+        p = act["path"]
+        if op == "dir_contents":
+            if not p.is_dir() or p.is_symlink():
+                continue
+            try:
+                entries = list(os.scandir(p))
+            except OSError as e:
+                errors.append(f"{p}: {e}")
+                continue
+            for entry in entries:
+                cp = Path(entry.path)
+                sz, cnt = path_size_and_files(cp)
+                if safe_delete_path(cp):
+                    freed += sz
+                    removed_files += cnt
+                else:
+                    errors.append(f"删除失败: {cp}")
+        elif op in ("file", "remove"):
+            sz, cnt = path_size_and_files(p)
+            if safe_delete_path(p):
+                freed += sz
+                removed_files += cnt
+            else:
+                errors.append(f"删除失败: {p}")
+        elif op == "json_reset_list":
+            if p.is_file() and not p.is_symlink():
+                try:
+                    st = os.lstat(p)
+                    old_sz = st.st_size
+                    p.write_text("[]\n", encoding="utf-8")
+                    try:
+                        os.chown(p, st.st_uid, st.st_gid)
+                    except OSError:
+                        pass
+                    freed += max(0, old_sz - 3)
+                    removed_files += 1
+                except OSError as e:
+                    errors.append(f"重置失败 {p}: {e}")
+
+    return freed, removed_files, errors
+
+
+def print_table(items, multi_user: bool):
+    print("")
+    print(f"{C_BOLD}========== 本机 CLI 聊天记录扫描结果 =========={C_NC}")
+    total_size = sum(x["size"] for x in items)
+    for idx, item in enumerate(items, 1):
+        user_tag = f" ({item['user']})" if multi_user else ""
+        run_tag = f" {C_YELLOW}[运行中]{C_NC}" if item["running"] else ""
+        sess_part = f"{item['sessions']} 个会话, " if item["sessions"] > 0 else ""
+        title = f"{item['name']}{user_tag}"
+        print(
+            f"  {C_CYAN}[{idx:2d}]{C_NC} {pad_right(title, 38)} "
+            f"{C_BOLD}{fmt_size(item['size']):>10}{C_NC}  "
+            f"({sess_part}{item['files']} 个文件){run_tag}"
+        )
+        rels = [a["rel"] for a in item["actions"]]
+        preview = ", ".join(rels[:4]) + (f" 等共 {len(rels)} 处" if len(rels) > 4 else "")
+        print(f"       {C_DIM}清理目标: {preview}{C_NC}")
+    print("-----------------------------------------------")
+    print(f"共检测到 {len(items)} 个 CLI 存在聊天记录，预计可释放：{C_BOLD}{fmt_size(total_size)}{C_NC}")
+    print(f"{C_DIM}安全说明：仅清理聊天/会话记录与会话日志，自动保留登录凭据、API Key、配置与插件。{C_NC}")
+
+
+def main():
+    scan_only = False
+    custom_home = ""
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        if args[i] == "--scan":
+            scan_only = True
+        elif args[i] == "--home" and i + 1 < len(args):
+            custom_home = args[i + 1]
+            i += 1
+        i += 1
+
+    homes = discover_target_homes(custom_home)
+    if not homes:
+        print(f"{C_RED}✗ 未找到可扫描的用户目录。{C_NC}", file=sys.stderr)
+        return 1
+
+    scope_desc = ", ".join(f"{u}({h})" for u, h in homes)
+    print(f"{C_BLUE}正在扫描本机 CLI 聊天记录…（范围：{scope_desc}）{C_NC}")
+    items = scan_all_clis(homes)
+
+    if not items:
+        print(f"{C_GREEN}✓ 未检测到任何可清理的 CLI 聊天记录，非常干净！{C_NC}")
+        return 0
+
+    multi_user = len({x["user"] for x in items}) > 1
+    print_table(items, multi_user)
+
+    if scan_only:
+        return 0
+
+    while True:
+        print("")
+        print("操作说明：输入编号选择清理（支持多选，如 1、1 3、1,2、1-3），输入 a 全选，d <编号> 查看明细，0 或回车取消")
+        try:
+            raw = input("请选择要清理的 CLI 聊天记录: ")
+        except EOFError:
+            print("已取消。")
+            return 0
+
+        kind, payload = parse_selection(raw, len(items))
+        if kind == "cancel":
+            print(f"{C_BLUE}未执行清理，已返回。{C_NC}")
+            return 0
+        if kind == "error":
+            print(f"{C_RED}✗ {payload}{C_NC}")
+            continue
+        if kind == "detail":
+            show_detail(items[payload[0] - 1])
+            continue
+
+        selected = [items[i - 1] for i in payload]
+        sel_size = sum(x["size"] for x in selected)
+        print("")
+        print(f"{C_BOLD}即将清理以下 {len(selected)} 项 CLI 聊天记录（预计释放 {fmt_size(sel_size)}）：{C_NC}")
+        running_selected = []
+        for it in selected:
+            utag = f" ({it['user']})" if multi_user else ""
+            print(f"  - {it['name']}{utag}：{fmt_size(it['size'])}（{it['preserve']}）")
+            if it["running"]:
+                running_selected.append(it["name"])
+        if running_selected:
+            print(
+                f"{C_YELLOW}⚠ 检测到正在运行的 CLI：{', '.join(running_selected)}。"
+                f"清理运行中 CLI 的记录可能导致当前会话异常，建议先退出该 CLI。{C_NC}"
+            )
+        try:
+            confirm = input("确认立即清理以上所选聊天记录？[y/N]: ").strip().lower()
+        except EOFError:
+            print("已取消。")
+            return 0
+        if confirm not in ("y", "yes"):
+            print(f"{C_BLUE}已取消本次清理，可重新选择或按回车退出。{C_NC}")
+            continue
+
+        print("")
+        total_freed = 0
+        total_files = 0
+        all_errors = []
+        for it in selected:
+            freed, fcnt, errs = execute_clean_item(it)
+            total_freed += freed
+            total_files += fcnt
+            all_errors.extend(errs)
+            utag = f" ({it['user']})" if multi_user else ""
+            if errs:
+                print(f"{C_YELLOW}⚠ {it['name']}{utag}：释放 {fmt_size(freed)}（{fcnt} 个文件），有 {len(errs)} 项跳过/失败{C_NC}")
+            else:
+                print(f"{C_GREEN}✓ {it['name']}{utag}：已清理 {fcnt} 个文件，释放 {fmt_size(freed)}{C_NC}")
+
+        print("")
+        print(f"{C_GREEN}{C_BOLD}✓ CLI 聊天记录清理完成：共清理 {total_files} 个文件，释放 {fmt_size(total_freed)}。{C_NC}")
+        if all_errors:
+            print(f"{C_YELLOW}以下 {len(all_errors)} 项未能删除（可能被占用或无权限）：{C_NC}")
+            for e in all_errors[:10]:
+                print(f"  - {e}")
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PY_CLEAN_CLI_CHATS
+
+    "$py_bin" "$py_script" "$@"
+    rc=$?
+    rm -f "$py_script"
+    ERR_FILE=""
+    return "$rc"
+}
+
+# ==================== 5. 清理本机垃圾 ====================
+clean_system_junk() {
+    local py_bin="" py_script="" rc=0 scan_only=0
+    local arg=""
+    for arg in "$@"; do
+        [ "$arg" = "--scan" ] && scan_only=1
+    done
+
+    if [ "$scan_only" -eq 0 ] && [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
+        say_err "清理本机垃圾需要交互选择清理项，不能用管道运行。"
+        return 1
+    fi
+
+    ensure_python3 || return 1
+    py_bin="$(command -v python3)"
+
+    py_script="$(mktemp /tmp/fuwuqi_junk_clean.XXXXXX.py)" || {
+        say_err "创建临时脚本失败"
+        return 1
+    }
+    ERR_FILE="$py_script"
+
+    cat >"$py_script" <<'PY_CLEAN_SYSTEM_JUNK'
+#!/usr/bin/env python3
+"""Scan and selectively clean system caches, uninstall residuals, and stale code repo backups."""
+
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+from pathlib import Path
+
+C_RED = "\033[0;31m"
+C_GREEN = "\033[0;32m"
+C_YELLOW = "\033[1;33m"
+C_BLUE = "\033[0;34m"
+C_CYAN = "\033[0;36m"
+C_BOLD = "\033[1m"
+C_DIM = "\033[2m"
+C_NC = "\033[0m"
+
+if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+    C_RED = C_GREEN = C_YELLOW = C_BLUE = C_CYAN = C_BOLD = C_DIM = C_NC = ""
+
+PROTECTED_PATHS = {
+    "/", "/root", "/home", "/etc", "/var", "/usr", "/bin", "/sbin", "/lib",
+    "/lib64", "/opt", "/srv", "/boot", "/dev", "/proc", "/sys", "/run",
+    "/tmp", "/var/tmp", "/var/log", "/var/cache", "/usr/local", "/usr/local/bin",
+}
+
+RISK_LABELS = {
+    "safe": (f"{C_GREEN}[安全]{C_NC}", "[安全]"),
+    "notice": (f"{C_YELLOW}[留意]{C_NC}", "[留意]"),
+    "confirm": (f"{C_RED}[确认]{C_NC}", "[确认]"),
+}
+
+
+def fmt_size(num: int) -> str:
+    n = float(max(0, num))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(n)} B"
+            return f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} TB"
+
+
+def display_width(text: str) -> int:
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    w = 0
+    for ch in clean:
+        if unicodedata.combining(ch):
+            continue
+        w += 2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1
+    return w
+
+
+def pad_right(text: str, width: int) -> str:
+    pad = max(0, width - display_width(text))
+    return text + (" " * pad)
+
+
+def path_size_and_files(path: Path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 0, 0
+    if not os.path.isdir(path) or os.path.islink(path):
+        return st.st_size, 1
+    total = 0
+    count = 0
+    stack = [str(path)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            total += entry.stat(follow_symlinks=False).st_size
+                            count += 1
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+                            count += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total, count
+
+
+def run_cmd_capture(cmd, timeout=5):
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except Exception:
+        return -1, "", ""
+
+
+def discover_homes(custom_home: str = ""):
+    if custom_home:
+        p = Path(custom_home).expanduser().resolve()
+        if not p.is_dir():
+            return []
+        return [(p.name or "custom", p)]
+
+    homes = []
+    seen = set()
+
+    def add_home(user: str, path: Path):
+        try:
+            real = str(path.resolve())
+        except OSError:
+            return
+        if real in seen or not path.is_dir():
+            return
+        seen.add(real)
+        homes.append((user, path))
+
+    if os.geteuid() == 0:
+        add_home("root", Path("/root"))
+        try:
+            for pw in pwd.getpwall():
+                hd = Path(pw.pw_dir)
+                if hd.is_dir() and hd.parent in (Path("/home"), Path("/Users")):
+                    add_home(pw.pw_name, hd)
+        except Exception:
+            pass
+        for base in (Path("/home"), Path("/Users")):
+            if base.is_dir():
+                try:
+                    for entry in os.scandir(base):
+                        if entry.is_dir(follow_symlinks=False):
+                            add_home(entry.name, Path(entry.path))
+                except OSError:
+                    pass
+    else:
+        try:
+            uname = pwd.getpwuid(os.geteuid()).pw_name
+        except Exception:
+            uname = os.environ.get("USER") or "user"
+        add_home(uname, Path.home())
+
+    return homes
+
+
+def get_disk_free_bytes(path: str = "/") -> int:
+    try:
+        st = os.statvfs(path)
+        return st.f_bavail * st.f_frsize
+    except OSError:
+        return 0
+
+
+def normalize_git_url(url: str) -> str:
+    u = url.strip().lower()
+    if not u:
+        return ""
+    u = re.sub(r"^https?://", "", u)
+    u = re.sub(r"^ssh://", "", u)
+    u = re.sub(r"^git@", "", u)
+    # Convert host:org/repo -> host/org/repo
+    u = re.sub(r"^([^/:]+):(?![0-9]+/)", r"\1/", u)
+    # Strip credentials user:pass@
+    u = re.sub(r"^[^/@]+@", "", u)
+    u = u.rstrip("/")
+    if u.endswith(".git"):
+        u = u[:-4]
+    return u
+
+
+def read_git_origin_url(repo_dir: Path) -> str:
+    cfg = repo_dir / ".git" / "config"
+    if not cfg.is_file():
+        return ""
+    try:
+        text = cfg.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    in_origin = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            in_origin = s.lower() == '[remote "origin"]'
+            continue
+        if in_origin and s.lower().startswith("url"):
+            parts = s.split("=", 1)
+            if len(parts) == 2:
+                return normalize_git_url(parts[1])
+    return ""
+
+
+def git_is_dirty(repo_dir: Path):
+    """Return True if dirty, False if clean, None if unknown (strictly read-only)."""
+    if not shutil.which("git"):
+        return None
+    rc, out, _ = run_cmd_capture(
+        ["git", "--no-optional-locks", "-c", "safe.directory=*", "-C", str(repo_dir), "status", "--porcelain"],
+        timeout=3,
+    )
+    if rc != 0:
+        return None
+    return bool(out.strip())
+
+
+def repo_latest_mtime(repo_dir: Path) -> float:
+    best = 0.0
+    for cand in (
+        repo_dir / ".git" / "HEAD",
+        repo_dir / ".git" / "index",
+        repo_dir / ".git" / "FETCH_HEAD",
+        repo_dir,
+    ):
+        try:
+            mt = os.lstat(cand).st_mtime
+            if mt > best:
+                best = mt
+        except OSError:
+            pass
+    return best
+
+
+def repo_name_from_url(norm_url: str) -> str:
+    parts = [p for p in norm_url.rstrip("/").split("/") if p]
+    return parts[-1].lower() if parts else ""
+
+
+BACKUP_DIR_RE = re.compile(
+    r"(?:^.+[-_.](?:bak|backup|old|orig|copy|tmp|temp|archive)(?:[._-]?\d+)?$"
+    r"|^.+[-_.]20[2-3]\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[-_]\d{4,6})?$"
+    r"|^.+(?:备份|副本)\d*$)",
+    re.IGNORECASE,
+)
+
+BACKUP_FILE_RE = re.compile(
+    r"(?:\.bak(?:\.[A-Za-z0-9_-]+)?$|\.old$|\.orig$|\.swp$|\.swo$|~$)",
+    re.IGNORECASE,
+)
+
+ARCHIVE_EXTS = (
+    ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst",
+    ".zip", ".7z", ".rar", ".bundle", ".sql.gz", ".sql.bak", ".dump",
+)
+
+ARCHIVE_BACKUP_HINT_RE = re.compile(
+    r"(?:bak|backup|old|copy|repo|code|dump|archive|snapshot|export|备份|副本|20[2-3]\d[01]\d[0-3]\d)",
+    re.IGNORECASE,
+)
+
+
+def strip_archive_ext(name: str) -> str:
+    low = name.lower()
+    for ext in ARCHIVE_EXTS:
+        if low.endswith(ext):
+            return name[: -len(ext)]
+    return name
+
+
+def is_archive_file(name: str) -> bool:
+    low = name.lower()
+    return any(low.endswith(ext) for ext in ARCHIVE_EXTS)
+
+
+def scan_system_caches(is_root: bool):
+    items = []
+    if not is_root:
+        return items
+
+    # 1. APT cache
+    apt_archives = Path("/var/cache/apt/archives")
+    if apt_archives.is_dir():
+        debs = []
+        total_sz = 0
+        for entry in os.scandir(apt_archives):
+            p = Path(entry.path)
+            if entry.name == "lock":
+                continue
+            if entry.name == "partial" and entry.is_dir(follow_symlinks=False):
+                sz, cnt = path_size_and_files(p)
+                if cnt > 0:
+                    debs.append((p, sz, cnt, "dir_contents"))
+                    total_sz += sz
+            elif entry.name.endswith(".deb") and entry.is_file(follow_symlinks=False):
+                sz = entry.stat(follow_symlinks=False).st_size
+                debs.append((p, sz, 1, "remove"))
+                total_sz += sz
+        if debs and total_sz > 0:
+            items.append({
+                "group": "系统与包管理器缓存",
+                "title": "APT 软件包缓存",
+                "risk": "safe",
+                "size": total_sz,
+                "count_desc": f"{sum(x[2] for x in debs)} 个安装包",
+                "note": "/var/cache/apt/archives",
+                "kind": "apt_clean",
+                "paths": [(x[0], x[1], x[3]) for x in debs],
+            })
+
+    # 2. Other package managers (dnf / yum / pacman / zypper / apk)
+    pkg_caches = [
+        ("DNF 软件包缓存", Path("/var/cache/dnf"), ["dnf", "clean", "all"], "dnf"),
+        ("YUM 软件包缓存", Path("/var/cache/yum"), ["yum", "clean", "all"], "yum"),
+        ("Pacman 软件包缓存", Path("/var/cache/pacman/pkg"), None, "pacman"),
+        ("Zypper 软件包缓存", Path("/var/cache/zypp/packages"), ["zypper", "clean", "--all"], "zypper"),
+        ("APK 软件包缓存", Path("/var/cache/apk"), None, "apk"),
+    ]
+    for title, cdir, cmd, bin_name in pkg_caches:
+        if cdir.is_dir() and shutil.which(bin_name):
+            sz, cnt = path_size_and_files(cdir)
+            if sz > 1024 * 1024 and cnt > 0:
+                items.append({
+                    "group": "系统与包管理器缓存",
+                    "title": title,
+                    "risk": "safe",
+                    "size": sz,
+                    "count_desc": f"{cnt} 个文件",
+                    "note": str(cdir),
+                    "kind": "cmd_or_dir_contents",
+                    "cmd": cmd,
+                    "paths": [(cdir, sz, "dir_contents")],
+                })
+
+    # 3. systemd journal logs (keep 50MB)
+    if shutil.which("journalctl"):
+        j_size = 0
+        rc_j, out_j, _ = run_cmd_capture(["journalctl", "--disk-usage"], timeout=4)
+        if rc_j == 0 and out_j:
+            mj = re.search(r"([\d.]+)\s*([KMGTPE]?)(?:i?B)?\b", out_j, re.I)
+            if mj:
+                val = float(mj.group(1))
+                unit = mj.group(2).upper()
+                mult = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}.get(unit, 1)
+                j_size = int(val * mult)
+        if j_size == 0:
+            for jd in (Path("/var/log/journal"), Path("/run/log/journal")):
+                if jd.is_dir():
+                    for root_d, _, files in os.walk(jd):
+                        for fn in files:
+                            try:
+                                st = os.lstat(os.path.join(root_d, fn))
+                                j_size += min(st.st_size, st.st_blocks * 512) if hasattr(st, "st_blocks") else st.st_size
+                            except OSError:
+                                pass
+        keep_bytes = 50 * 1024 * 1024
+        if j_size > keep_bytes + 5 * 1024 * 1024:
+            reclaim = j_size - keep_bytes
+            items.append({
+                "group": "系统与包管理器缓存",
+                "title": "systemd 系统日志（保留最近 50MB）",
+                "risk": "safe",
+                "size": reclaim,
+                "count_desc": f"当前共 {fmt_size(j_size)}",
+                "note": "journalctl --vacuum-size=50M",
+                "kind": "journal_vacuum",
+                "paths": [(Path("/var/log/journal"), reclaim, "info")],
+            })
+
+    # 4. Rotated/compressed old logs in /var/log
+    log_root = Path("/var/log")
+    if log_root.is_dir():
+        old_logs = []
+        old_log_sz = 0
+        rot_re = re.compile(r"(?:\.gz$|\.xz$|\.bz2$|\.old$|\.[0-9]+(?:\.gz)?$)")
+        stack = [str(log_root)]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name != "journal":
+                                stack.append(entry.path)
+                        elif rot_re.search(entry.name):
+                            try:
+                                sz = entry.stat(follow_symlinks=False).st_size
+                                old_logs.append((Path(entry.path), sz, "remove"))
+                                old_log_sz += sz
+                            except OSError:
+                                pass
+            except OSError:
+                pass
+        if old_logs and old_log_sz > 0:
+            items.append({
+                "group": "系统与包管理器缓存",
+                "title": "已轮转/压缩的旧系统日志",
+                "risk": "safe",
+                "size": old_log_sz,
+                "count_desc": f"{len(old_logs)} 个文件",
+                "note": "/var/log 下 *.gz / *.old / *.[0-9]",
+                "kind": "paths",
+                "paths": old_logs,
+            })
+
+    # 5. Crash dumps & coredumps
+    crash_paths = []
+    crash_sz = 0
+    for cdir in (Path("/var/crash"), Path("/var/lib/systemd/coredump")):
+        if cdir.is_dir():
+            try:
+                for entry in os.scandir(cdir):
+                    p = Path(entry.path)
+                    sz, cnt = path_size_and_files(p)
+                    if cnt > 0:
+                        crash_paths.append((p, sz, "remove"))
+                        crash_sz += sz
+            except OSError:
+                pass
+    if crash_paths:
+        items.append({
+            "group": "系统与包管理器缓存",
+            "title": "系统崩溃转储 (crash / coredump)",
+            "risk": "safe",
+            "size": crash_sz,
+            "count_desc": f"{len(crash_paths)} 项",
+            "note": "/var/crash 与 systemd coredump",
+            "kind": "paths",
+            "paths": crash_paths,
+        })
+
+    # 6. Stale /tmp and /var/tmp files (> 3 days old)
+    now = time.time()
+    cutoff = now - 3 * 86400
+    tmp_skip_prefixes = ("systemd-private-", "ssh-", "tmux-", "screen-", "fuwuqi_", "agy_")
+    tmp_skip_names = {".X11-unix", ".ICE-unix", ".font-unix", ".XIM-unix", ".Test-unix", "lost+found"}
+    tmp_targets = []
+    tmp_sz = 0
+    for tdir in (Path("/tmp"), Path("/var/tmp")):
+        if not tdir.is_dir():
+            continue
+        try:
+            for entry in os.scandir(tdir):
+                name = entry.name
+                if name in tmp_skip_names or name.startswith(tmp_skip_prefixes):
+                    continue
+                p = Path(entry.path)
+                try:
+                    st = os.lstat(p)
+                    # Skip sockets, FIFOs, devices
+                    mode_type = st.st_mode & 0o170000
+                    if mode_type not in (0o100000, 0o040000, 0o120000):
+                        continue
+                    if st.st_mtime >= cutoff:
+                        continue
+                    if os.path.ismount(p):
+                        continue
+                    sz, cnt = path_size_and_files(p)
+                    if cnt > 0:
+                        tmp_targets.append((p, sz, "remove"))
+                        tmp_sz += sz
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    if tmp_targets and tmp_sz > 0:
+        items.append({
+            "group": "系统与包管理器缓存",
+            "title": "过期系统临时文件（超过 3 天）",
+            "risk": "safe",
+            "size": tmp_sz,
+            "count_desc": f"{len(tmp_targets)} 项",
+            "note": "/tmp 与 /var/tmp 过期临时文件",
+            "kind": "paths",
+            "paths": tmp_targets,
+        })
+
+    return items
+
+
+def scan_uninstall_residuals(is_root: bool, homes):
+    items = []
+
+    if is_root:
+        # 1. DPKG rc residual configs
+        if shutil.which("dpkg-query") and shutil.which("dpkg"):
+            rc, out, _ = run_cmd_capture(
+                ["dpkg-query", "-W", "-f=${Status}\t${Package}\n"], timeout=5
+            )
+            if rc == 0:
+                rc_pkgs = []
+                for line in out.splitlines():
+                    if line.startswith("deinstall ok config-files\t"):
+                        pkg = line.split("\t", 1)[1].strip()
+                        if pkg:
+                            rc_pkgs.append(pkg)
+                if rc_pkgs:
+                    items.append({
+                        "group": "卸载残留与孤立配置",
+                        "title": "DPKG 已卸载软件残留配置 (rc 状态)",
+                        "risk": "safe",
+                        "size": 0,
+                        "count_desc": f"{len(rc_pkgs)} 个残留包",
+                        "note": ", ".join(rc_pkgs[:5]) + ("…" if len(rc_pkgs) > 5 else ""),
+                        "kind": "dpkg_purge",
+                        "packages": rc_pkgs,
+                        "paths": [(Path(f"dpkg-rc:{p}"), 0, "info") for p in rc_pkgs],
+                    })
+
+        # 2. APT autoremove unused dependencies
+        if shutil.which("apt-get"):
+            rc, out, _ = run_cmd_capture(["apt-get", "--dry-run", "autoremove"], timeout=8)
+            if rc == 0:
+                remv_pkgs = []
+                freed_est = 0
+                for line in out.splitlines():
+                    if line.startswith("Remv "):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            remv_pkgs.append(parts[1])
+                    m = re.search(r"([\d.,]+)\s*(kB|MB|GB|B)\s+disk space will be freed", line, re.I)
+                    if m:
+                        val = float(m.group(1).replace(",", ""))
+                        unit = m.group(2).lower()
+                        mult = {"b": 1, "kb": 1000, "mb": 1000**2, "gb": 1000**3}.get(unit, 1)
+                        freed_est = int(val * mult)
+                if remv_pkgs:
+                    items.append({
+                        "group": "卸载残留与孤立配置",
+                        "title": "APT 无用孤立依赖包 (autoremove)",
+                        "risk": "safe",
+                        "size": freed_est,
+                        "count_desc": f"{len(remv_pkgs)} 个依赖包",
+                        "note": ", ".join(remv_pkgs[:5]) + ("…" if len(remv_pkgs) > 5 else ""),
+                        "kind": "apt_autoremove",
+                        "packages": remv_pkgs,
+                        "paths": [(Path(f"apt-autoremove:{p}"), 0, "info") for p in remv_pkgs],
+                    })
+
+        # 3. Pacman orphaned deps
+        if shutil.which("pacman"):
+            rc, out, _ = run_cmd_capture(["pacman", "-Qtdq"], timeout=5)
+            if rc == 0 and out.strip():
+                orphans = [x.strip() for x in out.splitlines() if x.strip()]
+                items.append({
+                    "group": "卸载残留与孤立配置",
+                    "title": "Pacman 无用孤立依赖包",
+                    "risk": "safe",
+                    "size": 0,
+                    "count_desc": f"{len(orphans)} 个孤立包",
+                    "note": ", ".join(orphans[:5]) + ("…" if len(orphans) > 5 else ""),
+                    "kind": "pacman_orphans",
+                    "packages": orphans,
+                    "paths": [(Path(f"pacman-orphan:{p}"), 0, "info") for p in orphans],
+                })
+
+        # 4. Snap disabled old revisions & snapd cache
+        snap_disabled = []
+        if shutil.which("snap"):
+            rc, out, _ = run_cmd_capture(["snap", "list", "--all"], timeout=5)
+            if rc == 0:
+                for line in out.splitlines()[1:]:
+                    cols = line.split()
+                    if len(cols) >= 6 and "disabled" in cols[5]:
+                        snap_disabled.append((cols[0], cols[2]))
+        snap_cache_paths = []
+        snap_cache_sz = 0
+        sc_dir = Path("/var/lib/snapd/cache")
+        if sc_dir.is_dir():
+            try:
+                for entry in os.scandir(sc_dir):
+                    p = Path(entry.path)
+                    sz, cnt = path_size_and_files(p)
+                    if cnt > 0:
+                        snap_cache_paths.append((p, sz, "remove"))
+                        snap_cache_sz += sz
+            except OSError:
+                pass
+        if snap_disabled or snap_cache_sz > 1024 * 1024:
+            desc_parts = []
+            if snap_disabled:
+                desc_parts.append(f"{len(snap_disabled)} 个旧版本")
+            if snap_cache_sz > 0:
+                desc_parts.append(f"缓存 {fmt_size(snap_cache_sz)}")
+            items.append({
+                "group": "卸载残留与孤立配置",
+                "title": "Snap 禁用旧版本与缓存残留",
+                "risk": "safe",
+                "size": snap_cache_sz,
+                "count_desc": " + ".join(desc_parts),
+                "note": "snap remove disabled / /var/lib/snapd/cache",
+                "kind": "snap_clean",
+                "snap_revisions": snap_disabled,
+                "paths": snap_cache_paths + [(Path(f"snap:{n}@{r}"), 0, "info") for n, r in snap_disabled],
+            })
+
+    # 5. Broken symlinks in bin dirs (classic uninstall residual)
+    bin_dirs = []
+    if is_root:
+        bin_dirs.extend([Path("/usr/local/bin"), Path("/usr/local/sbin")])
+    for _, h in homes:
+        bin_dirs.extend([h / ".local" / "bin", h / "bin"])
+    broken_links = []
+    seen_bl = set()
+    for bd in bin_dirs:
+        if not bd.is_dir():
+            continue
+        try:
+            for entry in os.scandir(bd):
+                p = Path(entry.path)
+                if p.is_symlink() and not p.exists():
+                    sp = str(p)
+                    if sp not in seen_bl:
+                        seen_bl.add(sp)
+                        broken_links.append((p, 0, "remove"))
+        except OSError:
+            pass
+    if broken_links:
+        items.append({
+            "group": "卸载残留与孤立配置",
+            "title": "失效命令软链接（软件卸载残留）",
+            "risk": "notice",
+            "size": 0,
+            "count_desc": f"{len(broken_links)} 处失效链接",
+            "note": ", ".join(str(x[0]) for x in broken_links[:3]) + ("…" if len(broken_links) > 3 else ""),
+            "kind": "paths",
+            "paths": broken_links,
+        })
+
+    # 6. Residual config/script backup files (*.bak, *.bak.*, *.old, *.orig, *.swp)
+    bak_files = []
+    bak_sz = 0
+    seen_bak = set()
+    for _, h in homes:
+        scan_dirs = [
+            (h, 1),
+            (h / ".config", 2),
+            (h / ".gemini" / "antigravity-cli", 1),
+            (h / ".claude", 1),
+            (h / ".grok", 1),
+            (h / ".codex", 1),
+        ]
+        for sdir, max_d in scan_dirs:
+            if not sdir.is_dir() or sdir.is_symlink():
+                continue
+            stack = [(sdir, 0)]
+            while stack:
+                cur, d = stack.pop()
+                try:
+                    with os.scandir(cur) as it:
+                        for entry in it:
+                            if entry.is_symlink():
+                                continue
+                            name = entry.name
+                            if entry.is_dir(follow_symlinks=False):
+                                if d < max_d and name not in (
+                                    ".git", "node_modules", ".cache", ".local",
+                                    ".ssh", ".gnupg", ".pki", ".aws", ".kube",
+                                ):
+                                    stack.append((Path(entry.path), d + 1))
+                            elif BACKUP_FILE_RE.search(name):
+                                ep = str(Path(entry.path))
+                                if ep not in seen_bak:
+                                    seen_bak.add(ep)
+                                    try:
+                                        sz = entry.stat(follow_symlinks=False).st_size
+                                        bak_files.append((Path(ep), sz, "remove"))
+                                        bak_sz += sz
+                                    except OSError:
+                                        pass
+                except OSError:
+                    pass
+    if bak_files:
+        items.append({
+            "group": "卸载残留与孤立配置",
+            "title": "配置与脚本残留备份文件 (*.bak / *.old / *.swp)",
+            "risk": "notice",
+            "size": bak_sz,
+            "count_desc": f"{len(bak_files)} 个文件",
+            "note": ", ".join(x[0].name for x in bak_files[:3]) + ("…" if len(bak_files) > 3 else ""),
+            "kind": "paths",
+            "paths": bak_files,
+        })
+
+    return items
+
+
+def scan_dev_and_user_caches(homes, is_root: bool):
+    items = []
+    claimed = set()
+
+    def claim(p: Path):
+        try:
+            claimed.add(str(p.resolve()))
+        except OSError:
+            claimed.add(str(p))
+
+    def collect_group(rel_paths, mode="dir_contents"):
+        found = []
+        tot_sz = 0
+        tot_cnt = 0
+        for _, h in homes:
+            for rel in rel_paths:
+                p = h / rel
+                if p.is_dir() and not p.is_symlink():
+                    claim(p)
+                    sz, cnt = path_size_and_files(p)
+                    if cnt > 0 and sz > 0:
+                        found.append((p, sz, mode))
+                        tot_sz += sz
+                        tot_cnt += cnt
+        return found, tot_sz, tot_cnt
+
+    # 1. Python package tool caches
+    py_found, py_sz, py_cnt = collect_group([
+        ".cache/pip", ".cache/uv", ".cache/poetry", ".cache/pypoetry",
+        ".cache/pipenv", ".cache/pre-commit", ".cache/matplotlib",
+    ])
+    if py_found:
+        items.append({
+            "group": "开发者与用户缓存",
+            "title": "Python 包管理器缓存 (pip / uv / poetry / pre-commit)",
+            "risk": "safe",
+            "size": py_sz,
+            "count_desc": f"{py_cnt} 个文件",
+            "note": ", ".join(str(x[0]) for x in py_found[:3]) + ("…" if len(py_found) > 3 else ""),
+            "kind": "paths",
+            "paths": py_found,
+        })
+
+    # 2. Node.js / JS caches
+    js_found, js_sz, js_cnt = collect_group([
+        ".npm/_cacache", ".npm/_logs", ".cache/yarn",
+        ".local/share/pnpm/store", ".pnpm-store",
+        ".bun/install/cache", ".cache/node-gyp", ".cache/typescript",
+    ])
+    if js_found:
+        items.append({
+            "group": "开发者与用户缓存",
+            "title": "Node.js / JS 包缓存 (npm / yarn / pnpm / bun)",
+            "risk": "safe",
+            "size": js_sz,
+            "count_desc": f"{js_cnt} 个文件",
+            "note": ", ".join(str(x[0]) for x in js_found[:3]) + ("…" if len(js_found) > 3 else ""),
+            "kind": "paths",
+            "paths": js_found,
+        })
+
+    # 3. Go / Rust / Java / PHP caches
+    lang_found, lang_sz, lang_cnt = collect_group([
+        "go/pkg/mod/cache", ".cache/go-build",
+        ".cargo/registry/cache", ".cargo/registry/src", ".cargo/git/checkouts",
+        ".gradle/caches", ".cache/composer",
+    ])
+    if lang_found:
+        items.append({
+            "group": "开发者与用户缓存",
+            "title": "Go / Rust / Gradle / Composer 缓存",
+            "risk": "safe",
+            "size": lang_sz,
+            "count_desc": f"{lang_cnt} 个文件",
+            "note": ", ".join(str(x[0]) for x in lang_found[:3]) + ("…" if len(lang_found) > 3 else ""),
+            "kind": "paths",
+            "paths": lang_found,
+        })
+
+    # 4. Large AI model / browser automation caches (notice)
+    heavy_found, heavy_sz, heavy_cnt = collect_group([
+        ".cache/huggingface", ".cache/torch", ".cache/ms-playwright",
+        ".cache/puppeteer", ".cache/whisper",
+    ])
+    if heavy_found and heavy_sz > 1024 * 1024:
+        items.append({
+            "group": "开发者与用户缓存",
+            "title": "模型与浏览器自动化缓存 (huggingface / torch / playwright)",
+            "risk": "notice",
+            "size": heavy_sz,
+            "count_desc": f"{heavy_cnt} 个文件",
+            "note": "重新下载耗时，确认不再需要再清理",
+            "kind": "paths",
+            "paths": heavy_found,
+        })
+
+    # 5. Python __pycache__ / tool caches in user workspaces
+    py_tool_names = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+    py_skip = {
+        ".git", "node_modules", ".cache", ".local", ".config", ".venv", "venv",
+        ".pyenv", ".conda", ".miniconda3", ".anaconda3", ".gemini", ".grok", ".claude", "snap",
+    }
+    pyc_paths = []
+    pyc_sz = 0
+    pyc_cnt = 0
+    for _, h in homes:
+        stack = [(h, 0)]
+        while stack:
+            cur, d = stack.pop()
+            if d > 4:
+                continue
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if not entry.is_dir(follow_symlinks=False) or entry.is_symlink():
+                            continue
+                        name = entry.name
+                        if name in py_tool_names:
+                            p = Path(entry.path)
+                            sz, cnt = path_size_and_files(p)
+                            if cnt > 0:
+                                pyc_paths.append((p, sz, "remove"))
+                                pyc_sz += sz
+                                pyc_cnt += cnt
+                        elif name not in py_skip and not (d == 0 and name.startswith(".")):
+                            if d < 4:
+                                stack.append((Path(entry.path), d + 1))
+            except OSError:
+                pass
+    if pyc_paths and pyc_sz > 0:
+        items.append({
+            "group": "开发者与用户缓存",
+            "title": "Python 字节码与测试缓存 (__pycache__ / .pytest_cache 等)",
+            "risk": "safe",
+            "size": pyc_sz,
+            "count_desc": f"{len(pyc_paths)} 个目录 ({pyc_cnt} 个文件)",
+            "note": "下次运行会自动重新生成",
+            "kind": "paths",
+            "paths": pyc_paths,
+        })
+
+    # 6. User Trash
+    trash_paths = []
+    trash_sz = 0
+    trash_cnt = 0
+    for _, h in homes:
+        for sub in (h / ".local" / "share" / "Trash" / "files", h / ".local" / "share" / "Trash" / "info"):
+            if sub.is_dir() and not sub.is_symlink():
+                sz, cnt = path_size_and_files(sub)
+                if cnt > 0:
+                    trash_paths.append((sub, sz, "dir_contents"))
+                    trash_sz += sz
+                    trash_cnt += cnt
+    if trash_paths:
+        items.append({
+            "group": "开发者与用户缓存",
+            "title": "用户回收站 (Trash)",
+            "risk": "safe",
+            "size": trash_sz,
+            "count_desc": f"{trash_cnt} 个文件",
+            "note": "~/.local/share/Trash",
+            "kind": "paths",
+            "paths": trash_paths,
+        })
+
+    # 7. Remaining ~/.cache/* entries (skip claimed & protected)
+    cache_skip = {
+        "antigravity-cli-statusline", "fontconfig", "mesa_shader_cache",
+        "motd.legal-displayed", "dconf",
+    }
+    other_cache = []
+    other_sz = 0
+    other_cnt = 0
+    for _, h in homes:
+        cdir = h / ".cache"
+        if not cdir.is_dir() or cdir.is_symlink():
+            continue
+        try:
+            for entry in os.scandir(cdir):
+                if entry.name in cache_skip or entry.is_symlink():
+                    continue
+                p = Path(entry.path)
+                try:
+                    rp = str(p.resolve())
+                except OSError:
+                    rp = str(p)
+                if rp in claimed:
+                    continue
+                sz, cnt = path_size_and_files(p)
+                if cnt > 0 and sz > 0:
+                    other_cache.append((p, sz, "remove"))
+                    other_sz += sz
+                    other_cnt += cnt
+        except OSError:
+            pass
+    if other_cache and other_sz > 0:
+        items.append({
+            "group": "开发者与用户缓存",
+            "title": "其他用户应用缓存 (~/.cache)",
+            "risk": "safe",
+            "size": other_sz,
+            "count_desc": f"{len(other_cache)} 项 ({other_cnt} 个文件)",
+            "note": ", ".join(x[0].name for x in other_cache[:4]) + ("…" if len(other_cache) > 4 else ""),
+            "kind": "paths",
+            "paths": other_cache,
+        })
+
+    # 8. Docker reclaimable cache/images/stopped containers (never volumes)
+    if shutil.which("docker") and is_root:
+        rc, out, _ = run_cmd_capture(
+            ["docker", "system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"], timeout=4
+        )
+        if rc == 0 and out.strip():
+            reclaim_notes = []
+            reclaim_bytes = 0
+            for line in out.splitlines():
+                parts = line.split("\t")
+                if len(parts) < 2:
+                    continue
+                dtype, rstr = parts[0].strip(), parts[1].strip()
+                if "volume" in dtype.lower():
+                    continue
+                m = re.match(r"([\d.]+)\s*(B|kB|KB|MB|GB|TB)", rstr)
+                if m:
+                    val = float(m.group(1))
+                    unit = m.group(2).upper()
+                    mult = {"B": 1, "KB": 1000, "MB": 1000**2, "GB": 1000**3, "TB": 1000**4}.get(unit, 1)
+                    b = int(val * mult)
+                    if b > 0:
+                        reclaim_bytes += b
+                        reclaim_notes.append(f"{dtype}: {m.group(1)}{m.group(2)}")
+            if reclaim_bytes > 1024 * 1024:
+                items.append({
+                    "group": "开发者与用户缓存",
+                    "title": "Docker 悬空镜像 / 构建缓存 / 已停止容器",
+                    "risk": "notice",
+                    "size": reclaim_bytes,
+                    "count_desc": "不含数据卷 Volumes",
+                    "note": " / ".join(reclaim_notes),
+                    "kind": "docker_prune",
+                    "paths": [(Path("docker:prune"), reclaim_bytes, "info")],
+                })
+
+    return items
+
+
+def scan_repo_backups_and_artifacts(homes, is_root: bool, custom_home: str = ""):
+    items = []
+    search_roots = []
+    seen_roots = set()
+
+    def add_root(p: Path, max_depth: int):
+        if not p.is_dir() or p.is_symlink():
+            return
+        try:
+            rp = str(p.resolve())
+        except OSError:
+            return
+        if rp in seen_roots:
+            return
+        seen_roots.add(rp)
+        search_roots.append((p, max_depth))
+
+    for _, h in homes:
+        add_root(h, 4)
+    if is_root and not custom_home:
+        for extra in (Path("/opt"), Path("/srv"), Path("/var/www")):
+            add_root(extra, 3)
+
+    skip_walk_dirs = {
+        ".git", "node_modules", "vendor", "target", "dist", "build", ".next", ".nuxt",
+        ".venv", "venv", "__pycache__", ".cache", ".local", ".config", ".gemini",
+        ".claude", ".grok", ".codex", ".qwen", ".cursor", ".cargo", ".rustup",
+        ".npm", ".nvm", ".pyenv", ".conda", ".ssh", ".gnupg", "snap", "go",
+    }
+
+    backup_dirs = []
+    flagged_dir_reals = set()
+    git_repos = []  # list of (repo_path, norm_url, mtime, dirty, size)
+    archive_files = []
+    stale_builds = []
+
+    now = time.time()
+    build_cutoff = now - 14 * 86400
+    min_build_size = 20 * 1024 * 1024
+
+    for root, max_depth in search_roots:
+        stack = [(root, 0)]
+        while stack:
+            cur, depth = stack.pop()
+            try:
+                entries = list(os.scandir(cur))
+            except OSError:
+                continue
+
+            child_names = {e.name for e in entries}
+            child_dirs = {e.name for e in entries if e.is_dir(follow_symlinks=False) and not e.is_symlink()}
+
+            # Detect git repo at current dir (depth > 0 so we don't treat /root itself as repo backup)
+            if depth > 0 and ".git" in child_names:
+                origin = read_git_origin_url(cur)
+                if origin:
+                    mt = repo_latest_mtime(cur)
+                    git_repos.append((cur, origin, mt))
+
+            for entry in entries:
+                if entry.is_symlink():
+                    continue
+                name = entry.name
+                p = Path(entry.path)
+
+                if entry.is_dir(follow_symlinks=False):
+                    # Check stale build artifacts inside projects
+                    if depth >= 1 and name in ("node_modules", "target", "dist", "build"):
+                        is_proj_artifact = (
+                            (name == "node_modules" and "package.json" in child_names)
+                            or (name == "target" and ("Cargo.toml" in child_names or "pom.xml" in child_names))
+                            or (name in ("dist", "build") and bool(child_names & {"package.json", "Cargo.toml", "pyproject.toml", "Makefile"}))
+                        )
+                        if is_proj_artifact:
+                            try:
+                                parent_mt = os.lstat(cur).st_mtime
+                                dir_mt = entry.stat(follow_symlinks=False).st_mtime
+                                if max(parent_mt, dir_mt) < build_cutoff:
+                                    sz, cnt = path_size_and_files(p)
+                                    if sz >= min_build_size:
+                                        days = int((now - max(parent_mt, dir_mt)) // 86400)
+                                        stale_builds.append((p, sz, cnt, days))
+                            except OSError:
+                                pass
+                        continue
+
+                    if name in skip_walk_dirs or name.startswith("."):
+                        continue
+
+                    # Check if this directory itself looks like a backup copy
+                    if BACKUP_DIR_RE.match(name):
+                        sz, cnt = path_size_and_files(p)
+                        if cnt > 0 and sz > 0:
+                            has_git = (p / ".git").exists()
+                            dirty = git_is_dirty(p) if has_git else None
+                            backup_dirs.append((p, sz, cnt, has_git, dirty))
+                            try:
+                                flagged_dir_reals.add(str(p.resolve()))
+                            except OSError:
+                                flagged_dir_reals.add(str(p))
+                        continue  # Don't recurse inside an already flagged backup dir
+
+                    if depth < max_depth:
+                        stack.append((p, depth + 1))
+
+                else:
+                    # Check archive/repo backup files (depth <= 1 in home/root)
+                    if depth <= 1 and is_archive_file(name):
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                            sz = st.st_size
+                        except OSError:
+                            continue
+                        stem = strip_archive_ext(name)
+                        has_sibling_dir = stem in child_dirs
+                        has_hint = bool(ARCHIVE_BACKUP_HINT_RE.search(name))
+                        is_bundle = name.lower().endswith(".bundle")
+                        if has_sibling_dir or has_hint or is_bundle or sz >= 20 * 1024 * 1024:
+                            reason = (
+                                "Git 仓库打包备份 (.bundle)" if is_bundle
+                                else (f"与同名目录 {stem}/ 并存的归档" if has_sibling_dir
+                                      else ("疑似备份归档文件" if has_hint else "家目录大型压缩包"))
+                            )
+                            archive_files.append((p, sz, reason))
+
+    # Also check /tmp and /var/tmp for cloned duplicate git repos (depth <= 2)
+    if not custom_home:
+        for troot in (Path("/tmp"), Path("/var/tmp")):
+            if not troot.is_dir():
+                continue
+            try:
+                for entry in os.scandir(troot):
+                    if entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
+                        tp = Path(entry.path)
+                        if (tp / ".git" / "config").is_file():
+                            origin = read_git_origin_url(tp)
+                            if origin:
+                                git_repos.append((tp, origin, repo_latest_mtime(tp)))
+            except OSError:
+                pass
+
+    # 1. Emit backup-named directories
+    backup_dirs.sort(key=lambda x: x[1], reverse=True)
+    for p, sz, cnt, has_git, dirty in backup_dirs[:15]:
+        if has_git:
+            git_note = "含 .git，⚠ 有未提交改动" if dirty is True else ("含 .git，工作区干净" if dirty is False else "含 .git 仓库")
+        else:
+            git_note = "命名符合备份/旧副本规则"
+        items.append({
+            "group": "无用代码仓库备份与构建残留",
+            "title": f"备份/旧副本目录：{p}",
+            "risk": "confirm",
+            "size": sz,
+            "count_desc": f"{cnt} 个文件",
+            "note": git_note,
+            "kind": "paths",
+            "paths": [(p, sz, "remove")],
+        })
+
+    # 2. Emit duplicate git repo clones (same remote.origin.url)
+    by_remote = {}
+    for repo_path, origin, mt in git_repos:
+        by_remote.setdefault(origin, []).append((repo_path, mt))
+
+    dup_items = []
+    for origin, entries_list in by_remote.items():
+        # Deduplicate by realpath
+        uniq = []
+        seen_r = set()
+        for rp, mt in entries_list:
+            try:
+                key = str(rp.resolve())
+            except OSError:
+                key = str(rp)
+            if key not in seen_r:
+                seen_r.add(key)
+                uniq.append((rp, mt, key))
+        if len(uniq) < 2:
+            continue
+
+        # Score each clone to identify primary copy (higher score = keep as primary)
+        expected_name = repo_name_from_url(origin)
+        scored = []
+        for rp, mt, key in uniq:
+            dirty = git_is_dirty(rp)
+            in_tmp = str(rp).startswith(("/tmp/", "/var/tmp/"))
+            is_bak_name = bool(BACKUP_DIR_RE.match(rp.name))
+            exact_name = bool(expected_name) and rp.name.lower() == expected_name
+            score = (
+                0 if in_tmp else 1,
+                0 if is_bak_name else 1,
+                1 if exact_name else 0,
+                1 if dirty is True else 0,
+                int(mt),
+                -len(str(rp)),
+            )
+            scored.append((score, rp, dirty, key))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        primary_path = scored[0][1]
+
+        for _, rp, dirty, key in scored[1:]:
+            if key in flagged_dir_reals:
+                continue
+            sz, cnt = path_size_and_files(rp)
+            status_str = "⚠ 有未提交改动" if dirty is True else ("工作区干净" if dirty is False else "状态未知")
+            dup_items.append((rp, sz, cnt, primary_path, status_str))
+
+    dup_items.sort(key=lambda x: x[1], reverse=True)
+    for rp, sz, cnt, primary, status_str in dup_items[:15]:
+        items.append({
+            "group": "无用代码仓库备份与构建残留",
+            "title": f"重复克隆仓库副本：{rp}",
+            "risk": "confirm",
+            "size": sz,
+            "count_desc": f"{cnt} 个文件",
+            "note": f"与 {primary} 同源，{status_str}",
+            "kind": "paths",
+            "paths": [(rp, sz, "remove")],
+        })
+
+    # 3. Emit archive backup files
+    archive_files.sort(key=lambda x: x[1], reverse=True)
+    if len(archive_files) <= 6:
+        for p, sz, reason in archive_files:
+            items.append({
+                "group": "无用代码仓库备份与构建残留",
+                "title": f"归档/备份文件：{p}",
+                "risk": "confirm",
+                "size": sz,
+                "count_desc": "1 个文件",
+                "note": reason,
+                "kind": "paths",
+                "paths": [(p, sz, "remove")],
+            })
+    elif archive_files:
+        tot_sz = sum(x[1] for x in archive_files)
+        items.append({
+            "group": "无用代码仓库备份与构建残留",
+            "title": "疑似仓库/项目归档备份文件集合",
+            "risk": "confirm",
+            "size": tot_sz,
+            "count_desc": f"{len(archive_files)} 个压缩/归档文件",
+            "note": "输入 d <编号> 查看具体文件列表",
+            "kind": "paths",
+            "paths": [(x[0], x[1], "remove") for x in archive_files],
+        })
+
+    # 4. Emit large stale build artifacts
+    stale_builds.sort(key=lambda x: x[1], reverse=True)
+    for p, sz, cnt, days in stale_builds[:10]:
+        items.append({
+            "group": "无用代码仓库备份与构建残留",
+            "title": f"长期未动构建产物：{p}",
+            "risk": "confirm",
+            "size": sz,
+            "count_desc": f"{days} 天未改动 ({cnt} 个文件)",
+            "note": "删除后可随时重新 install / build 恢复",
+            "kind": "paths",
+            "paths": [(p, sz, "remove")],
+        })
+
+    return items
+
+
+def parse_selection(raw: str, items):
+    max_n = len(items)
+    raw = raw.strip().lower()
+    if not raw or raw in ("0", "q", "quit", "exit"):
+        return ("cancel", [])
+    if raw in ("s", "safe"):
+        safe_idx = [i for i, it in enumerate(items, 1) if it["risk"] == "safe"]
+        if not safe_idx:
+            return ("error", "当前扫描结果中没有标记为 [安全] 的项目，请直接输入编号选择。")
+        return ("select", safe_idx)
+    if raw in ("a", "all"):
+        return ("select", list(range(1, max_n + 1)))
+    if raw.startswith("d ") or raw.startswith("detail "):
+        parts = raw.split(None, 1)
+        if len(parts) == 2 and parts[1].strip().isdigit():
+            idx = int(parts[1].strip())
+            if 1 <= idx <= max_n:
+                return ("detail", [idx])
+        return ("error", "查看明细请输入：d <编号>（例如 d 1）")
+
+    chosen = []
+    seen = set()
+    tokens = re.split(r"[\s,，]+", raw)
+    for tok in tokens:
+        if not tok:
+            continue
+        if "-" in tok:
+            m = re.match(r"^(\d+)-(\d+)$", tok)
+            if not m:
+                return ("error", f"无法识别的区间：{tok}")
+            a, b = int(m.group(1)), int(m.group(2))
+            if a < 1 or b > max_n or a > b:
+                return ("error", f"编号超出范围：{tok}（有效范围 1-{max_n}）")
+            for i in range(a, b + 1):
+                if i not in seen:
+                    seen.add(i)
+                    chosen.append(i)
+        elif tok.isdigit():
+            i = int(tok)
+            if i < 1 or i > max_n:
+                return ("error", f"编号超出范围：{i}（有效范围 1-{max_n}）")
+            if i not in seen:
+                seen.add(i)
+                chosen.append(i)
+        else:
+            return ("error", f"无法识别的输入：{tok}")
+    if not chosen:
+        return ("cancel", [])
+    return ("select", chosen)
+
+
+def show_detail(item: dict):
+    print("")
+    tag = RISK_LABELS[item["risk"]][0]
+    print(f"{C_BOLD}--- 明细：{tag} {item['title']} ---{C_NC}")
+    if item.get("note"):
+        print(f"说明：{item['note']}")
+    rows = []
+    for p, sz, mode in item.get("paths", []):
+        if mode == "dir_contents" and p.is_dir():
+            try:
+                for child in os.scandir(p):
+                    cp = Path(child.path)
+                    csz, _ = path_size_and_files(cp)
+                    rows.append((csz, str(cp)))
+            except OSError:
+                rows.append((sz, str(p)))
+        else:
+            rows.append((sz, str(p)))
+    rows.sort(key=lambda r: r[0], reverse=True)
+    for sz, pstr in rows[:40]:
+        sz_s = fmt_size(sz) if sz > 0 else "-"
+        print(f"  {sz_s:>10}  {pstr}")
+    if len(rows) > 40:
+        print(f"  … 其余 {len(rows) - 40} 项已省略（共 {len(rows)} 项）")
+    print("")
+
+
+def safe_delete(path: Path) -> bool:
+    sp = str(path)
+    if sp in PROTECTED_PATHS:
+        return False
+    try:
+        if path.is_symlink() or not path.is_dir():
+            os.unlink(path)
+        else:
+            shutil.rmtree(path)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def execute_clean_item(item: dict):
+    kind = item["kind"]
+    errors = []
+    freed = 0
+
+    if kind == "apt_clean":
+        before = sum(x[1] for x in item["paths"])
+        rc, _, err = run_cmd_capture(["apt-get", "clean"], timeout=30)
+        if rc == 0:
+            freed = before
+        else:
+            for p, sz, mode in item["paths"]:
+                if mode == "dir_contents" and p.is_dir():
+                    for c in list(os.scandir(p)):
+                        if safe_delete(Path(c.path)):
+                            freed += sz
+                elif safe_delete(p):
+                    freed += sz
+                else:
+                    errors.append(f"删除失败: {p}")
+            if err.strip() and errors:
+                errors.append(err.strip())
+        return freed, errors
+
+    if kind == "cmd_or_dir_contents":
+        cmd = item.get("cmd")
+        before = item["size"]
+        if cmd:
+            rc, _, err = run_cmd_capture(cmd, timeout=60)
+            if rc == 0:
+                after = sum(path_size_and_files(x[0])[0] for x in item["paths"])
+                return max(0, before - after), []
+            errors.append(err.strip() or f"执行失败: {' '.join(cmd)}")
+            return 0, errors
+        for p, _, _ in item["paths"]:
+            if p.is_dir():
+                for c in list(os.scandir(p)):
+                    cp = Path(c.path)
+                    sz, _ = path_size_and_files(cp)
+                    if safe_delete(cp):
+                        freed += sz
+                    else:
+                        errors.append(f"删除失败: {cp}")
+        return freed, errors
+
+    if kind == "journal_vacuum":
+        def _journal_disk_bytes():
+            rc_j, out_j, _ = run_cmd_capture(["journalctl", "--disk-usage"], timeout=4)
+            if rc_j == 0 and out_j:
+                mj = re.search(r"([\d.]+)\s*([KMGTPE]?)(?:i?B)?\b", out_j, re.I)
+                if mj:
+                    val = float(mj.group(1))
+                    unit = mj.group(2).upper()
+                    mult = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}.get(unit, 1)
+                    return int(val * mult)
+            return 0
+
+        before = _journal_disk_bytes()
+        rc, _, err = run_cmd_capture(["journalctl", "--vacuum-size=50M"], timeout=30)
+        if rc != 0:
+            errors.append(err.strip() or "journalctl 执行失败")
+            return 0, errors
+        after = _journal_disk_bytes()
+        return max(0, before - after), []
+
+    if kind == "dpkg_purge":
+        pkgs = item.get("packages", [])
+        if pkgs:
+            rc, _, err = run_cmd_capture(["dpkg", "--purge"] + pkgs, timeout=120)
+            if rc != 0:
+                errors.append(err.strip() or "dpkg --purge 执行失败")
+        return 0, errors
+
+    if kind == "apt_autoremove":
+        env = dict(os.environ)
+        env["DEBIAN_FRONTEND"] = "noninteractive"
+        try:
+            proc = subprocess.run(
+                ["apt-get", "autoremove", "--purge", "-y"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+            if proc.returncode != 0:
+                errors.append(proc.stderr.strip() or "apt-get autoremove 执行失败")
+                return 0, errors
+            return item["size"], []
+        except Exception as e:
+            errors.append(str(e))
+            return 0, errors
+
+    if kind == "pacman_orphans":
+        pkgs = item.get("packages", [])
+        if pkgs:
+            rc, _, err = run_cmd_capture(["pacman", "-Rns", "--noconfirm"] + pkgs, timeout=120)
+            if rc != 0:
+                errors.append(err.strip() or "pacman -Rns 执行失败")
+        return 0, errors
+
+    if kind == "snap_clean":
+        for name, rev in item.get("snap_revisions", []):
+            rc, _, err = run_cmd_capture(["snap", "remove", name, f"--revision={rev}"], timeout=60)
+            if rc != 0:
+                errors.append(f"snap {name}@{rev}: {err.strip()}")
+        for p, sz, mode in item.get("paths", []):
+            if mode == "remove":
+                if safe_delete(p):
+                    freed += sz
+                else:
+                    errors.append(f"删除失败: {p}")
+        return freed, errors
+
+    if kind == "docker_prune":
+        rc1, _, err1 = run_cmd_capture(["docker", "container", "prune", "-f"], timeout=60)
+        rc2, _, err2 = run_cmd_capture(["docker", "image", "prune", "-f"], timeout=60)
+        rc3, _, err3 = run_cmd_capture(["docker", "builder", "prune", "-f"], timeout=60)
+        if rc1 != 0:
+            errors.append(err1.strip() or "docker container prune 失败")
+        if rc2 != 0:
+            errors.append(err2.strip() or "docker image prune 失败")
+        if rc3 != 0:
+            errors.append(err3.strip() or "docker builder prune 失败")
+        return (item["size"] if not errors else 0), errors
+
+    # Default: paths deletion
+    for p, sz, mode in item.get("paths", []):
+        if mode == "dir_contents":
+            if not p.is_dir() or p.is_symlink():
+                continue
+            try:
+                children = list(os.scandir(p))
+            except OSError as e:
+                errors.append(f"{p}: {e}")
+                continue
+            for c in children:
+                cp = Path(c.path)
+                csz, _ = path_size_and_files(cp)
+                if safe_delete(cp):
+                    freed += csz
+                else:
+                    errors.append(f"删除失败: {cp}")
+        elif mode == "remove":
+            csz, _ = path_size_and_files(p)
+            if safe_delete(p):
+                freed += csz
+            else:
+                errors.append(f"删除失败: {p}")
+
+    return freed, errors
+
+
+def print_table(items):
+    print("")
+    print(f"{C_BOLD}========== 本机垃圾扫描结果 =========={C_NC}")
+    cur_group = None
+    safe_total = 0
+    all_total = 0
+    for idx, it in enumerate(items, 1):
+        if it["group"] != cur_group:
+            cur_group = it["group"]
+            print(f"\n{C_BOLD}【{cur_group}】{C_NC}")
+        tag_colored, _ = RISK_LABELS[it["risk"]]
+        if it["size"] > 0:
+            sz_s = fmt_size(it["size"])
+        elif it["kind"] in ("dpkg_purge", "apt_autoremove", "pacman_orphans", "snap_clean"):
+            sz_s = "按包清理"
+        else:
+            sz_s = "-"
+        all_total += it["size"]
+        if it["risk"] == "safe":
+            safe_total += it["size"]
+        print(
+            f"  {C_CYAN}[{idx:2d}]{C_NC} {tag_colored} {pad_right(it['title'], 44)} "
+            f"{C_BOLD}{sz_s:>10}{C_NC}  ({it['count_desc']})"
+        )
+        if it.get("note"):
+            print(f"       {C_DIM}{it['note']}{C_NC}")
+
+    print("\n-----------------------------------------------")
+    print(
+        f"共发现 {len(items)} 类可清理项，总计预计可释放：{C_BOLD}{fmt_size(all_total)}{C_NC}"
+        f"（其中 [安全] 项约 {C_GREEN}{fmt_size(safe_total)}{C_NC}）"
+    )
+    print(
+        f"{C_DIM}风险等级：[安全] 可放心清理；[留意] 清理后需重下或确认备份；"
+        f"[确认] 代码仓库备份/构建产物，请先核对明细 (d 编号)。{C_NC}"
+    )
+
+
+def main():
+    scan_only = False
+    custom_home = ""
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        if args[i] == "--scan":
+            scan_only = True
+        elif args[i] == "--home" and i + 1 < len(args):
+            custom_home = args[i + 1]
+            i += 1
+        i += 1
+
+    is_root = os.geteuid() == 0
+    homes = discover_homes(custom_home)
+    if not homes:
+        print(f"{C_RED}✗ 未找到可扫描的用户目录。{C_NC}", file=sys.stderr)
+        return 1
+
+    if not is_root and not custom_home:
+        print(f"{C_YELLOW}⚠ 当前为普通用户权限，仅扫描本用户缓存与仓库备份；使用 sudo fuwuqi clean 可同时清理系统缓存与卸载残留。{C_NC}")
+
+    print(f"{C_BLUE}正在扫描本机垃圾（系统缓存 / 卸载残留 / 开发缓存 / 无用代码仓库备份）…{C_NC}")
+
+    items = []
+    if not custom_home:
+        items.extend(scan_system_caches(is_root))
+        items.extend(scan_uninstall_residuals(is_root, homes))
+    else:
+        items.extend(scan_uninstall_residuals(False, homes))
+    items.extend(scan_dev_and_user_caches(homes, is_root and not custom_home))
+    items.extend(scan_repo_backups_and_artifacts(homes, is_root, custom_home))
+
+    if not items:
+        print(f"{C_GREEN}✓ 未扫描到明显的垃圾缓存、卸载残留或无用代码仓库备份，系统很干净！{C_NC}")
+        return 0
+
+    print_table(items)
+
+    if scan_only:
+        return 0
+
+    while True:
+        print("")
+        print("操作说明：输入编号（如 1 2、1-4），s 全选[安全]项，a 全选全部，d <编号> 查看明细，0 或回车取消")
+        try:
+            raw = input("请选择要清理的项目: ")
+        except EOFError:
+            print("已取消。")
+            return 0
+
+        kind, payload = parse_selection(raw, items)
+        if kind == "cancel":
+            print(f"{C_BLUE}未执行清理，已返回。{C_NC}")
+            return 0
+        if kind == "error":
+            print(f"{C_RED}✗ {payload}{C_NC}")
+            continue
+        if kind == "detail":
+            show_detail(items[payload[0] - 1])
+            continue
+
+        selected = [items[i - 1] for i in payload]
+        sel_size = sum(x["size"] for x in selected)
+        has_confirm = any(x["risk"] == "confirm" for x in selected)
+
+        print("")
+        print(f"{C_BOLD}即将清理以下 {len(selected)} 项（预计释放 {fmt_size(sel_size)}）：{C_NC}")
+        for it in selected:
+            tag_colored, _ = RISK_LABELS[it["risk"]]
+            sz_s = fmt_size(it["size"]) if it["size"] > 0 else it["count_desc"]
+            print(f"  - {tag_colored} {it['title']}（{sz_s}）")
+
+        if has_confirm:
+            print(f"{C_RED}⚠ 所选项目包含 [确认] 级别的代码仓库备份/归档/构建产物，删除后不可恢复，请务必确认！{C_NC}")
+
+        try:
+            confirm = input("确认立即执行清理？[y/N]: ").strip().lower()
+        except EOFError:
+            print("已取消。")
+            return 0
+        if confirm not in ("y", "yes"):
+            print(f"{C_BLUE}已取消本次清理，可重新选择或按回车退出。{C_NC}")
+            continue
+
+        free_before = get_disk_free_bytes("/")
+        print("")
+        total_freed = 0
+        all_errors = []
+        for it in selected:
+            freed, errs = execute_clean_item(it)
+            total_freed += freed
+            all_errors.extend(errs)
+            sz_note = f"释放约 {fmt_size(freed)}" if freed > 0 else "已执行"
+            if errs:
+                print(f"{C_YELLOW}⚠ {it['title']}：{sz_note}（有 {len(errs)} 项跳过/出错）{C_NC}")
+            else:
+                print(f"{C_GREEN}✓ {it['title']}：{sz_note}{C_NC}")
+
+        free_after = get_disk_free_bytes("/")
+        delta_disk = max(0, free_after - free_before)
+        has_pkg_or_docker = any(
+            it["kind"] in ("dpkg_purge", "apt_autoremove", "pacman_orphans", "snap_clean", "docker_prune")
+            for it in selected
+        )
+        shown_freed = max(total_freed, delta_disk) if (has_pkg_or_docker and not custom_home) else total_freed
+
+        print("")
+        print(f"{C_GREEN}{C_BOLD}✓ 本机垃圾清理完成：共释放约 {fmt_size(shown_freed)}。{C_NC}")
+        if not custom_home and free_after > 0:
+            print(f"当前根分区可用空间：{fmt_size(free_before)} -> {C_BOLD}{fmt_size(free_after)}{C_NC}")
+        if all_errors:
+            print(f"{C_YELLOW}以下 {len(all_errors)} 项未能完成（可能被占用或无权限）：{C_NC}")
+            for e in all_errors[:10]:
+                print(f"  - {e}")
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PY_CLEAN_SYSTEM_JUNK
+
+    "$py_bin" "$py_script" "$@"
+    rc=$?
+    rm -f "$py_script"
+    ERR_FILE=""
+    return "$rc"
+}
+
 todo_item() {
     say_info "这项还没写，后面再加。"
 }
@@ -1375,8 +4190,8 @@ show_menu() {
         echo " 1. 检测服务器配置"
         echo " 2. 设置登录密码（只有密钥、没有密码时）"
         echo " 3. 配置反重力 CLI（始终批准 / 立即发送 / 实时额度栏）"
-        echo " 4. 待定"
-        echo " 5. 待定"
+        echo " 4. 清理本机 CLI 聊天记录（Claude / 反重力 / Grok / Codex 等）"
+        echo " 5. 清理本机垃圾（缓存 / 卸载残留 / 无用代码仓库备份等）"
         echo " 6. 待定"
         echo " 7. 待定"
         echo " 8. 待定"
@@ -1389,7 +4204,9 @@ show_menu() {
             1) check_server; pause || return 0 ;;
             2) set_login_password || true; pause || return 0 ;;
             3) configure_agy_cli || true; pause || return 0 ;;
-            4|5|6|7|8|9) todo_item; pause || return 0 ;;
+            4) clean_cli_chats || true; pause || return 0 ;;
+            5) clean_system_junk || true; pause || return 0 ;;
+            6|7|8|9) todo_item; pause || return 0 ;;
             0) say_info "再见"; exit 0 ;;
             *) say_err "请输入 0~9 的数字" ;;
         esac
@@ -1420,6 +4237,18 @@ main() {
             install_shortcut || true
             configure_agy_cli
             ;;
+        chat|chats)
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
+            install_shortcut || true
+            clean_cli_chats "$@"
+            ;;
+        clean|junk)
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
+            install_shortcut || true
+            clean_system_junk "$@"
+            ;;
         ""|menu)
             self_update_if_installed "auto" "$@"
             if [ ! -t 0 ]; then
@@ -1432,7 +4261,7 @@ main() {
             show_menu
             ;;
         *)
-            say_err "未知参数：${action}（可用：check / password / agy / update）"
+            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / update）"
             exit 1
             ;;
     esac
