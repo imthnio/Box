@@ -21,6 +21,8 @@
 set -u
 
 SHORTCUT="/usr/local/bin/fuwuqi"
+REPO_URL_PRIMARY="https://raw.githubusercontent.com/imthnio/Box/main/install.sh"
+REPO_URL_FALLBACK="https://cdn.jsdelivr.net/gh/imthnio/Box@main/install.sh"
 IO_FILE=""
 ERR_FILE=""
 
@@ -47,9 +49,21 @@ need_root() {
     fi
 }
 
-# 把脚本复制到 /usr/local/bin/fuwuqi。管道方式运行时 $0 不是文件，跳过。
+# 解析快捷命令安装位置：root 或 /usr/local/bin 可写时用 /usr/local/bin/fuwuqi，否则回退 ~/.local/bin/fuwuqi
+resolve_shortcut_path() {
+    if [ "$(id -u)" -eq 0 ]; then
+        SHORTCUT="/usr/local/bin/fuwuqi"
+    elif [ -w "/usr/local/bin" ] || { [ -e "/usr/local/bin/fuwuqi" ] && [ -w "/usr/local/bin/fuwuqi" ]; }; then
+        SHORTCUT="/usr/local/bin/fuwuqi"
+    else
+        SHORTCUT="${HOME}/.local/bin/fuwuqi"
+    fi
+}
+
+# 把脚本复制到快捷命令路径。管道方式运行时 $0 不是文件，跳过。
 install_shortcut() {
     local sc_dir tmp updated=0
+    resolve_shortcut_path
     case "$0" in
         /dev/fd/*|/proc/self/fd/*) return 0 ;;
     esac
@@ -66,14 +80,91 @@ install_shortcut() {
     tmp="$(mktemp "${sc_dir}/.fuwuqi.XXXXXX")" || { say_warn "无法创建快捷命令"; return 1; }
     if cp "$0" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$SHORTCUT"; then
         if [ "$updated" -eq 1 ]; then
-            say_ok "快捷命令已更新：输入 fuwuqi 打开菜单"
+            say_ok "快捷命令已更新（${SHORTCUT}）：输入 fuwuqi 打开菜单"
         else
-            say_ok "快捷命令已创建：以后直接输入 fuwuqi 打开菜单"
+            say_ok "快捷命令已创建（${SHORTCUT}）：以后直接输入 fuwuqi 打开菜单"
         fi
     else
         rm -f "$tmp"
         say_warn "快捷命令没有装上，仍可继续用这次的脚本"
         return 1
+    fi
+}
+
+# 已安装过时再次运行，自动拉取 GitHub 最新版并覆盖更新。
+# 参数 1：auto（静默检查，失败不阻断）或 force（显式执行 fuwuqi update）
+# 其余参数：更新后重新 exec 时原样透传的参数
+self_update_if_installed() {
+    local mode="${1:-auto}"
+    shift || true
+    local target="" tmp="" ok="" c_to=3 m_to=10 sc_dir="" u=""
+
+    resolve_shortcut_path
+    if [ "${FUWUQI_UPDATED:-0}" = "1" ]; then
+        return 0
+    fi
+    if [ "$mode" = "auto" ] && [ "${FUWUQI_NO_AUTO_UPDATE:-0}" = "1" ]; then
+        return 0
+    fi
+    # 仅在已安装过（运行的是快捷命令，或显式 update）时检查远程更新；
+    # 通过 README 一键命令刚下载运行的本身已是最新版，无需重复下载。
+    if [ "$mode" = "auto" ]; then
+        [ -f "$SHORTCUT" ] && [ "$0" -ef "$SHORTCUT" ] || return 0
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+        [ "$mode" = "force" ] && say_err "缺少 curl，无法检查更新。"
+        return 0
+    fi
+
+    if [ "$mode" = "force" ]; then
+        c_to=8
+        m_to=30
+        say_info "正在检查 Box 工具箱最新版本…"
+    fi
+
+    tmp="$(mktemp /tmp/fuwuqi_update.XXXXXX)" || return 0
+    for u in "$REPO_URL_PRIMARY" "$REPO_URL_FALLBACK"; do
+        if curl -fsSL --connect-timeout "$c_to" --max-time "$m_to" -o "$tmp" "$u" \
+            && [ -s "$tmp" ] \
+            && head -n 1 "$tmp" | grep -q "^#!/bin/bash" \
+            && grep -q "toolbox-onekey-begin" "$tmp" \
+            && bash -n "$tmp" >/dev/null 2>&1; then
+            ok=1
+            break
+        fi
+        : >"$tmp"
+    done
+
+    if [ -z "$ok" ]; then
+        rm -f "$tmp"
+        if [ "$mode" = "force" ]; then
+            say_err "检查更新失败：两个源都连不上，请检查网络后重试。"
+            return 1
+        fi
+        return 0
+    fi
+
+    target="$SHORTCUT"
+    if [ -f "$target" ] && command -v cmp >/dev/null 2>&1 && cmp -s "$tmp" "$target"; then
+        rm -f "$tmp"
+        [ "$mode" = "force" ] && say_ok "Box 工具箱已是最新版本（${target}）。"
+        return 0
+    fi
+
+    sc_dir="$(dirname "$target")"
+    if mkdir -p "$sc_dir" 2>/dev/null && chmod 755 "$tmp" && mv -f "$tmp" "$target" 2>/dev/null; then
+        say_ok "检测到 Box 工具箱有新版本，已自动更新（${target}）。"
+        if [ "$mode" = "force" ]; then
+            return 0
+        fi
+        FUWUQI_UPDATED=1 exec bash "$target" "$@"
+    else
+        rm -f "$tmp"
+        if [ "$mode" = "force" ]; then
+            say_err "无法写入 ${target}，请用 sudo fuwuqi update 重试。"
+            return 1
+        fi
+        say_warn "发现新版本，但当前无权限写入 ${target}，继续使用本地版本（可用 sudo fuwuqi update 更新）。"
     fi
 }
 
@@ -377,8 +468,14 @@ user_home_dir() {
     if command -v getent >/dev/null 2>&1; then
         home="$(getent passwd "$user" 2>/dev/null | awk -F: '{ print $6; exit }')"
     fi
+    if [ -z "$home" ] && command -v dscl >/dev/null 2>&1; then
+        home="$(dscl . -read "/Users/${user}" NFSHomeDirectory 2>/dev/null | awk '{ print $2; exit }')"
+    fi
     if [ -z "$home" ] && [ -r /etc/passwd ]; then
         home="$(awk -F: -v u="$user" '$1==u { print $6; exit }' /etc/passwd)"
+    fi
+    if [ -z "$home" ] && command -v python3 >/dev/null 2>&1; then
+        home="$(python3 -c 'import pwd, sys; print(pwd.getpwnam(sys.argv[1]).pw_dir)' "$user" 2>/dev/null || true)"
     fi
     printf '%s\n' "$home"
 }
@@ -439,8 +536,10 @@ ensure_python3() {
     say_ok "python3 已安装。"
 }
 
+# 写入或更新 statusline.py。stdout 输出：created / updated / unchanged
 write_agy_statusline_script() {
-    local dest="$1" tmp=""
+    local dest="$1" tmp="" existed=0
+    [ -f "$dest" ] && existed=1
     tmp="$(mktemp "${dest}.tmp.XXXXXX")" || return 1
     cat >"$tmp" <<'AGY_STATUSLINE_EOF'
 #!/usr/bin/env python3
@@ -474,6 +573,7 @@ def find_agy_bin() -> str:
         return found
     for candidate in (
         Path.home() / ".local" / "bin" / "agy",
+        Path("/opt/homebrew/bin/agy"),
         Path("/usr/local/bin/agy"),
         Path("/usr/bin/agy"),
     ):
@@ -507,6 +607,22 @@ def write_json_atomic(path: Path, data: dict) -> None:
         os.replace(tmp, path)
     except Exception:
         pass
+
+
+def buckets_signature(buckets: dict) -> str:
+    if not buckets:
+        return ""
+    items = []
+    for k in sorted(buckets.keys()):
+        b = buckets[k] or {}
+        frac = b.get("remaining_fraction")
+        rt = b.get("reset_time") or ""
+        try:
+            frac_s = f"{float(frac):.6f}"
+        except (TypeError, ValueError):
+            frac_s = ""
+        items.append(f"{k}:{frac_s}:{rt}")
+    return "|".join(items)
 
 
 def normalize_stdin_quota(quota_obj) -> dict:
@@ -588,16 +704,16 @@ def run_background_refresh() -> None:
         if proc.returncode == 0 and proc.stdout.strip():
             buckets = parse_usage_command_json(proc.stdout)
             if buckets:
+                done_at = time.time()
                 prev = read_json_file(LAST_OK_FILE) or {}
-                write_json_atomic(
-                    LAST_OK_FILE,
-                    {
-                        "buckets": buckets,
-                        "plan_tier": prev.get("plan_tier", ""),
-                        "fetched_at": time.time(),
-                        "source": "usage_cmd",
-                    },
-                )
+                prev["usage_buckets"] = buckets
+                prev["last_usage_at"] = done_at
+                merged = dict(prev.get("buckets") or {})
+                merged.update(buckets)
+                prev["buckets"] = merged
+                prev["fetched_at"] = done_at
+                prev["source"] = "usage_cmd"
+                write_json_atomic(LAST_OK_FILE, prev)
                 meta["last_error"] = False
                 write_json_atomic(META_FILE, meta)
                 return
@@ -702,27 +818,29 @@ def period_label(bucket_id: str, bucket: dict) -> str:
 
 def format_reset(bucket: dict, default_fetched_at: float) -> str:
     now = time.time()
-    fetched_at = float(bucket.get("fetched_at") or default_fetched_at)
-    secs = bucket.get("reset_in_seconds")
-    if secs is not None:
+    rt = str(bucket.get("reset_time") or "").strip()
+    secs = None
+
+    if rt:
         try:
-            secs = int(round(float(secs) - max(0.0, now - fetched_at)))
-        except (TypeError, ValueError):
+            dt = datetime.datetime.fromisoformat(rt.replace("Z", "+00:00"))
+            if dt.year <= 1970:
+                return "已满"
+            secs = int(round(dt.timestamp() - now))
+        except Exception:
             secs = None
 
     if secs is None:
-        rt = bucket.get("reset_time") or ""
-        if rt:
+        raw_secs = bucket.get("reset_in_seconds")
+        if raw_secs is not None:
             try:
-                dt = datetime.datetime.fromisoformat(rt.replace("Z", "+00:00"))
-                if dt.year <= 1970:
-                    return "已满"
-                secs = int(round(dt.timestamp() - now))
-            except Exception:
-                return ""
-        else:
-            return ""
+                fetched_at = float(bucket.get("fetched_at") or default_fetched_at)
+                secs = int(round(float(raw_secs) - max(0.0, now - fetched_at)))
+            except (TypeError, ValueError):
+                secs = None
 
+    if secs is None:
+        return ""
     if secs <= 0:
         return "即将重置"
     days, rem = divmod(secs, 86400)
@@ -753,11 +871,11 @@ def format_bucket_segment(
 
     RST = "\033[0m"
     if rem_pct >= 30:
-        badge_style = "\033[1;30;102m"  # Bold black on bright green
+        badge_style = "\033[1;30;102m"
     elif rem_pct >= 10:
-        badge_style = "\033[1;30;103m"  # Bold black on bright yellow
+        badge_style = "\033[1;30;103m"
     else:
-        badge_style = "\033[1;97;101m"  # Bold bright white on bright red
+        badge_style = "\033[1;97;101m"
 
     segs = [f"{badge_style} {label} {rem_pct}% {RST}"]
     if reset_str:
@@ -778,6 +896,7 @@ def render(payload: dict) -> str:
     cols = int(payload.get("terminal_width") or 80)
     agent_state = str(payload.get("agent_state") or "idle").lower()
     is_active = agent_state not in ("idle", "")
+    interval = ACTIVE_INTERVAL if is_active else IDLE_INTERVAL
 
     model_obj = payload.get("model") or {}
     model_name = ""
@@ -789,49 +908,82 @@ def render(payload: dict) -> str:
 
     stdin_buckets = normalize_stdin_quota(payload.get("quota"))
     cached = read_json_file(LAST_OK_FILE) or {}
-    cached_buckets = dict(cached.get("buckets") or {})
     meta = read_json_file(META_FILE) or {}
 
     if not plan_tier:
         plan_tier = str(cached.get("plan_tier") or "").strip()
 
-    prefix = group_prefix(model_name)
-    need_usage_refresh = (f"{prefix}-5h" not in stdin_buckets) or (
-        f"{prefix}-weekly" not in stdin_buckets
-    )
+    last_stdin_sig = str(cached.get("last_stdin_sig") or "")
+    last_stdin_change_at = float(cached.get("last_stdin_change_at") or 0)
+    last_usage_at = float(cached.get("last_usage_at") or 0)
+    usage_buckets = dict(cached.get("usage_buckets") or {})
+    prev_buckets = dict(cached.get("buckets") or {})
 
-    buckets = dict(cached_buckets)
+    stdin_changed = False
     if stdin_buckets:
+        sig = buckets_signature(stdin_buckets)
+        if sig != last_stdin_sig:
+            stdin_changed = True
+            last_stdin_sig = sig
+            last_stdin_change_at = now
+
+    if stdin_buckets and (last_stdin_change_at >= last_usage_at or not usage_buckets):
+        buckets = dict(usage_buckets)
         buckets.update(stdin_buckets)
+        fresh_at = max(last_stdin_change_at, last_usage_at, now if stdin_changed else 0)
+        source = "stdin"
+    elif usage_buckets:
+        buckets = dict(stdin_buckets)
+        buckets.update(usage_buckets)
+        fresh_at = last_usage_at
+        source = "usage_cmd"
+    elif stdin_buckets:
+        buckets = dict(stdin_buckets)
+        fresh_at = now
+        source = "stdin"
+    else:
+        buckets = prev_buckets
+        fresh_at = float(cached.get("fetched_at") or 0)
+        source = str(cached.get("source") or "cache")
+
+    if stdin_changed or (plan_tier and plan_tier != cached.get("plan_tier")) or (
+        stdin_buckets and not cached.get("buckets")
+    ):
         write_json_atomic(
             LAST_OK_FILE,
             {
                 "buckets": buckets,
+                "usage_buckets": usage_buckets,
                 "plan_tier": plan_tier,
-                "fetched_at": now,
-                "source": "merged" if cached_buckets else "stdin",
+                "last_stdin_sig": last_stdin_sig,
+                "last_stdin_change_at": last_stdin_change_at,
+                "last_usage_at": last_usage_at,
+                "fetched_at": fresh_at or now,
+                "source": source,
             },
         )
-    elif plan_tier and cached and cached.get("plan_tier") != plan_tier:
-        cached["plan_tier"] = plan_tier
-        write_json_atomic(LAST_OK_FILE, cached)
 
-    if need_usage_refresh:
+    prefix = group_prefix(model_name)
+    missing_bucket = (f"{prefix}-5h" not in stdin_buckets) or (
+        f"{prefix}-weekly" not in stdin_buckets
+    )
+    freshest_live_at = max(last_stdin_change_at, last_usage_at)
+    if missing_bucket or (now - freshest_live_at >= interval):
         maybe_spawn_refresh(is_active)
 
     if not buckets:
         msg = "等待账单" if no_color else "\033[1;93m等待账单\033[0m"
         return right_align(msg, cols)
 
-    fetched_at = float(cached.get("fetched_at") or now)
-    interval = ACTIVE_INTERVAL if is_active else IDLE_INTERVAL
     stale = False
-    if not stdin_buckets and (meta.get("last_error") or (now - fetched_at > interval * 2)):
+    if not stdin_buckets and (
+        meta.get("last_error") or (fresh_at > 0 and now - fresh_at > interval * 2)
+    ):
         stale = True
 
     selected = pick_buckets(buckets, model_name)
     bucket_segments = [
-        format_bucket_segment(bid, b, fetched_at, no_color) for bid, b in selected
+        format_bucket_segment(bid, b, fresh_at or now, no_color) for bid, b in selected
     ]
 
     if no_color:
@@ -883,25 +1035,35 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 AGY_STATUSLINE_EOF
+    if [ "$existed" -eq 1 ] && command -v cmp >/dev/null 2>&1 && cmp -s "$tmp" "$dest"; then
+        rm -f "$tmp"
+        printf '%s\n' "unchanged"
+        return 0
+    fi
     chmod 755 "$tmp" && mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
+    if [ "$existed" -eq 1 ]; then
+        printf '%s\n' "updated"
+    else
+        printf '%s\n' "created"
+    fi
 }
 
 configure_agy_cli() {
     local default_user="root" user="" home_dir="" group="" py_bin=""
     local agy_bin="" agy_dir="" settings_file="" status_dir="" status_file=""
-    local raw_models="" selected_model="" custom_model="" ans_rc=0
-    local choice="" model_count=0
+    local raw_models="" selected_model="" custom_model="" current_model=""
+    local is_update=0 choice="" model_count=0 status_state="" settings_state=""
 
     if [ ! -t 0 ]; then
         say_err "配置反重力 CLI 需要交互选择模型和思考档位，不能用管道运行。"
         return 1
     fi
 
-    say_info "本项用于配置 Google Antigravity CLI（agy）："
+    say_info "本项用于配置或更新 Google Antigravity CLI（agy）："
     say_info "  - 始终批准：工具、改文件、跑命令与产出物默认自动批准（保留拒绝规则与模型主动提问）"
-    say_info "  - 默认模型与思考档位：由你现场选定，不替你挑推荐档"
+    say_info "  - 默认模型与思考档位：由你现场选定，不替你挑推荐档；已配置过再次运行默认保留现模型并更新脚本"
     say_info "  - 工作中发新消息：立即发送进当前轮（Alt+M 可单次切回排队）"
-    say_info "  - 底部实时额度栏：显示套餐名 + 5h 剩余/重置 + 周剩余/重置（不写已用）"
+    say_info "  - 底部实时额度栏：显示套餐名 + 5h 剩余/重置 + 周剩余/重置（不写已用，接近实时更新）"
     echo ""
 
     if [ "$(id -u)" -ne 0 ]; then
@@ -909,7 +1071,7 @@ configure_agy_cli() {
     elif [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && id "$SUDO_USER" >/dev/null 2>&1; then
         default_user="$SUDO_USER"
     fi
-    read -rp "要给哪个用户配置反重力 CLI？[默认 ${default_user}]: " user || return 1
+    read -rp "要给哪个用户配置/更新反重力 CLI？[默认 ${default_user}]: " user || return 1
     user="$(printf '%s' "$user" | tr -d '[:space:]')"
     [ -n "$user" ] || user="$default_user"
     case "$user" in
@@ -938,10 +1100,30 @@ configure_agy_cli() {
     status_dir="${home_dir}/.config/antigravity-cli"
     status_file="${status_dir}/statusline.py"
 
+    # 检测是否已经配置过（已配置则进入更新模式）
+    if [ -f "$status_file" ] || [ -f "$settings_file" ]; then
+        current_model="$("$py_bin" -c '
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if p.is_file():
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and isinstance(d.get("model"), str):
+            print(d["model"].strip())
+    except Exception:
+        pass
+' "$settings_file" 2>/dev/null || true)"
+        if [ -f "$status_file" ]; then
+            is_update=1
+            say_info "检测到 ${user} 已安装过反重力 CLI 配置（当前模型：${current_model:-未设置}），本次运行将执行更新。"
+        fi
+    fi
+
     # 查找目标用户可用的 agy 命令
     agy_bin="$(run_as_user "$user" 'command -v agy 2>/dev/null || true' | tail -n 1 | tr -d '\r')"
     if [ -z "$agy_bin" ]; then
-        for cand in "${home_dir}/.local/bin/agy" /usr/local/bin/agy /usr/bin/agy; do
+        for cand in "${home_dir}/.local/bin/agy" /opt/homebrew/bin/agy /usr/local/bin/agy /usr/bin/agy; do
             if [ -x "$cand" ]; then
                 agy_bin="$cand"
                 break
@@ -954,7 +1136,7 @@ configure_agy_cli() {
         say_info "正在读取当前账号真实的模型与思考档位列表，请稍候…"
         raw_models="$(run_as_user "$user" "\"${agy_bin}\" models 2>/dev/null || true")"
     else
-        say_warn "当前未检测到 agy 命令，仍可提前写入配置与额度状态栏脚本。"
+        say_warn "当前未检测到 agy 命令，仍可提前写入/更新配置与额度状态栏脚本。"
     fi
 
     # 解析 agy models 输出，按模型列表供用户交互选择
@@ -967,7 +1149,6 @@ configure_agy_cli() {
 import re, sys
 lines = []
 for raw in sys.stdin.read().splitlines():
-    # 清理旋转动画残余（\r 后取最后一段）与 ANSI 序列
     part = raw.split("\r")[-1]
     part = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", part).strip()
     if not part or "Fetching available models" in part:
@@ -986,10 +1167,22 @@ for mid, label in lines:
         say_info "说明：括号里的 Low / Medium / High / XHigh 是思考档位（effort），不是另一个模型；Orchestrator 系列为固定思考档位。"
         echo "当前可选的模型与思考档位："
         awk -F'\t' '{ printf " %2d. %s\n", NR, $2 }' "$parsed_file"
-        echo "  0. 暂不修改默认模型（保留现有设置）"
+        if [ -n "$current_model" ]; then
+            echo "  0. 保持当前模型不变（${current_model}）"
+        else
+            echo "  0. 暂不修改默认模型（保留现有设置）"
+        fi
         while true; do
-            read -rp "请选择默认模型与思考档位编号 [0-${model_count}]: " choice || { cleanup_io; return 1; }
+            if [ "$is_update" -eq 1 ] && [ -n "$current_model" ]; then
+                read -rp "请选择编号 [0-${model_count}，直接回车保持 ${current_model}]: " choice || { cleanup_io; return 1; }
+            else
+                read -rp "请选择默认模型与思考档位编号 [0-${model_count}]: " choice || { cleanup_io; return 1; }
+            fi
             choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
+            if [ -z "$choice" ] && [ "$is_update" -eq 1 ]; then
+                selected_model=""
+                break
+            fi
             case "$choice" in
                 0)
                     selected_model=""
@@ -1010,32 +1203,33 @@ for mid, label in lines:
         done
     else
         say_warn "未能拉取实时模型列表（可能尚未安装 agy 或尚未登录账号）。"
-        read -rp "如需指定默认模型标签请直接输入（例如 Gemini 4 Neon (High)），直接回车则暂不修改模型: " custom_model || { cleanup_io; return 1; }
+        if [ -n "$current_model" ]; then
+            read -rp "如需更换模型请输入新标签，直接回车保持当前模型（${current_model}）: " custom_model || { cleanup_io; return 1; }
+        else
+            read -rp "如需指定默认模型标签请直接输入（例如 Gemini 4 Neon (High)），直接回车则暂不修改模型: " custom_model || { cleanup_io; return 1; }
+        fi
         selected_model="$(printf '%s' "$custom_model" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
     fi
     rm -f "$parsed_file"
     ERR_FILE=""
 
-    # 准备目录并写入状态栏脚本
+    # 准备目录并写入/更新状态栏脚本
     mkdir -p "${home_dir}/.gemini" "$agy_dir" "${home_dir}/.config" "$status_dir" || {
         say_err "无法创建配置目录"
         return 1
     }
-    if ! write_agy_statusline_script "$status_file"; then
+    status_state="$(write_agy_statusline_script "$status_file")" || {
         say_err "写入状态栏脚本失败：${status_file}"
         return 1
-    fi
+    }
 
-    # 合并更新 settings.json（保留原有 permissions / trustedWorkspaces / gcp 等）
-    local backup_note=""
-    if [ -f "$settings_file" ]; then
-        backup_note="${settings_file}.bak.$(date +%Y%m%d%H%M%S)"
-        cp -p "$settings_file" "$backup_note" || backup_note=""
-    fi
-
-    if ! "$py_bin" - "$settings_file" "$py_bin" "$status_file" "$selected_model" <<'PY_UPDATE_SETTINGS'
+    # 合并更新 settings.json（保留原有 permissions / trustedWorkspaces / gcp 等；仅在有变化时备份与写入）
+    local backup_note="" py_out=""
+    py_out="$("$py_bin" - "$settings_file" "$py_bin" "$status_file" "$selected_model" <<'PY_UPDATE_SETTINGS'
+import datetime
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -1044,38 +1238,55 @@ py_bin = sys.argv[2]
 status_file = sys.argv[3]
 selected_model = sys.argv[4]
 
+existed = settings_path.is_file()
+old_raw = ""
 data = {}
-if settings_path.is_file():
-    raw = settings_path.read_text(encoding="utf-8").strip()
-    if raw:
-        loaded = json.loads(raw)
+if existed:
+    old_raw = settings_path.read_text(encoding="utf-8")
+    if old_raw.strip():
+        loaded = json.loads(old_raw)
         if not isinstance(loaded, dict):
             raise ValueError("settings.json 根节点不是 JSON 对象")
         data = loaded
 
-data["agentMode"] = "accept-edits"
-data["toolPermission"] = "always-proceed"
-data["artifactReviewPolicy"] = "always-proceed"
-data["allowNonWorkspaceAccess"] = True
-data["queuedMessages"] = "send-immediately"
-data["statusLine"] = {
+new_data = dict(data)
+new_data["agentMode"] = "accept-edits"
+new_data["toolPermission"] = "always-proceed"
+new_data["artifactReviewPolicy"] = "always-proceed"
+new_data["allowNonWorkspaceAccess"] = True
+new_data["queuedMessages"] = "send-immediately"
+new_data["statusLine"] = {
     "type": "command",
     "command": f"{py_bin} {status_file}",
     "enabled": True,
     "stack_with_default": True,
 }
 if selected_model:
-    data["model"] = selected_model
+    new_data["model"] = selected_model
+
+if existed and new_data == data:
+    print("unchanged\t")
+    sys.exit(0)
+
+backup_path = ""
+if existed:
+    ts = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+    bp = settings_path.with_name(f"settings.json.bak.{ts}")
+    shutil.copy2(settings_path, bp)
+    backup_path = str(bp)
 
 tmp = settings_path.with_name(f".settings.json.tmp.{os.getpid()}")
-tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+tmp.write_text(json.dumps(new_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 os.chmod(tmp, 0o600)
 os.replace(tmp, settings_path)
+print(("updated" if existed else "created") + "\t" + backup_path)
 PY_UPDATE_SETTINGS
-    then
-        say_err "写入 ${settings_file} 失败（如原文件 JSON 损坏请检查备份）。"
+    )" || {
+        say_err "写入 ${settings_file} 失败（如原文件 JSON 损坏请检查原文件）。"
         return 1
-    fi
+    }
+    settings_state="$(printf '%s' "$py_out" | awk -F'\t' '{print $1}')"
+    backup_note="$(printf '%s' "$py_out" | awk -F'\t' '{print $2}')"
 
     # 修正归属权与权限
     if [ "$(id -u)" -eq 0 ]; then
@@ -1107,21 +1318,37 @@ PY_UPDATE_SETTINGS
     fi
 
     echo ""
-    say_ok "反重力 CLI 配置已写入完成："
-    echo "  - 配置文件：${settings_file}"
+    if [ "$is_update" -eq 1 ]; then
+        say_ok "反重力 CLI 配置更新完成："
+    else
+        say_ok "反重力 CLI 配置写入完成："
+    fi
+    case "$settings_state" in
+        created)   echo "  - 配置文件：${settings_file}（新建）" ;;
+        updated)   echo "  - 配置文件：${settings_file}（已更新）" ;;
+        unchanged) echo "  - 配置文件：${settings_file}（已是最新，未改动）" ;;
+    esac
     [ -n "$backup_note" ] && echo "  - 旧配置备份：${backup_note}"
-    echo "  - 额度脚本：${status_file}"
+    case "$status_state" in
+        created)   echo "  - 额度脚本：${status_file}（新建）" ;;
+        updated)   echo "  - 额度脚本：${status_file}（已更新，无需重启 agy 即刻生效）" ;;
+        unchanged) echo "  - 额度脚本：${status_file}（已是最新）" ;;
+    esac
     if [ -n "$selected_model" ]; then
         echo "  - 默认模型与思考档位：${selected_model}"
+    elif [ -n "$current_model" ]; then
+        echo "  - 默认模型与思考档位：保持当前 ${current_model}"
     else
-        echo "  - 默认模型与思考档位：保持原设置未改（可在 agy 内用 /model 和 /effort 修改）"
+        echo "  - 默认模型与思考档位：未指定（可在 agy 内用 /model 和 /effort 修改）"
     fi
     echo "  - 始终批准：已开启（agentMode=accept-edits, toolPermission=always-proceed, artifactReviewPolicy=always-proceed, allowNonWorkspaceAccess=true）"
     echo "  - 工作中发新消息：已设为立即发送（queuedMessages=send-immediately，Alt+M 可单次切回排队）"
-    echo "  - 底部额度栏：画在输入框下方自定义状态栏并靠右对齐，显示套餐名 + 5h剩/重置 + 周剩/重置（不写已用）；无数据时显示“等待账单”，失败沿用上次并标 [上次]"
+    echo "  - 底部额度栏：优先用 agy 实时 stdin 推送，stdin 未变时按 30s（工作中）/ 60s（空闲）后台现查 /usage 取最新值，倒计时按实时时钟计算；显示套餐名 + 5h剩/重置 + 周剩/重置（不写已用）"
     echo "  - 回车与提示音：保持产品默认（Enter=发送，无自定义响铃）"
     echo "  - 仍会询问或拦截：模型主动澄清提问已保留；你写的 permissions.deny/ask 规则、受保护系统配置文件与目录信任确认仍生效"
-    say_warn "如果当前已打开 agy，请退出并重新启动 agy 使配置生效。"
+    if [ "$settings_state" != "unchanged" ]; then
+        say_warn "如果当前已打开 agy，请退出并重新启动 agy 使 settings.json 变更生效。"
+    fi
     return 0
 }
 
@@ -1162,23 +1389,29 @@ show_menu() {
 main() {
     local action="${1:-}"
     case "$action" in
+        update)
+            self_update_if_installed "force"
+            return $?
+            ;;
         check)
+            self_update_if_installed "auto" "$@"
             need_root
             install_shortcut || true
             check_server
             ;;
         password)
+            self_update_if_installed "auto" "$@"
             need_root
             install_shortcut || true
             set_login_password
             ;;
         agy)
-            if [ "$(id -u)" -eq 0 ]; then
-                install_shortcut || true
-            fi
+            self_update_if_installed "auto" "$@"
+            install_shortcut || true
             configure_agy_cli
             ;;
         ""|menu)
+            self_update_if_installed "auto" "$@"
             if [ ! -t 0 ]; then
                 say_err "检测到不是交互终端，菜单需要键盘输入，进不去。"
                 say_info "不要用 管道 | bash 的方式运行，请复制 README 里的一键运行命令。"
@@ -1189,7 +1422,7 @@ main() {
             show_menu
             ;;
         *)
-            say_err "未知参数：${action}（可用：check / password / agy）"
+            say_err "未知参数：${action}（可用：check / password / agy / update）"
             exit 1
             ;;
     esac

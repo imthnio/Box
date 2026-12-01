@@ -18,12 +18,17 @@ sh -c 'set -e; if [ "$(id -u)" -eq 0 ]; then run=""; elif command -v sudo >/dev/
 
 装好以后，在终端输入 `fuwuqi` 打开菜单。
 
+**再次运行即自动更新**：
+- 再次运行上方一键命令，或直接运行已安装的 `fuwuqi`（/ `fuwuqi update`），会自动从 GitHub 检查并更新到最新版本。
+- 电脑/服务器上已经配置过第 3 项（反重力 CLI）时，再次运行 `fuwuqi agy` 或菜单第 3 项会自动进入**更新模式**：直接回车保持当前模型，平滑升级 `statusline.py` 与 `settings.json`（保留现有拒绝规则与信任目录）。
+
 只跑某一项：
 
 ```sh
 fuwuqi check
 fuwuqi password
 fuwuqi agy
+fuwuqi update
 ```
 
 ## 菜单
