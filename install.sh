@@ -10,7 +10,8 @@
 #   4. 清理本机 CLI 聊天记录（扫描 Claude / 反重力 / Grok / Codex 等，交互选择清理）
 #   5. 清理本机垃圾（系统与开发缓存 / 卸载残留 / 无用代码仓库备份等，交互选择清理）
 #   6. 管理本机 IPv6 出口（禁止 / 开启本机 IPv6 出站 / 设置 IPv4 优先）
-#   7–9. 还没写，先占着位置
+#   7. 管理本机 IPv4 出口（禁止 / 开启本机 IPv4 出站）
+#   8–9. 还没写，先占着位置
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -4523,7 +4524,21 @@ show_ipv6_status() {
 }
 
 ipv6_egress_disable() {
-    local backend="" persist="" v6_check="" v4_check=""
+    local backend="" persist="" v6_check="" v4_check="" v4_fw=""
+
+    v4_fw="$(ipv4_fw_status 2>/dev/null || echo 'none')"
+    if [ "$v4_fw" != "none" ]; then
+        say_warn "注意：当前工具箱已禁止本机 IPv4 出口（${v4_fw}）！继续禁止 IPv6 出口将导致本机无任何外网出口。"
+        if [ -t 0 ] || [ "${FUWUQI_ALLOW_NONTTY:-0}" = "1" ]; then
+            local ans_rc=0
+            ask_yes "确认仍要同时禁止 IPv6 出口吗？[y/N]: " 0
+            ans_rc=$?
+            if [ "$ans_rc" -ne 0 ]; then
+                say_info "已取消。如需改走 IPv4 出口，请先执行 fuwuqi ipv4 on。"
+                return 1
+            fi
+        fi
+    fi
 
     say_info "正在禁止本机 IPv6 出口（保留 ::1 回环、保留已建立入站连接含 IPv6 SSH、保留网卡 NDP）…"
     write_ipv6_egress_helper || { say_err "写入规则脚本失败：${IPV6_HELPER}"; return 1; }
@@ -4701,6 +4716,406 @@ manage_ipv6_egress() {
     done
 }
 
+# ==================== 7. 管理本机 IPv4 出口 ====================
+IPV4_HELPER="/usr/local/sbin/fuwuqi-ipv4-egress.sh"
+IPV4_SERVICE="/etc/systemd/system/fuwuqi-ipv4-egress.service"
+IPV4_OPENRC_START="/etc/local.d/fuwuqi-ipv4-egress.start"
+
+# 写入独立的 IPv4 出口防火墙规则执行脚本（开机持久化复用）
+write_ipv4_egress_helper() {
+    local dir tmp
+    dir="$(dirname "$IPV4_HELPER")"
+    mkdir -p "$dir" || return 1
+    tmp="$(mktemp "${dir}/.fuwuqi-ipv4.XXXXXX")" || return 1
+    cat >"$tmp" <<'IPV4_HELPER_EOF'
+#!/bin/sh
+# Managed by Box Toolbox (fuwuqi ipv4) - isolated IPv4 outbound egress guard
+
+NFT_TABLE="fuwuqi_ipv4_egress"
+IPT_CHAIN="FUWUQI_IPV4_EGRESS"
+
+clear_nft() {
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table ip "$NFT_TABLE" >/dev/null 2>&1 || true
+    fi
+}
+
+clear_iptables() {
+    if command -v iptables >/dev/null 2>&1; then
+        while iptables -C OUTPUT -j "$IPT_CHAIN" >/dev/null 2>&1; do
+            iptables -D OUTPUT -j "$IPT_CHAIN" >/dev/null 2>&1 || break
+        done
+        iptables -F "$IPT_CHAIN" >/dev/null 2>&1 || true
+        iptables -X "$IPT_CHAIN" >/dev/null 2>&1 || true
+    fi
+}
+
+apply_nft() {
+    command -v nft >/dev/null 2>&1 || return 1
+    clear_nft
+    nft -f - >/dev/null 2>&1 <<EOF
+table ip ${NFT_TABLE} {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        oifname "lo" accept
+        ip daddr 127.0.0.0/8 accept
+        ct state established,related accept
+        ip daddr 169.254.0.0/16 accept
+        udp sport 68 udp dport 67 accept
+        udp dport 53 accept
+        tcp dport 53 accept
+        ip protocol { 41, 47, 50, 51, 115 } accept
+        udp dport 1701 accept
+        udp sport 1701 accept
+        meta l4proto tcp reject with tcp reset
+        reject with icmp type admin-prohibited
+    }
+}
+EOF
+    if [ $? -eq 0 ]; then
+        return 0
+    fi
+    # 某些精简容器缺少 nf_conntrack 或 tcp-reset，降级重试一次
+    clear_nft
+    nft -f - >/dev/null 2>&1 <<EOF
+table ip ${NFT_TABLE} {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        oifname "lo" accept
+        ip daddr 127.0.0.0/8 accept
+        ip daddr 169.254.0.0/16 accept
+        udp sport 68 udp dport 67 accept
+        udp dport 53 accept
+        tcp dport 53 accept
+        ip protocol { 41, 47, 50, 51, 115 } accept
+        udp dport 1701 accept
+        udp sport 1701 accept
+        reject with icmp type admin-prohibited
+    }
+}
+EOF
+    return $?
+}
+
+apply_iptables() {
+    command -v iptables >/dev/null 2>&1 || return 1
+    clear_iptables
+    iptables -N "$IPT_CHAIN" >/dev/null 2>&1 || return 1
+    iptables -A "$IPT_CHAIN" -o lo -j ACCEPT || { clear_iptables; return 1; }
+    iptables -A "$IPT_CHAIN" -d 127.0.0.0/8 -j ACCEPT || { clear_iptables; return 1; }
+    iptables -A "$IPT_CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT >/dev/null 2>&1 \
+        || iptables -A "$IPT_CHAIN" -m state --state ESTABLISHED,RELATED -j ACCEPT >/dev/null 2>&1 \
+        || true
+    iptables -A "$IPT_CHAIN" -d 169.254.0.0/16 -j ACCEPT || { clear_iptables; return 1; }
+    iptables -A "$IPT_CHAIN" -p udp --sport 68 --dport 67 -j ACCEPT >/dev/null 2>&1 || true
+    iptables -A "$IPT_CHAIN" -p udp --dport 53 -j ACCEPT >/dev/null 2>&1 || true
+    iptables -A "$IPT_CHAIN" -p tcp --dport 53 -j ACCEPT >/dev/null 2>&1 || true
+    iptables -A "$IPT_CHAIN" -p 41 -j ACCEPT >/dev/null 2>&1 || true
+    iptables -A "$IPT_CHAIN" -p 47 -j ACCEPT >/dev/null 2>&1 || true
+    iptables -A "$IPT_CHAIN" -p 50 -j ACCEPT >/dev/null 2>&1 || true
+    iptables -A "$IPT_CHAIN" -p 51 -j ACCEPT >/dev/null 2>&1 || true
+    iptables -A "$IPT_CHAIN" -p 115 -j ACCEPT >/dev/null 2>&1 || true
+    iptables -A "$IPT_CHAIN" -p udp --dport 1701 -j ACCEPT >/dev/null 2>&1 || true
+    iptables -A "$IPT_CHAIN" -p udp --sport 1701 -j ACCEPT >/dev/null 2>&1 || true
+    iptables -A "$IPT_CHAIN" -p tcp -j REJECT --reject-with tcp-reset >/dev/null 2>&1 || true
+    iptables -A "$IPT_CHAIN" -j REJECT --reject-with icmp-admin-prohibited >/dev/null 2>&1 \
+        || iptables -A "$IPT_CHAIN" -j DROP \
+        || { clear_iptables; return 1; }
+    iptables -I OUTPUT 1 -j "$IPT_CHAIN" || { clear_iptables; return 1; }
+    return 0
+}
+
+check_status() {
+    if command -v nft >/dev/null 2>&1 && nft list table ip "$NFT_TABLE" >/dev/null 2>&1; then
+        echo "nft"
+        return 0
+    fi
+    if command -v iptables >/dev/null 2>&1 && iptables -C OUTPUT -j "$IPT_CHAIN" >/dev/null 2>&1; then
+        echo "iptables"
+        return 0
+    fi
+    echo "none"
+    return 1
+}
+
+case "${1:-}" in
+    apply)
+        clear_nft
+        clear_iptables
+        if apply_nft; then
+            echo "nft"
+            exit 0
+        fi
+        if apply_iptables; then
+            echo "iptables"
+            exit 0
+        fi
+        exit 1
+        ;;
+    clear)
+        clear_nft
+        clear_iptables
+        exit 0
+        ;;
+    status)
+        check_status
+        ;;
+    *)
+        echo "Usage: $0 {apply|clear|status}" >&2
+        exit 2
+        ;;
+esac
+IPV4_HELPER_EOF
+    chmod 755 "$tmp" && mv -f "$tmp" "$IPV4_HELPER" || { rm -f "$tmp"; return 1; }
+}
+
+ipv4_fw_status() {
+    if command -v nft >/dev/null 2>&1 && nft list table ip fuwuqi_ipv4_egress >/dev/null 2>&1; then
+        printf '%s\n' "nft"
+        return 0
+    fi
+    if command -v iptables >/dev/null 2>&1 && iptables -C OUTPUT -j FUWUQI_IPV4_EGRESS >/dev/null 2>&1; then
+        printf '%s\n' "iptables"
+        return 0
+    fi
+    printf '%s\n' "none"
+}
+
+ipv4_fw_clear_all() {
+    if [ -x "$IPV4_HELPER" ]; then
+        "$IPV4_HELPER" clear >/dev/null 2>&1 || true
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table ip fuwuqi_ipv4_egress >/dev/null 2>&1 || true
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        while iptables -C OUTPUT -j FUWUQI_IPV4_EGRESS >/dev/null 2>&1; do
+            iptables -D OUTPUT -j FUWUQI_IPV4_EGRESS >/dev/null 2>&1 || break
+        done
+        iptables -F FUWUQI_IPV4_EGRESS >/dev/null 2>&1 || true
+        iptables -X FUWUQI_IPV4_EGRESS >/dev/null 2>&1 || true
+    fi
+    if [ -f "$IPV4_SERVICE" ]; then
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl disable fuwuqi-ipv4-egress.service >/dev/null 2>&1 || true
+        fi
+        rm -f "$IPV4_SERVICE"
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+    fi
+    rm -f "$IPV4_OPENRC_START" "$IPV4_HELPER"
+}
+
+ipv4_install_persistence() {
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        cat >"$IPV4_SERVICE" <<EOF
+[Unit]
+Description=Box Toolbox - Block Outbound IPv4 Egress
+After=network-pre.target nftables.service netfilter-persistent.service ufw.service firewalld.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=${IPV4_HELPER} apply
+ExecStop=${IPV4_HELPER} clear
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable fuwuqi-ipv4-egress.service >/dev/null 2>&1 || true
+        printf '%s\n' "systemd"
+        return 0
+    elif [ -d /etc/local.d ]; then
+        cat >"$IPV4_OPENRC_START" <<EOF
+#!/bin/sh
+${IPV4_HELPER} apply >/dev/null 2>&1
+EOF
+        chmod 755 "$IPV4_OPENRC_START"
+        printf '%s\n' "openrc"
+        return 0
+    fi
+    printf '%s\n' "runtime-only"
+}
+
+show_ipv4_status() {
+    local v4_addrs="" default_routes="" fw="" gai="" v4_ip="" v6_ip="" persist="否"
+
+    echo ""
+    echo "========== 本机 IPv4 出口状态 =========="
+
+    if command -v ip >/dev/null 2>&1; then
+        v4_addrs="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $2": "$4}' | paste -sd ', ' - || true)"
+        default_routes="$(ip -4 route show default 2>/dev/null | head -n 2 | paste -sd '; ' - || true)"
+    fi
+    echo "本机 IPv4 地址 ：${v4_addrs:-无}"
+    echo "IPv4 默认路由  ：${default_routes:-无}"
+
+    fw="$(ipv4_fw_status)"
+    if [ -f "$IPV4_SERVICE" ] || [ -f "$IPV4_OPENRC_START" ]; then
+        persist="是（开机自动生效）"
+    fi
+    case "$fw" in
+        nft)      printf '出口拦截规则   ：%b已禁止 IPv4 出口（nftables 独立表，持久化：%s）%b\n' "$C_YELLOW" "$persist" "$C_NC" ;;
+        iptables) printf '出口拦截规则   ：%b已禁止 IPv4 出口（iptables 独立链，持久化：%s）%b\n' "$C_YELLOW" "$persist" "$C_NC" ;;
+        *)        printf '出口拦截规则   ：%b未拦截（允许 IPv4 出站）%b\n' "$C_GREEN" "$C_NC" ;;
+    esac
+
+    gai="$(ipv6_gai_status)"
+    case "$gai" in
+        managed-v4) echo "地址优先级     ：IPv4 优先（由工具箱写入 /etc/gai.conf）" ;;
+        manual-v4)  echo "地址优先级     ：IPv4 优先（系统原有 /etc/gai.conf 配置）" ;;
+        *)          echo "地址优先级     ：默认（双栈域名默认 IPv6 优先）" ;;
+    esac
+
+    echo -n "IPv4 出口实测  ："
+    v4_ip="$(ipv6_probe_ip 4 || true)"
+    if [ -n "$v4_ip" ]; then
+        printf '%b✓ 可通（出口 IPv4：%s）%b\n' "$C_GREEN" "$v4_ip" "$C_NC"
+    else
+        printf '%b✗ 已禁止或不可达%b\n' "$C_YELLOW" "$C_NC"
+    fi
+
+    echo -n "IPv6 出口实测  ："
+    v6_ip="$(ipv6_probe_ip 6 || true)"
+    if [ -n "$v6_ip" ]; then
+        printf '%b✓ 可通（出口 IPv6：%s）%b\n' "$C_GREEN" "$v6_ip" "$C_NC"
+    else
+        printf '%b✗ 不可达%b\n' "$C_RED" "$C_NC"
+    fi
+    echo "========================================"
+}
+
+ipv4_egress_disable() {
+    local force="${1:-0}" interactive="${2:-0}"
+    local v6_fw="" v6_pre="" backend="" persist="" v4_check="" v6_check="" ans_rc=0
+
+    v6_fw="$(ipv6_fw_status)"
+    v6_pre="$(ipv6_probe_ip 6 || true)"
+    if [ "$force" -ne 1 ] && { [ "$v6_fw" != "none" ] || [ -z "$v6_pre" ]; }; then
+        if [ "$v6_fw" != "none" ]; then
+            say_warn "检测到本机 IPv6 出口当前已被工具箱禁止（${v6_fw}）！"
+            say_warn "如果现在再禁止 IPv4 出口，本机将完全没有外网出口（请先运行 fuwuqi ipv6 on 恢复 IPv6）。"
+        else
+            say_warn "实测本机当前 IPv6 出口不可达！如果现在禁止 IPv4 出口，本机将无法访问任何外网（已连上的 SSH 不会断）。"
+        fi
+        if [ "$interactive" -eq 1 ]; then
+            ask_yes "确认仍要禁止本机 IPv4 出口吗？[y/N]: " 0
+            ans_rc=$?
+            if [ "$ans_rc" -ne 0 ]; then
+                say_info "已取消。"
+                return 1
+            fi
+        else
+            say_err "为防止本机完全断网已中止；如确认要强制禁止，请执行：fuwuqi ipv4 off --force"
+            return 1
+        fi
+    fi
+
+    say_info "正在禁止本机 IPv4 出口（保留 127.0.0.0/8 回环、已建立入站连接含 IPv4 SSH、DHCP、DNS、云元数据与隧道封装）…"
+    write_ipv4_egress_helper || { say_err "写入规则脚本失败：${IPV4_HELPER}"; return 1; }
+
+    backend="$("$IPV4_HELPER" apply 2>/dev/null || true)"
+    if [ -z "$backend" ]; then
+        say_err "当前系统缺少可用的 nftables / iptables，无法配置 IPv4 出口拦截。"
+        rm -f "$IPV4_HELPER"
+        return 1
+    fi
+
+    persist="$(ipv4_install_persistence)"
+    # 若此前工具箱写过 IPv4 优先，自动移除，让双栈域名直接优先走 IPv6
+    ipv6_gai_clear_managed || true
+
+    say_ok "已通过 ${backend} 禁止本机 IPv4 出口。"
+    case "$persist" in
+        systemd) echo "  - 开机持久化：已启用 systemd 服务（fuwuqi-ipv4-egress.service）" ;;
+        openrc)  echo "  - 开机持久化：已写入 OpenRC 启动脚本（${IPV4_OPENRC_START}）" ;;
+        *)       say_warn "当前环境无 systemd/OpenRC，本次规则重启后需重新执行。" ;;
+    esac
+    echo "  - 规则特点：主动拒绝新出站 IPv4（程序毫秒级切到 IPv6，不卡超时），不踢 IPv4 SSH，不影响 IPv4 DNS 解析与底层隧道。"
+
+    v4_check="$(ipv6_probe_ip 4 || true)"
+    v6_check="$(ipv6_probe_ip 6 || true)"
+    if [ -z "$v4_check" ]; then
+        say_ok "实测验证：IPv4 出口已阻断。"
+    else
+        say_warn "实测仍检测到 IPv4 出口（${v4_check}），可能经由本机代理环境变量转发，请检查 http_proxy/https_proxy。"
+    fi
+    if [ -n "$v6_check" ]; then
+        say_ok "实测验证：IPv6 出口正常（${v6_check}）。"
+    else
+        say_warn "实测 IPv6 出口不可达！如需恢复 IPv4 出口请执行：fuwuqi ipv4 on"
+    fi
+}
+
+ipv4_egress_enable() {
+    local v4_check=""
+    say_info "正在开启并恢复本机 IPv4 出口…"
+    ipv4_fw_clear_all
+    say_ok "已移除工具箱的全部 IPv4 出口拦截规则与持久化服务。"
+
+    v4_check="$(ipv6_probe_ip 4 || true)"
+    if [ -n "$v4_check" ]; then
+        say_ok "实测验证：IPv4 出口已恢复畅通（出口 IPv4：${v4_check}）。"
+    else
+        say_warn "当前未检测到公网 IPv4 出口（若本机本身为纯 IPv6 机器属正常）。"
+    fi
+}
+
+manage_ipv4_egress() {
+    local sub="${1:-}" opt="${2:-}" force=0 c=""
+    [ "$opt" = "--force" ] || [ "$opt" = "-f" ] && force=1
+
+    case "$sub" in
+        status)
+            show_ipv4_status
+            return 0
+            ;;
+        off|disable|block)
+            need_root
+            ipv4_egress_disable "$force" 0
+            return $?
+            ;;
+        on|enable|allow)
+            need_root
+            ipv4_egress_enable
+            return $?
+            ;;
+        "")
+            ;;
+        *)
+            say_err "未知子参数：${sub}（可用：fuwuqi ipv4 [status|on|off]）"
+            return 1
+            ;;
+    esac
+
+    if [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
+        say_err "交互管理 IPv4 出口需要终端输入；命令行可直接执行：fuwuqi ipv4 status / on / off"
+        return 1
+    fi
+
+    need_root
+    while true; do
+        show_ipv4_status
+        echo ""
+        echo " 1. 禁止本机 IPv4 出口（安全拦截所有出站 IPv4，保留 SSH / 回环 / DHCP / DNS / 隧道，重启持久）"
+        echo " 2. 开启本机 IPv4 出口（移除所有拦截规则，恢复正常 IPv4 出站）"
+        echo " 3. 刷新检测状态"
+        echo " 0. 返回"
+        read -rp "请选择 [0-3]: " c || return 0
+        c="$(printf '%s' "$c" | tr -d '[:space:]')"
+        case "$c" in
+            1) ipv4_egress_disable 0 1 || true; pause || return 0 ;;
+            2) ipv4_egress_enable || true; pause || return 0 ;;
+            3) ;;
+            0|"") return 0 ;;
+            *) say_err "请输入 0~3 的数字" ;;
+        esac
+    done
+}
+
 todo_item() {
     say_info "这项还没写，后面再加。"
 }
@@ -4717,7 +5132,7 @@ show_menu() {
         echo " 4. 清理本机 CLI 聊天记录（Claude / 反重力 / Grok / Codex 等）"
         echo " 5. 清理本机垃圾（缓存 / 卸载残留 / 无用代码仓库备份等）"
         echo " 6. 管理本机 IPv6 出口（开启 / 禁止 IPv6 出站 / IPv4 优先）"
-        echo " 7. 待定"
+        echo " 7. 管理本机 IPv4 出口（开启 / 禁止 IPv4 出站）"
         echo " 8. 待定"
         echo " 9. 待定"
         echo " 0. 退出"
@@ -4731,7 +5146,8 @@ show_menu() {
             4) clean_cli_chats || true; pause || return 0 ;;
             5) clean_system_junk || true; pause || return 0 ;;
             6) manage_ipv6_egress || true ;;
-            7|8|9) todo_item; pause || return 0 ;;
+            7) manage_ipv4_egress || true ;;
+            8|9) todo_item; pause || return 0 ;;
             0) say_info "再见"; exit 0 ;;
             *) say_err "请输入 0~9 的数字" ;;
         esac
@@ -4780,6 +5196,12 @@ main() {
             install_shortcut || true
             manage_ipv6_egress "$@"
             ;;
+        ipv4)
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
+            install_shortcut || true
+            manage_ipv4_egress "$@"
+            ;;
         ""|menu)
             self_update_if_installed "auto" "$@"
             if [ ! -t 0 ]; then
@@ -4792,7 +5214,7 @@ main() {
             show_menu
             ;;
         *)
-            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / ipv6 / update）"
+            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / ipv6 / ipv4 / update）"
             exit 1
             ;;
     esac
