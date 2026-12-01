@@ -692,11 +692,15 @@ def run_background_refresh() -> None:
     write_json_atomic(META_FILE, meta)
 
     try:
+        refresh_env = dict(os.environ)
+        refresh_env["TERM"] = "dumb"
+        refresh_env["NO_COLOR"] = "1"
         proc = subprocess.run(
             [find_agy_bin(), "-p", "/usage", "--output-format", "json"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=refresh_env,
             text=True,
             timeout=35,
             check=False,
@@ -1134,7 +1138,7 @@ if p.is_file():
     if [ -n "$agy_bin" ]; then
         say_ok "检测到 agy：${agy_bin}"
         say_info "正在读取当前账号真实的模型与思考档位列表，请稍候…"
-        raw_models="$(run_as_user "$user" "\"${agy_bin}\" models 2>/dev/null || true")"
+        raw_models="$(run_as_user "$user" "TERM=dumb NO_COLOR=1 \"${agy_bin}\" models </dev/null 2>/dev/null || true")"
     else
         say_warn "当前未检测到 agy 命令，仍可提前写入/更新配置与额度状态栏脚本。"
     fi
@@ -1150,9 +1154,15 @@ import re, sys
 lines = []
 for raw in sys.stdin.read().splitlines():
     part = raw.split("\r")[-1]
-    part = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", part).strip()
+    part = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", part).strip()
     if not part or "Fetching available models" in part:
         continue
+    if "\t" in part:
+        mid, label = part.split("\t", 1)
+        mid, label = mid.strip(), label.strip()
+        if re.match(r"^[A-Za-z0-9._-]+$", mid) and label:
+            lines.append((mid, label))
+            continue
     m = re.match(r"^([A-Za-z0-9._-]+)\s{2,}(.+)$", part)
     if m:
         lines.append((m.group(1).strip(), m.group(2).strip()))
@@ -1310,7 +1320,7 @@ PY_UPDATE_SETTINGS
     [ -n "$test_home" ] && rm -rf "$test_home"
 
     if [ -n "$agy_bin" ]; then
-        if run_as_user "$user" "\"${agy_bin}\" --settings \"${settings_file}\" -p \"/effort\" --output-format json >/dev/null 2>&1"; then
+        if run_as_user "$user" "TERM=dumb NO_COLOR=1 \"${agy_bin}\" --settings \"${settings_file}\" -p \"/effort\" --output-format json </dev/null >/dev/null 2>&1"; then
             say_ok "agy 配置校验通过（settings.json 全部字段可被正常读取）。"
         else
             say_warn "agy 自检未返回成功（可能是尚未登录账号，配置文件本身为合法 JSON）。"
