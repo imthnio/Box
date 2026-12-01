@@ -9,7 +9,8 @@
 #   3. 配置反重力 CLI（始终批准 / 选模型与思考档 / 工作中立即发送 / 底部实时额度栏）
 #   4. 清理本机 CLI 聊天记录（扫描 Claude / 反重力 / Grok / Codex 等，交互选择清理）
 #   5. 清理本机垃圾（系统与开发缓存 / 卸载残留 / 无用代码仓库备份等，交互选择清理）
-#   6–9. 还没写，先占着位置
+#   6. 管理本机 IPv6 出口（禁止 / 开启本机 IPv6 出站 / 设置 IPv4 优先）
+#   7–9. 还没写，先占着位置
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -4177,6 +4178,529 @@ PY_CLEAN_SYSTEM_JUNK
     return "$rc"
 }
 
+# ==================== 6. 管理本机 IPv6 出口 ====================
+IPV6_HELPER="/usr/local/sbin/fuwuqi-ipv6-egress.sh"
+IPV6_SERVICE="/etc/systemd/system/fuwuqi-ipv6-egress.service"
+IPV6_OPENRC_START="/etc/local.d/fuwuqi-ipv6-egress.start"
+IPV6_SYSCTL_FILE="/etc/sysctl.d/99-fuwuqi-ipv6.conf"
+IPV6_GAI_FILE="/etc/gai.conf"
+IPV6_GAI_BEGIN="# fuwuqi-ipv6-v4first-begin"
+IPV6_GAI_END="# fuwuqi-ipv6-v4first-end"
+
+# 写入独立的 IPv6 出口防火墙规则执行脚本（开机持久化复用）
+write_ipv6_egress_helper() {
+    local dir tmp
+    dir="$(dirname "$IPV6_HELPER")"
+    mkdir -p "$dir" || return 1
+    tmp="$(mktemp "${dir}/.fuwuqi-ipv6.XXXXXX")" || return 1
+    cat >"$tmp" <<'IPV6_HELPER_EOF'
+#!/bin/sh
+# Managed by Box Toolbox (fuwuqi ipv6) - isolated IPv6 outbound egress guard
+
+NFT_TABLE="fuwuqi_ipv6_egress"
+IPT_CHAIN="FUWUQI_IPV6_EGRESS"
+
+clear_nft() {
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table ip6 "$NFT_TABLE" >/dev/null 2>&1 || true
+    fi
+}
+
+clear_ip6tables() {
+    if command -v ip6tables >/dev/null 2>&1; then
+        while ip6tables -C OUTPUT -j "$IPT_CHAIN" >/dev/null 2>&1; do
+            ip6tables -D OUTPUT -j "$IPT_CHAIN" >/dev/null 2>&1 || break
+        done
+        ip6tables -F "$IPT_CHAIN" >/dev/null 2>&1 || true
+        ip6tables -X "$IPT_CHAIN" >/dev/null 2>&1 || true
+    fi
+}
+
+apply_nft() {
+    command -v nft >/dev/null 2>&1 || return 1
+    clear_nft
+    nft -f - >/dev/null 2>&1 <<EOF
+table ip6 ${NFT_TABLE} {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        oifname "lo" accept
+        ct state established,related accept
+        ip6 daddr fe80::/10 accept
+        ip6 daddr ff02::/16 accept
+        meta l4proto tcp reject with tcp reset
+        reject with icmpv6 type admin-prohibited
+    }
+}
+EOF
+    if [ $? -eq 0 ]; then
+        return 0
+    fi
+    # 某些精简容器缺少 nf_conntrack 或 tcp-reset，降级重试一次
+    clear_nft
+    nft -f - >/dev/null 2>&1 <<EOF
+table ip6 ${NFT_TABLE} {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        oifname "lo" accept
+        ip6 daddr fe80::/10 accept
+        ip6 daddr ff02::/16 accept
+        reject with icmpv6 type admin-prohibited
+    }
+}
+EOF
+    return $?
+}
+
+apply_ip6tables() {
+    command -v ip6tables >/dev/null 2>&1 || return 1
+    clear_ip6tables
+    ip6tables -N "$IPT_CHAIN" >/dev/null 2>&1 || return 1
+    ip6tables -A "$IPT_CHAIN" -o lo -j ACCEPT || { clear_ip6tables; return 1; }
+    ip6tables -A "$IPT_CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT >/dev/null 2>&1 \
+        || ip6tables -A "$IPT_CHAIN" -m state --state ESTABLISHED,RELATED -j ACCEPT >/dev/null 2>&1 \
+        || true
+    ip6tables -A "$IPT_CHAIN" -d fe80::/10 -j ACCEPT || { clear_ip6tables; return 1; }
+    ip6tables -A "$IPT_CHAIN" -d ff02::/16 -j ACCEPT || { clear_ip6tables; return 1; }
+    ip6tables -A "$IPT_CHAIN" -p tcp -j REJECT --reject-with tcp-reset >/dev/null 2>&1 || true
+    ip6tables -A "$IPT_CHAIN" -j REJECT --reject-with icmp6-adm-prohibited >/dev/null 2>&1 \
+        || ip6tables -A "$IPT_CHAIN" -j DROP \
+        || { clear_ip6tables; return 1; }
+    ip6tables -I OUTPUT 1 -j "$IPT_CHAIN" || { clear_ip6tables; return 1; }
+    return 0
+}
+
+check_status() {
+    if command -v nft >/dev/null 2>&1 && nft list table ip6 "$NFT_TABLE" >/dev/null 2>&1; then
+        echo "nft"
+        return 0
+    fi
+    if command -v ip6tables >/dev/null 2>&1 && ip6tables -C OUTPUT -j "$IPT_CHAIN" >/dev/null 2>&1; then
+        echo "ip6tables"
+        return 0
+    fi
+    echo "none"
+    return 1
+}
+
+case "${1:-}" in
+    apply)
+        clear_nft
+        clear_ip6tables
+        if apply_nft; then
+            echo "nft"
+            exit 0
+        fi
+        if apply_ip6tables; then
+            echo "ip6tables"
+            exit 0
+        fi
+        exit 1
+        ;;
+    clear)
+        clear_nft
+        clear_ip6tables
+        exit 0
+        ;;
+    status)
+        check_status
+        ;;
+    *)
+        echo "Usage: $0 {apply|clear|status}" >&2
+        exit 2
+        ;;
+esac
+IPV6_HELPER_EOF
+    chmod 755 "$tmp" && mv -f "$tmp" "$IPV6_HELPER" || { rm -f "$tmp"; return 1; }
+}
+
+ipv6_fw_status() {
+    if command -v nft >/dev/null 2>&1 && nft list table ip6 fuwuqi_ipv6_egress >/dev/null 2>&1; then
+        printf '%s\n' "nft"
+        return 0
+    fi
+    if command -v ip6tables >/dev/null 2>&1 && ip6tables -C OUTPUT -j FUWUQI_IPV6_EGRESS >/dev/null 2>&1; then
+        printf '%s\n' "ip6tables"
+        return 0
+    fi
+    printf '%s\n' "none"
+}
+
+ipv6_fw_clear_all() {
+    if [ -x "$IPV6_HELPER" ]; then
+        "$IPV6_HELPER" clear >/dev/null 2>&1 || true
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table ip6 fuwuqi_ipv6_egress >/dev/null 2>&1 || true
+    fi
+    if command -v ip6tables >/dev/null 2>&1; then
+        while ip6tables -C OUTPUT -j FUWUQI_IPV6_EGRESS >/dev/null 2>&1; do
+            ip6tables -D OUTPUT -j FUWUQI_IPV6_EGRESS >/dev/null 2>&1 || break
+        done
+        ip6tables -F FUWUQI_IPV6_EGRESS >/dev/null 2>&1 || true
+        ip6tables -X FUWUQI_IPV6_EGRESS >/dev/null 2>&1 || true
+    fi
+    if [ -f "$IPV6_SERVICE" ]; then
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl disable fuwuqi-ipv6-egress.service >/dev/null 2>&1 || true
+        fi
+        rm -f "$IPV6_SERVICE"
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+    fi
+    rm -f "$IPV6_OPENRC_START" "$IPV6_HELPER"
+}
+
+ipv6_install_persistence() {
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        cat >"$IPV6_SERVICE" <<EOF
+[Unit]
+Description=Box Toolbox - Block Outbound IPv6 Egress
+After=network-pre.target nftables.service netfilter-persistent.service ufw.service firewalld.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=${IPV6_HELPER} apply
+ExecStop=${IPV6_HELPER} clear
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable fuwuqi-ipv6-egress.service >/dev/null 2>&1 || true
+        printf '%s\n' "systemd"
+        return 0
+    elif [ -d /etc/local.d ]; then
+        cat >"$IPV6_OPENRC_START" <<EOF
+#!/bin/sh
+${IPV6_HELPER} apply >/dev/null 2>&1
+EOF
+        chmod 755 "$IPV6_OPENRC_START"
+        printf '%s\n' "openrc"
+        return 0
+    fi
+    printf '%s\n' "runtime-only"
+}
+
+ipv6_gai_set_v4first() {
+    local tmp="" last_ch=""
+    if [ -f "$IPV6_GAI_FILE" ] && grep -qF "$IPV6_GAI_BEGIN" "$IPV6_GAI_FILE"; then
+        return 0
+    fi
+    tmp="$(mktemp /tmp/fuwuqi_gai.XXXXXX)" || return 1
+    if [ -f "$IPV6_GAI_FILE" ]; then
+        cat "$IPV6_GAI_FILE" >"$tmp"
+        if [ -s "$tmp" ]; then
+            last_ch="$(tail -c 1 "$tmp" | wc -l | tr -d '[:space:]')"
+            [ "$last_ch" = "0" ] && printf '\n' >>"$tmp"
+        fi
+    fi
+    {
+        printf '%s\n' "$IPV6_GAI_BEGIN"
+        printf 'precedence ::ffff:0:0/96  100\n'
+        printf '%s\n' "$IPV6_GAI_END"
+    } >>"$tmp"
+    chmod 644 "$tmp" && mv -f "$tmp" "$IPV6_GAI_FILE" || { rm -f "$tmp"; return 1; }
+}
+
+ipv6_gai_clear_managed() {
+    local tmp=""
+    [ -f "$IPV6_GAI_FILE" ] || return 0
+    grep -qF "$IPV6_GAI_BEGIN" "$IPV6_GAI_FILE" || return 0
+    tmp="$(mktemp /tmp/fuwuqi_gai.XXXXXX)" || return 1
+    awk -v b="$IPV6_GAI_BEGIN" -v e="$IPV6_GAI_END" '
+        $0 == b { skip=1; next }
+        $0 == e { skip=0; next }
+        !skip { print }
+    ' "$IPV6_GAI_FILE" >"$tmp"
+    chmod 644 "$tmp" && mv -f "$tmp" "$IPV6_GAI_FILE" || { rm -f "$tmp"; return 1; }
+}
+
+ipv6_gai_status() {
+    if [ -f "$IPV6_GAI_FILE" ] && grep -qF "$IPV6_GAI_BEGIN" "$IPV6_GAI_FILE"; then
+        printf '%s\n' "managed-v4"
+    elif [ -f "$IPV6_GAI_FILE" ] && grep -Eq '^[[:space:]]*precedence[[:space:]]+::ffff:0:0/96[[:space:]]+100' "$IPV6_GAI_FILE"; then
+        printf '%s\n' "manual-v4"
+    else
+        printf '%s\n' "default-v6"
+    fi
+}
+
+ipv6_probe_ip() {
+    local ver="$1" ip="" u=""
+    command -v curl >/dev/null 2>&1 || { printf '\n'; return 1; }
+    if [ "$ver" = "6" ]; then
+        for u in "https://api64.ipify.org" "https://ipv6.icanhazip.com" "https://ifconfig.me"; do
+            ip="$(curl -s6 --connect-timeout 3 --max-time 4 "$u" 2>/dev/null | tr -d '[:space:]' || true)"
+            case "$ip" in
+                *:*)
+                    if printf '%s' "$ip" | grep -Eq '^[0-9a-fA-F:]+$'; then
+                        printf '%s\n' "$ip"
+                        return 0
+                    fi
+                    ;;
+            esac
+        done
+    else
+        for u in "https://api.ipify.org" "https://ipv4.icanhazip.com" "https://ifconfig.me"; do
+            ip="$(curl -s4 --connect-timeout 3 --max-time 4 "$u" 2>/dev/null | tr -d '[:space:]' || true)"
+            if printf '%s' "$ip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
+                printf '%s\n' "$ip"
+                return 0
+            fi
+        done
+    fi
+    printf '\n'
+    return 1
+}
+
+ipv6_ssh_is_v6() {
+    local peer=""
+    peer="${SSH_CONNECTION:-${SSH_CLIENT:-}}"
+    case "$peer" in
+        *:*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+show_ipv6_status() {
+    local global_addrs="" default_routes="" sys_all="" sys_def=""
+    local fw="" gai="" v6_ip="" v4_ip="" persist="否"
+
+    echo ""
+    echo "========== 本机 IPv6 出口状态 =========="
+
+    if command -v ip >/dev/null 2>&1; then
+        global_addrs="$(ip -6 -o addr show scope global 2>/dev/null | awk '{print $2": "$4}' | paste -sd ', ' - || true)"
+        default_routes="$(ip -6 route show default 2>/dev/null | head -n 2 | paste -sd '; ' - || true)"
+    fi
+    echo "公网 IPv6 地址 ：${global_addrs:-无}"
+    echo "IPv6 默认路由  ：${default_routes:-无}"
+
+    sys_all="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo '?')"
+    sys_def="$(cat /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || echo '?')"
+    if [ "$sys_all" = "1" ] || [ "$sys_def" = "1" ]; then
+        printf '内核 IPv6 开关 ：%b已禁用（all=%s, default=%s）%b\n' "$C_YELLOW" "$sys_all" "$sys_def" "$C_NC"
+    else
+        printf '内核 IPv6 开关 ：%b已开启（all=%s, default=%s）%b\n' "$C_GREEN" "$sys_all" "$sys_def" "$C_NC"
+    fi
+
+    fw="$(ipv6_fw_status)"
+    if [ -f "$IPV6_SERVICE" ] || [ -f "$IPV6_OPENRC_START" ]; then
+        persist="是（开机自动生效）"
+    fi
+    case "$fw" in
+        nft)       printf '出口拦截规则   ：%b已禁止 IPv6 出口（nftables 独立表，持久化：%s）%b\n' "$C_YELLOW" "$persist" "$C_NC" ;;
+        ip6tables) printf '出口拦截规则   ：%b已禁止 IPv6 出口（ip6tables 独立链，持久化：%s）%b\n' "$C_YELLOW" "$persist" "$C_NC" ;;
+        *)         printf '出口拦截规则   ：%b未拦截（允许 IPv6 出站）%b\n' "$C_GREEN" "$C_NC" ;;
+    esac
+
+    gai="$(ipv6_gai_status)"
+    case "$gai" in
+        managed-v4) echo "地址优先级     ：IPv4 优先（由工具箱写入 /etc/gai.conf）" ;;
+        manual-v4)  echo "地址优先级     ：IPv4 优先（系统原有 /etc/gai.conf 配置）" ;;
+        *)          echo "地址优先级     ：默认（双栈域名默认 IPv6 优先）" ;;
+    esac
+
+    echo -n "IPv6 出口实测  ："
+    v6_ip="$(ipv6_probe_ip 6 || true)"
+    if [ -n "$v6_ip" ]; then
+        printf '%b✓ 可通（出口 IPv6：%s）%b\n' "$C_GREEN" "$v6_ip" "$C_NC"
+    else
+        printf '%b✗ 已禁止或不可达%b\n' "$C_YELLOW" "$C_NC"
+    fi
+
+    echo -n "IPv4 出口实测  ："
+    v4_ip="$(ipv6_probe_ip 4 || true)"
+    if [ -n "$v4_ip" ]; then
+        printf '%b✓ 可通（出口 IPv4：%s）%b\n' "$C_GREEN" "$v4_ip" "$C_NC"
+    else
+        printf '%b✗ 不可达%b\n' "$C_RED" "$C_NC"
+    fi
+    echo "========================================"
+}
+
+ipv6_egress_disable() {
+    local backend="" persist="" v6_check="" v4_check=""
+
+    say_info "正在禁止本机 IPv6 出口（保留 ::1 回环、保留已建立入站连接含 IPv6 SSH、保留网卡 NDP）…"
+    write_ipv6_egress_helper || { say_err "写入规则脚本失败：${IPV6_HELPER}"; return 1; }
+
+    backend="$("$IPV6_HELPER" apply 2>/dev/null || true)"
+    if [ -n "$backend" ]; then
+        persist="$(ipv6_install_persistence)"
+        ipv6_gai_set_v4first || say_warn "未能更新 /etc/gai.conf（防火墙出口拦截仍已生效）"
+        say_ok "已通过 ${backend} 禁止本机 IPv6 出口，并已设置 IPv4 优先（/etc/gai.conf）。"
+        case "$persist" in
+            systemd) echo "  - 开机持久化：已启用 systemd 服务（fuwuqi-ipv6-egress.service）" ;;
+            openrc)  echo "  - 开机持久化：已写入 OpenRC 启动脚本（${IPV6_OPENRC_START}）" ;;
+            *)       say_warn "当前环境无 systemd/OpenRC，本次规则重启后需重新执行。" ;;
+        esac
+        echo "  - 规则特点：主动拒绝新出站 IPv6（curl / apt / git / CLI 毫秒级回退 IPv4，不卡超时），不踢 IPv6 SSH，不丢网卡 IPv6 地址。"
+    else
+        say_warn "当前系统无法使用 nftables / ip6tables，尝试通过 sysctl 关闭非回环 IPv6…"
+        ipv6_sysctl_disable || return 1
+    fi
+
+    v6_check="$(ipv6_probe_ip 6 || true)"
+    v4_check="$(ipv6_probe_ip 4 || true)"
+    if [ -z "$v6_check" ]; then
+        say_ok "实测验证：IPv6 出口已阻断。"
+    else
+        say_warn "实测仍检测到 IPv6 出口（${v6_check}），可能经由本机代理环境变量转发，请检查 http_proxy/https_proxy。"
+    fi
+    if [ -n "$v4_check" ]; then
+        say_ok "实测验证：IPv4 出口正常（${v4_check}）。"
+    else
+        say_warn "实测 IPv4 出口不可达！若这是一台纯 IPv6 机器，请立即执行 fuwuqi ipv6 on 恢复。"
+    fi
+}
+
+ipv6_egress_enable() {
+    local f="" other_disable="" iface_file="" v6_check=""
+
+    say_info "正在开启并恢复本机 IPv6 出口…"
+    ipv6_fw_clear_all
+    ipv6_gai_clear_managed
+
+    if [ -f "$IPV6_SYSCTL_FILE" ]; then
+        rm -f "$IPV6_SYSCTL_FILE"
+    fi
+
+    if [ -w /proc/sys/net/ipv6/conf/all/disable_ipv6 ]; then
+        printf '0' >/proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || true
+    fi
+    if [ -w /proc/sys/net/ipv6/conf/default/disable_ipv6 ]; then
+        printf '0' >/proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || true
+    fi
+    for iface_file in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+        [ -w "$iface_file" ] || continue
+        printf '0' >"$iface_file" 2>/dev/null || true
+    done
+
+    # 检查是否存在其他残留 sysctl 配置禁用了 IPv6
+    for f in /etc/sysctl.conf /etc/sysctl.d/*.conf; do
+        [ -f "$f" ] || continue
+        if grep -Eq '^[[:space:]]*net\.ipv6\.conf\.(all|default)\.disable_ipv6[[:space:]]*=[[:space:]]*1' "$f"; then
+            other_disable="${other_disable:+${other_disable}, }${f}"
+        fi
+    done
+
+    say_ok "已移除工具箱的全部 IPv6 出口拦截规则、sysctl 禁用与 IPv4 优先标记。"
+    if [ -n "$other_disable" ]; then
+        say_warn "注意：以下系统原有配置文件里仍写着 disable_ipv6 = 1，重启后可能再次关闭 IPv6：${other_disable}"
+    fi
+
+    v6_check="$(ipv6_probe_ip 6 || true)"
+    if [ -n "$v6_check" ]; then
+        say_ok "实测验证：IPv6 出口已恢复畅通（出口 IPv6：${v6_check}）。"
+    else
+        say_warn "当前尚未检测到公网 IPv6 出口（若此前用 sysctl 关闭过网卡 IPv6，可能需要几秒等待路由广播或重启网络服务；若本机本身无 IPv6 路由属正常）。"
+    fi
+}
+
+ipv6_set_v4first_only() {
+    say_info "正在配置双栈 IPv4 优先（保留 IPv6 出口可用）…"
+    ipv6_egress_enable >/dev/null 2>&1 || true
+    ipv6_gai_set_v4first || { say_err "写入 /etc/gai.conf 失败"; return 1; }
+    say_ok "已开启 IPv4 优先（/etc/gai.conf），同时保持 IPv6 出口放行（纯 IPv6 目标仍可直连）。"
+}
+
+ipv6_sysctl_disable() {
+    local ans_rc=0
+    if ipv6_ssh_is_v6; then
+        say_warn "检测到你当前正通过 IPv6 SSH 登录（${SSH_CONNECTION:-${SSH_CLIENT}}）！"
+        say_warn "使用 sysctl 关闭系统 IPv6 会立即断开当前 SSH 连接；建议改选第 1 项（防火墙安全拦截出口，不会断 SSH）。"
+        ask_yes "确认仍要通过 sysctl 彻底关闭系统 IPv6 吗？[y/N]: " 0
+        ans_rc=$?
+        if [ "$ans_rc" -ne 0 ]; then
+            say_info "已取消。"
+            return 1
+        fi
+    fi
+
+    mkdir -p /etc/sysctl.d || return 1
+    cat >"$IPV6_SYSCTL_FILE" <<'EOF'
+# Managed by Box Toolbox (fuwuqi ipv6)
+net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv6.conf.lo.disable_ipv6 = 0
+EOF
+    if command -v sysctl >/dev/null 2>&1; then
+        sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
+        sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
+        sysctl -w net.ipv6.conf.lo.disable_ipv6=0 >/dev/null 2>&1 || true
+    else
+        printf '1' >/proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || true
+        printf '1' >/proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || true
+        printf '0' >/proc/sys/net/ipv6/conf/lo/disable_ipv6 2>/dev/null || true
+    fi
+    ipv6_gai_set_v4first || true
+    say_ok "已通过 sysctl 禁用系统非回环 IPv6（已持久化至 ${IPV6_SYSCTL_FILE}，保留 lo ::1）。"
+}
+
+manage_ipv6_egress() {
+    local sub="${1:-}" c=""
+
+    case "$sub" in
+        status)
+            show_ipv6_status
+            return 0
+            ;;
+        off|disable|block)
+            need_root
+            ipv6_egress_disable
+            return $?
+            ;;
+        on|enable|allow)
+            need_root
+            ipv6_egress_enable
+            return $?
+            ;;
+        v4first|prefer-v4)
+            need_root
+            ipv6_set_v4first_only
+            return $?
+            ;;
+        "")
+            ;;
+        *)
+            say_err "未知子参数：${sub}（可用：fuwuqi ipv6 [status|on|off|v4first]）"
+            return 1
+            ;;
+    esac
+
+    if [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
+        say_err "交互管理 IPv6 出口需要终端输入；命令行可直接执行：fuwuqi ipv6 status / on / off / v4first"
+        return 1
+    fi
+
+    need_root
+    while true; do
+        show_ipv6_status
+        echo ""
+        echo " 1. 禁止本机 IPv6 出口（推荐：安全拦截所有出站 IPv6，不踢 IPv6 SSH，保留 ::1，重启持久）"
+        echo " 2. 开启本机 IPv6 出口（移除所有拦截规则与 sysctl 禁用，恢复正常 IPv6 出站）"
+        echo " 3. 仅设置 IPv4 优先（保留 IPv6 出口可用，双栈域名优先走 IPv4）"
+        echo " 4. 彻底关闭系统 IPv6（sysctl 禁用网卡 IPv6，保留 lo）"
+        echo " 5. 刷新检测状态"
+        echo " 0. 返回"
+        read -rp "请选择 [0-5]: " c || return 0
+        c="$(printf '%s' "$c" | tr -d '[:space:]')"
+        case "$c" in
+            1) ipv6_egress_disable || true; pause || return 0 ;;
+            2) ipv6_egress_enable || true; pause || return 0 ;;
+            3) ipv6_set_v4first_only || true; pause || return 0 ;;
+            4) ipv6_sysctl_disable || true; pause || return 0 ;;
+            5) ;;
+            0|"") return 0 ;;
+            *) say_err "请输入 0~5 的数字" ;;
+        esac
+    done
+}
+
 todo_item() {
     say_info "这项还没写，后面再加。"
 }
@@ -4192,7 +4716,7 @@ show_menu() {
         echo " 3. 配置反重力 CLI（始终批准 / 立即发送 / 实时额度栏）"
         echo " 4. 清理本机 CLI 聊天记录（Claude / 反重力 / Grok / Codex 等）"
         echo " 5. 清理本机垃圾（缓存 / 卸载残留 / 无用代码仓库备份等）"
-        echo " 6. 待定"
+        echo " 6. 管理本机 IPv6 出口（开启 / 禁止 IPv6 出站 / IPv4 优先）"
         echo " 7. 待定"
         echo " 8. 待定"
         echo " 9. 待定"
@@ -4206,7 +4730,8 @@ show_menu() {
             3) configure_agy_cli || true; pause || return 0 ;;
             4) clean_cli_chats || true; pause || return 0 ;;
             5) clean_system_junk || true; pause || return 0 ;;
-            6|7|8|9) todo_item; pause || return 0 ;;
+            6) manage_ipv6_egress || true ;;
+            7|8|9) todo_item; pause || return 0 ;;
             0) say_info "再见"; exit 0 ;;
             *) say_err "请输入 0~9 的数字" ;;
         esac
@@ -4249,6 +4774,12 @@ main() {
             install_shortcut || true
             clean_system_junk "$@"
             ;;
+        ipv6)
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
+            install_shortcut || true
+            manage_ipv6_egress "$@"
+            ;;
         ""|menu)
             self_update_if_installed "auto" "$@"
             if [ ! -t 0 ]; then
@@ -4261,7 +4792,7 @@ main() {
             show_menu
             ;;
         *)
-            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / update）"
+            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / ipv6 / update）"
             exit 1
             ;;
     esac

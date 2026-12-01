@@ -1,6 +1,6 @@
 # 服务器工具箱
 
-在 Linux 服务器上打开一个中文菜单。第 1 项体检这台机器，第 2 项给只有密钥、没有密码的账号设一个登录密码，第 3 项配置反重力 CLI（Google Antigravity CLI），第 4 项扫描并选择清理本机各类 AI CLI 聊天记录，第 5 项扫描并选择清理本机垃圾缓存、卸载残留与无用代码仓库备份。第 6 到第 9 项先留着，以后再加。
+在 Linux 服务器上打开一个中文菜单。第 1 项体检这台机器，第 2 项给只有密钥、没有密码的账号设一个登录密码，第 3 项配置反重力 CLI（Google Antigravity CLI），第 4 项扫描并选择清理本机各类 AI CLI 聊天记录，第 5 项扫描并选择清理本机垃圾缓存、卸载残留与无用代码仓库备份，第 6 项开启/禁止本机 IPv6 出口或设置 IPv4 优先。第 7 到第 9 项先留着，以后再加。
 
 第 2 项只设置系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。SSH 配置保持原样，原来用密钥登录就还用密钥。
 
@@ -9,6 +9,8 @@
 第 4 项自动扫描本机各类 AI CLI 的聊天/会话记录（支持 Claude Code、反重力 CLI / agy、Grok、Codex、Gemini CLI、Qwen Code、OpenCode、Cursor CLI、Aider、Kimi、Copilot、Goose、Amp、Droid、Cline、Continue、Pi、OpenClaw 等，并自动发现其他未列出的 CLI 会话目录），支持查看明细、按编号多选或全选清理，同时自动保留登录凭据、API Key、配置文件与插件。
 
 第 5 项分类扫描本机垃圾并按风险分级标注（`[安全]` / `[留意]` / `[确认]`）：包括系统与包管理器缓存（APT/DNF/YUM/Pacman/Zypper/APK、systemd 日志、旧轮转日志、崩溃转储、过期临时文件）、卸载残留（DPKG `rc` 残留配置、APT/Pacman 无用依赖、Snap 旧版本、失效软链接、`*.bak`/`*.old` 配置备份残留）、开发者缓存（pip/uv/npm/yarn/pnpm/bun/Go/Cargo/Gradle/`__pycache__`/Docker 等）以及无用代码仓库备份（命名的备份副本、同源重复克隆仓库、归档备份文件、长期未动构建产物）。支持 `s` 一键只选安全项、`d <编号>` 查看明细后再确认清理。
+
+第 6 项管理本机 IPv6 出口：先实时检测网卡 IPv6 地址、默认路由、内核开关、防火墙拦截状态、`/etc/gai.conf` 优先级及 IPv6/IPv4 实际连通性；禁止 IPv6 出口默认通过独立的 `nftables` 表 / `ip6tables` 链主动拒绝新出站 IPv6（不干扰 UFW/Firewalld/Docker，不踢现有 IPv6 SSH，保留 `::1` 与网卡 NDP，程序毫秒级回退 IPv4，并支持 systemd/OpenRC 重启持久化）；也支持一键开启恢复、仅设 IPv4 优先或通过 `sysctl` 彻底禁用非回环 IPv6。
 
 ## 一键运行
 
@@ -34,6 +36,7 @@ fuwuqi password
 fuwuqi agy
 fuwuqi chat          # 清理本机 CLI 聊天记录（加 --scan 仅扫描不清理）
 fuwuqi clean         # 清理本机垃圾（加 --scan 仅扫描不清理）
+fuwuqi ipv6          # 管理本机 IPv6 出口（支持 status / on / off / v4first）
 fuwuqi update
 ```
 
@@ -44,7 +47,7 @@ fuwuqi update
 3. 配置反重力 CLI（始终批准 / 选模型与思考档 / 工作中立即发送 / 5h+周实时额度栏）
 4. 清理本机 CLI 聊天记录（扫描 Claude / 反重力 / Grok / Codex 等，交互选择清理）
 5. 清理本机垃圾（系统与开发缓存 / 卸载残留 / 无用代码仓库备份等，分级交互清理）
-6. 待定
+6. 管理本机 IPv6 出口（禁止 / 开启本机 IPv6 出站 / 设置 IPv4 优先）
 7. 待定
 8. 待定
 9. 待定
