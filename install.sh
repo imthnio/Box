@@ -11,7 +11,8 @@
 #   5. 清理本机垃圾（系统与开发缓存 / 卸载残留 / 无用代码仓库备份等，交互选择清理）
 #   6. 管理本机 IPv6 出口（禁止 / 开启本机 IPv6 出站 / 设置 IPv4 优先）
 #   7. 管理本机 IPv4 出口（禁止 / 开启本机 IPv4 出站）
-#   8–9. 还没写，先占着位置
+#   8. 防止服务器 IP 送中（一键阻断谷歌定位上报域名，支持开机自动保持）
+#   9. 还没写，先占着位置
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -5116,6 +5117,671 @@ manage_ipv4_egress() {
     done
 }
 
+# ==================== 8. 防止服务器 IP 送中 ====================
+ANTILOC_HOSTS_FILE="${ANTILOC_HOSTS_FILE:-/etc/hosts}"
+ANTILOC_MODE_FILE="${ANTILOC_MODE_FILE:-/etc/fuwuqi-antiloc.mode}"
+ANTILOC_HELPER="/usr/local/sbin/fuwuqi-antiloc.sh"
+ANTILOC_SERVICE="/etc/systemd/system/fuwuqi-antiloc.service"
+ANTILOC_OPENRC_START="/etc/local.d/fuwuqi-antiloc.start"
+
+# 写入独立的防送中 hosts 规则脚本（供 systemd / Alpine OpenRC 开机自动保持使用）
+write_antiloc_helper() {
+    local dir tmp
+    dir="$(dirname "$ANTILOC_HELPER")"
+    mkdir -p "$dir" || return 1
+    tmp="$(mktemp "${dir}/.fuwuqi-antiloc.XXXXXX")" || return 1
+    cat >"$tmp" <<'ANTILOC_HELPER_EOF'
+#!/bin/sh
+# Managed by Box Toolbox (fuwuqi antiloc) - block location reporting domains in /etc/hosts
+
+HOSTS_FILE="${ANTILOC_HOSTS_FILE:-/etc/hosts}"
+MODE_FILE="${ANTILOC_MODE_FILE:-/etc/fuwuqi-antiloc.mode}"
+
+flush_dns_cache() {
+    if command -v resolvectl >/dev/null 2>&1; then
+        resolvectl flush-caches >/dev/null 2>&1 || true
+    elif command -v systemd-resolve >/dev/null 2>&1; then
+        systemd-resolve --flush-caches >/dev/null 2>&1 || true
+    fi
+    if command -v nscd >/dev/null 2>&1; then
+        nscd -i hosts >/dev/null 2>&1 || true
+    fi
+}
+
+# 安全移除旧规则块：
+# 1. 不使用 sed -i / mv，避免 Docker/LXC 挂载的 /etc/hosts 报 Device or resource busy；
+# 2. 若旧脚本因 /etc/hosts 末尾缺换行把 # BEGIN ANTI-LOC 粘到上一行，自动保留前半行修复；
+# 3. 若只有孤立的 # BEGIN ANTI-LOC 而缺少 # END ANTI-LOC，绝不误删后面无关内容；
+# 4. awk 输出自动保证末尾带换行，防止后续追加串行。
+strip_hosts_to_file() {
+    out_file="$1"
+    if [ ! -f "$HOSTS_FILE" ]; then
+        : >"$out_file"
+        return 0
+    fi
+    awk '
+    {
+        lines[NR] = $0
+    }
+    END {
+        i = 1
+        while (i <= NR) {
+            line = lines[i]
+            pos = index(line, "# BEGIN ANTI-LOC")
+            if (pos > 0) {
+                end_i = 0
+                for (j = i + 1; j <= NR; j++) {
+                    if (lines[j] ~ /^[[:space:]]*# END ANTI-LOC[[:space:]]*$/) {
+                        end_i = j
+                        break
+                    }
+                }
+                if (pos > 1) {
+                    prefix = substr(line, 1, pos - 1)
+                    sub(/[[:space:]]+$/, "", prefix)
+                    if (prefix != "") print prefix
+                }
+                if (end_i > 0) {
+                    i = end_i + 1
+                } else {
+                    i++
+                }
+                continue
+            }
+            if (line ~ /^[[:space:]]*# END ANTI-LOC[[:space:]]*$/) {
+                i++
+                continue
+            }
+            print line
+            i++
+        }
+    }' "$HOSTS_FILE" >"$out_file"
+}
+
+write_hosts_inplace() {
+    src="$1"
+    if [ ! -e "$HOSTS_FILE" ]; then
+        : >"$HOSTS_FILE" 2>/dev/null || return 1
+        chmod 644 "$HOSTS_FILE" 2>/dev/null || true
+    fi
+    cat "$src" >"$HOSTS_FILE"
+}
+
+append_rules_block() {
+    out_file="$1"
+    mode="$2"
+    cat >>"$out_file" <<'EOF'
+# BEGIN ANTI-LOC
+0.0.0.0 geolocation.googleapis.com
+:: geolocation.googleapis.com
+0.0.0.0 locationreporting-pa.googleapis.com
+:: locationreporting-pa.googleapis.com
+0.0.0.0 locationhistory-pa.googleapis.com
+:: locationhistory-pa.googleapis.com
+EOF
+    if [ "$mode" = "full" ]; then
+        cat >>"$out_file" <<'EOF'
+0.0.0.0 gs-loc.apple.com
+:: gs-loc.apple.com
+0.0.0.0 gs-loc-cn.apple.com
+:: gs-loc-cn.apple.com
+0.0.0.0 inference.location.live.net
+:: inference.location.live.net
+0.0.0.0 location.services.mozilla.com
+:: location.services.mozilla.com
+EOF
+    fi
+    printf '%s\n' "# END ANTI-LOC" >>"$out_file"
+}
+
+do_apply() {
+    mode="${1:-}"
+    if [ -z "$mode" ] && [ -r "$MODE_FILE" ]; then
+        mode="$(tr -d '[:space:]' <"$MODE_FILE" 2>/dev/null || true)"
+    fi
+    case "$mode" in
+        full) mode="full" ;;
+        *)    mode="google" ;;
+    esac
+
+    tmp="$(mktemp /tmp/fuwuqi-antiloc-hosts.XXXXXX)" || return 1
+    if ! strip_hosts_to_file "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    append_rules_block "$tmp" "$mode"
+    if ! write_hosts_inplace "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    rm -f "$tmp"
+
+    mode_dir="$(dirname "$MODE_FILE")"
+    mkdir -p "$mode_dir" 2>/dev/null || true
+    printf '%s\n' "$mode" >"$MODE_FILE" 2>/dev/null || true
+    flush_dns_cache
+    printf '%s\n' "$mode"
+}
+
+do_clear() {
+    tmp="$(mktemp /tmp/fuwuqi-antiloc-hosts.XXXXXX)" || return 1
+    if ! strip_hosts_to_file "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if [ -e "$HOSTS_FILE" ]; then
+        if ! write_hosts_inplace "$tmp"; then
+            rm -f "$tmp"
+            return 1
+        fi
+    fi
+    rm -f "$tmp" "$MODE_FILE"
+    flush_dns_cache
+}
+
+case "${1:-}" in
+    apply) do_apply "${2:-}" ;;
+    clear) do_clear ;;
+    *)
+        echo "Usage: $0 {apply [google|full]|clear}" >&2
+        exit 1
+        ;;
+esac
+ANTILOC_HELPER_EOF
+    chmod 755 "$tmp" && mv -f "$tmp" "$ANTILOC_HELPER"
+}
+
+# 提取 /etc/hosts 里 # BEGIN ANTI-LOC .. # END ANTI-LOC 区块中的唯一域名列表
+antiloc_list_blocked_domains() {
+    [ -r "$ANTILOC_HOSTS_FILE" ] || return 0
+    awk '
+    /# BEGIN ANTI-LOC/ { in_blk = 1; next }
+    /^[[:space:]]*# END ANTI-LOC[[:space:]]*$/ { in_blk = 0; next }
+    in_blk {
+        line = $0
+        sub(/#.*/, "", line)
+        n = split(line, f, /[[:space:]]+/)
+        if (n >= 2 && (f[1] == "0.0.0.0" || f[1] == "::" || f[1] == "127.0.0.1" || f[1] == "::1")) {
+            for (k = 2; k <= n; k++) {
+                if (f[k] != "" && !seen[f[k]]++) print f[k]
+            }
+        }
+    }' "$ANTILOC_HOSTS_FILE"
+}
+
+# 检查当前 /etc/hosts 拦截状态：none / google / full / custom
+antiloc_hosts_status() {
+    local domains="" count=0 has_g1=0 has_g2=0 has_g3=0 has_apple=0 has_other=0 d=""
+    domains="$(antiloc_list_blocked_domains)"
+    [ -n "$domains" ] || { printf '%s\n' "none"; return 0; }
+    while IFS= read -r d; do
+        [ -n "$d" ] || continue
+        count=$((count + 1))
+        case "$d" in
+            geolocation.googleapis.com)        has_g1=1 ;;
+            locationreporting-pa.googleapis.com) has_g2=1 ;;
+            locationhistory-pa.googleapis.com) has_g3=1 ;;
+            gs-loc.apple.com|gs-loc-cn.apple.com) has_apple=1 ;;
+            inference.location.live.net|location.services.mozilla.com) has_other=1 ;;
+            *) has_other=1 ;;
+        esac
+    done <<< "$domains"
+
+    if [ "$has_g1" -eq 1 ] && [ "$has_g2" -eq 1 ] && [ "$has_g3" -eq 1 ] && [ "$count" -eq 3 ]; then
+        printf '%s\n' "google"
+    elif [ "$has_g1" -eq 1 ] && [ "$has_g2" -eq 1 ] && [ "$has_g3" -eq 1 ] && [ "$has_apple" -eq 1 ]; then
+        printf '%s\n' "full"
+    else
+        printf '%s\n' "custom"
+    fi
+}
+
+# 检查 /etc/nsswitch.conf 中 hosts 解析顺序（dns 是否排在 files 前面）
+antiloc_nsswitch_warn() {
+    [ -r /etc/nsswitch.conf ] || return 0
+    awk '
+    /^[[:space:]]*hosts[[:space:]]*:/ {
+        line = $0
+        sub(/^[[:space:]]*hosts[[:space:]]*:[[:space:]]*/, "", line)
+        sub(/#.*/, "", line)
+        n = split(line, f, /[[:space:]]+/)
+        files_pos = 0; dns_pos = 0
+        for (i = 1; i <= n; i++) {
+            if (f[i] == "files" && files_pos == 0) files_pos = i
+            if ((f[i] == "dns" || f[i] == "resolve") && dns_pos == 0) dns_pos = i
+        }
+        if (files_pos == 0 || (dns_pos > 0 && dns_pos < files_pos)) {
+            print line
+        }
+        exit
+    }' /etc/nsswitch.conf
+}
+
+# 实测某个域名当前系统解析结果，输出："blocked|<ips>" / "leaked|<ips>" / "unknown|"
+antiloc_probe_domain() {
+    local domain="${1:-geolocation.googleapis.com}"
+    local ips="" ip="" has_sink=0 has_real=0 summary="" line=""
+
+    if command -v getent >/dev/null 2>&1; then
+        ips="$(getent ahosts "$domain" 2>/dev/null | awk '{print $1}' | sort -u || true)"
+        if [ -z "$ips" ]; then
+            ips="$(getent hosts "$domain" 2>/dev/null | awk '{print $1}' | sort -u || true)"
+        fi
+    fi
+
+    if [ -z "$ips" ] && command -v python3 >/dev/null 2>&1; then
+        ips="$(python3 -c 'import socket,sys
+try:
+    res = sorted({r[4][0] for r in socket.getaddrinfo(sys.argv[1], None)})
+    print("\n".join(res))
+except Exception:
+    pass' "$domain" 2>/dev/null || true)"
+    fi
+
+    # 精简 Alpine 等极简环境可能没有 getent/python3，回退读取 ping 首行第一个括号里的解析 IP
+    if [ -z "$ips" ] && command -v ping >/dev/null 2>&1; then
+        line="$(ping -c 1 -W 1 "$domain" 2>&1 | head -n 1 || true)"
+        ip="$(printf '%s\n' "$line" | sed -n 's/^[^(]*(\([^)]*\)).*/\1/p' | head -n 1)"
+        [ -n "$ip" ] && ips="$ip"
+    fi
+
+    if [ -z "$ips" ]; then
+        printf '%s\n' "unknown|"
+        return 0
+    fi
+
+    while IFS= read -r ip; do
+        [ -n "$ip" ] || continue
+        case "$ip" in
+            0.0.0.0|::|127.0.0.1|::1) has_sink=1 ;;
+            *) has_real=1 ;;
+        esac
+        if [ -z "$summary" ]; then
+            summary="$ip"
+        else
+            summary="${summary}, ${ip}"
+        fi
+    done <<< "$ips"
+
+    if [ "$has_sink" -eq 1 ] && [ "$has_real" -eq 0 ]; then
+        printf 'blocked|%s\n' "$summary"
+    elif [ "$has_real" -eq 1 ]; then
+        printf 'leaked|%s\n' "$summary"
+    else
+        printf 'unknown|%s\n' "$summary"
+    fi
+}
+
+# 只读检测本机是否安装了常见代理面板 / 内核
+antiloc_detect_proxies() {
+    local found="" add=""
+    for add in \
+        "3X-UI/x-ui:$( { [ -d /usr/local/x-ui ] || [ -d /etc/x-ui ] || command -v x-ui >/dev/null 2>&1; } && echo 1 || echo 0 )" \
+        "S-UI:$( { [ -d /usr/local/s-ui ] || command -v s-ui >/dev/null 2>&1; } && echo 1 || echo 0 )" \
+        "Xray:$( { command -v xray >/dev/null 2>&1 || [ -x /usr/local/bin/xray ] || [ -d /usr/local/etc/xray ] || [ -d /etc/xray ]; } && echo 1 || echo 0 )" \
+        "sing-box:$( { command -v sing-box >/dev/null 2>&1 || [ -x /usr/local/bin/sing-box ] || [ -d /etc/sing-box ] || [ -d /usr/local/etc/sing-box ]; } && echo 1 || echo 0 )" \
+        "V2Ray:$( { command -v v2ray >/dev/null 2>&1 || [ -d /etc/v2ray ] || [ -d /usr/local/etc/v2ray ]; } && echo 1 || echo 0 )" \
+        "Hysteria2:$( { command -v hysteria >/dev/null 2>&1 || [ -d /etc/hysteria ]; } && echo 1 || echo 0 )" \
+        "Mihomo/Clash:$( { command -v mihomo >/dev/null 2>&1 || command -v clash >/dev/null 2>&1 || [ -d /etc/mihomo ]; } && echo 1 || echo 0 )"; do
+        if [ "${add##*:}" = "1" ]; then
+            if [ -z "$found" ]; then
+                found="${add%%:*}"
+            else
+                found="${found}、${add%%:*}"
+            fi
+        fi
+    done
+    printf '%s\n' "$found"
+}
+
+antiloc_install_persistence() {
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        cat >"$ANTILOC_SERVICE" <<EOF
+[Unit]
+Description=Box Toolbox - Keep Anti-Location Hosts Rules
+After=network-online.target cloud-init.service cloud-init-local.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${ANTILOC_HELPER} apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable fuwuqi-antiloc.service >/dev/null 2>&1 || true
+        printf '%s\n' "systemd"
+        return 0
+    elif [ -d /etc/local.d ]; then
+        cat >"$ANTILOC_OPENRC_START" <<EOF
+#!/bin/sh
+${ANTILOC_HELPER} apply >/dev/null 2>&1
+EOF
+        chmod 755 "$ANTILOC_OPENRC_START"
+        if command -v rc-update >/dev/null 2>&1; then
+            rc-update add local default >/dev/null 2>&1 || true
+        fi
+        printf '%s\n' "openrc"
+        return 0
+    fi
+    printf '%s\n' "runtime-only"
+}
+
+antiloc_remove_persistence() {
+    if [ -f "$ANTILOC_SERVICE" ]; then
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl disable fuwuqi-antiloc.service >/dev/null 2>&1 || true
+        fi
+        rm -f "$ANTILOC_SERVICE"
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+    fi
+    rm -f "$ANTILOC_OPENRC_START" "$ANTILOC_HELPER" "$ANTILOC_MODE_FILE"
+}
+
+show_antiloc_status() {
+    local st="" domains="" count=0 persist="未配置" probe="" p_state="" p_ips="" proxies="" nss=""
+
+    echo ""
+    echo "========== 防止服务器 IP 送中 =========="
+    echo "作用：拦死谷歌收集手机/Wi-Fi 位置的专用域名，大幅降低 IP 被谷歌标成国内的概率。"
+    echo "影响：不影响谷歌搜索、YouTube、Play 商店，也不影响苹果「查找」和天气。"
+    echo "----------------------------------------"
+
+    st="$(antiloc_hosts_status)"
+    domains="$(antiloc_list_blocked_domains)"
+    if [ -n "$domains" ]; then
+        count="$(printf '%s\n' "$domains" | wc -l | tr -d '[:space:]')"
+    fi
+
+    case "$st" in
+        google)
+            printf '当前防护状态   ：%b已开启（精简版：只拦谷歌 %s 个定位域名，推荐）%b\n' "$C_GREEN" "$count" "$C_NC"
+            ;;
+        full)
+            printf '当前防护状态   ：%b已开启（全平台版：共 %s 个域名，含 Apple 等）%b\n' "$C_YELLOW" "$count" "$C_NC"
+            echo "                 提示：若只防谷歌送中、不想影响苹果定位，按 1 可自动精简为纯谷歌版"
+            ;;
+        custom)
+            printf '当前防护状态   ：%b已开启（自定义规则：共 %s 个域名）%b\n' "$C_YELLOW" "$count" "$C_NC"
+            ;;
+        *)
+            printf '当前防护状态   ：%b未开启%b\n' "$C_YELLOW" "$C_NC"
+            ;;
+    esac
+
+    if [ -n "$domains" ]; then
+        echo "已拦截的域名   ：$(printf '%s\n' "$domains" | awk 'NR>1{printf ", "} {printf "%s", $0} END{printf "\n"}')"
+    fi
+
+    if [ -f "$ANTILOC_SERVICE" ]; then
+        persist="已开启（systemd 开机自动补写，不怕 cloud-init/重启重置）"
+    elif [ -f "$ANTILOC_OPENRC_START" ]; then
+        persist="已开启（OpenRC 开机自动补写，不怕 LXC 容器重启重置）"
+    fi
+    echo "重启自动保持   ：${persist}"
+
+    probe="$(antiloc_probe_domain "geolocation.googleapis.com")"
+    p_state="${probe%%|*}"
+    p_ips="${probe#*|}"
+    echo -n "系统解析实测   ："
+    case "$p_state" in
+        blocked)
+            printf '%b✓ 已拦死（geolocation.googleapis.com -> %s）%b\n' "$C_GREEN" "$p_ips" "$C_NC"
+            ;;
+        leaked)
+            if [ "$st" = "none" ]; then
+                printf '%b未拦截（当前正常解析为：%s）%b\n' "$C_YELLOW" "$p_ips" "$C_NC"
+            else
+                printf '%b⚠ 规则已写但仍解析出公网 IP（%s），可能受 DNS 缓存或 nsswitch 影响%b\n' "$C_RED" "$p_ips" "$C_NC"
+            fi
+            ;;
+        *)
+            printf '%b未能完成实测（系统缺少解析工具或无网络）%b\n' "$C_YELLOW" "$C_NC"
+            ;;
+    esac
+
+    nss="$(antiloc_nsswitch_warn)"
+    if [ -n "$nss" ]; then
+        say_warn "检测到 /etc/nsswitch.conf 的 hosts 顺序异常（${nss}），建议把 files 放到 dns 前面，否则 /etc/hosts 可能不生效。"
+    fi
+
+    proxies="$(antiloc_detect_proxies)"
+    if [ -n "$proxies" ]; then
+        printf '代理软件检测   ：%b发现 %s%b\n' "$C_YELLOW" "$proxies" "$C_NC"
+        echo "                 小白提醒：如果代理里改过 DNS（如 1.1.1.1），可能会绕过 /etc/hosts，"
+        echo "                           建议顺手按 4 给面板也加上拦截规则，双保险更稳！"
+    else
+        echo "代理软件检测   ：未发现常见代理面板（后续若装了 3X-UI / Xray / sing-box，可按 4 看教程）"
+    fi
+    echo "========================================"
+}
+
+antiloc_enable() {
+    local mode="${1:-google}" interactive="${2:-0}"
+    local applied="" persist="" domains="" d="" probe="" p_state="" p_ips="" all_ok=1 proxies="" ans_rc=0
+
+    if [ "$mode" = "full" ] && [ "$interactive" -eq 1 ]; then
+        echo ""
+        say_warn "注意：全平台版会额外拦截苹果（gs-loc.apple.com 等）、微软和 Mozilla 的定位域名。"
+        echo "  - 苹果定位和谷歌送中无关；如果你的 iPhone / Mac 走这台机器代理且没分流直连苹果，"
+        echo "    拦掉苹果域名可能导致「查找」、天气或室内定位失效。"
+        echo "  - 只防谷歌 IP 送中，选「1. 一键开启（精简版）」就足够了。"
+        ask_yes "确认仍要开启 7 域名全平台拦截吗？[y/N]: " 0
+        ans_rc=$?
+        if [ "$ans_rc" -ne 0 ]; then
+            say_info "已取消。"
+            return 1
+        fi
+    fi
+
+    if [ "$mode" = "full" ]; then
+        say_info "正在写入全平台定位拦截规则（共 7 个域名，含 IPv4 + IPv6）…"
+    else
+        say_info "正在写入谷歌定位拦截规则（3 个核心域名，含 IPv4 + IPv6；若有旧版 Apple 规则会自动清理）…"
+    fi
+
+    write_antiloc_helper || { say_err "写入辅助脚本失败：${ANTILOC_HELPER}"; return 1; }
+    applied="$("$ANTILOC_HELPER" apply "$mode" 2>/dev/null || true)"
+    if [ -z "$applied" ]; then
+        say_err "写入 ${ANTILOC_HOSTS_FILE} 失败！请检查是否 root 运行，或是否被设置了只读属性（可查看 lsattr ${ANTILOC_HOSTS_FILE}）。"
+        return 1
+    fi
+
+    persist="$(antiloc_install_persistence)"
+
+    if [ "$applied" = "full" ]; then
+        say_ok "防送中规则已写入 ${ANTILOC_HOSTS_FILE}（全平台版：7 个定位域名）。"
+    else
+        say_ok "防送中规则已写入 ${ANTILOC_HOSTS_FILE}（精简版：只拦谷歌 3 个定位域名）。"
+    fi
+
+    case "$persist" in
+        systemd) echo "  - 重启保持：已启用 systemd 服务（fuwuqi-antiloc.service），重启/cloud-init 自动补写" ;;
+        openrc)  echo "  - 重启保持：已写入 Alpine OpenRC 启动脚本（${ANTILOC_OPENRC_START}），LXC 重启不怕被面板覆盖" ;;
+        *)       say_warn "当前环境无 systemd / OpenRC，如果容器面板重启重置了 /etc/hosts，重启后再跑一次即可。" ;;
+    esac
+
+    echo ""
+    say_info "正在逐个验证系统域名解析是否已拦死："
+    domains="$(antiloc_list_blocked_domains)"
+    while IFS= read -r d; do
+        [ -n "$d" ] || continue
+        probe="$(antiloc_probe_domain "$d")"
+        p_state="${probe%%|*}"
+        p_ips="${probe#*|}"
+        if [ "$p_state" = "blocked" ]; then
+            printf '  %b✓%b %-38s -> %s\n' "$C_GREEN" "$C_NC" "$d" "$p_ips"
+        elif [ "$p_state" = "leaked" ]; then
+            printf '  %b✗%b %-38s -> 仍解析到 %s（未拦住）\n' "$C_RED" "$C_NC" "$d" "$p_ips"
+            all_ok=0
+        else
+            printf '  %b⚠%b %-38s -> 无法实测（但已写入 /etc/hosts）\n' "$C_YELLOW" "$C_NC" "$d"
+        fi
+    done <<< "$domains"
+
+    echo ""
+    if [ "$all_ok" -eq 1 ]; then
+        say_ok "验证通过！服务器系统级定位上报域名已经全部拦死。"
+    else
+        say_warn "有域名仍解析出公网 IP，请检查 /etc/nsswitch.conf（确保 files 在 dns 前面）。"
+    fi
+
+    echo ""
+    echo "小白必看提醒："
+    echo "  1. Google 地图「时间轴（历史行程）」会停止同步，平时不用完全无影响。"
+    echo "  2. 若 IP 目前已经送中，阻断只能防止继续恶化，不会立刻变回原地区（需套 WARP 或向谷歌纠错）。"
+    proxies="$(antiloc_detect_proxies)"
+    if [ -n "$proxies" ]; then
+        say_warn "  3. 检测到本机装了 ${proxies}：若代理配置里填了自定义 DNS，会跳过 /etc/hosts；强烈建议回菜单按 4 顺手给代理加上拦截！"
+    fi
+}
+
+antiloc_disable() {
+    local cleared=0
+    say_info "正在撤销防送中规则并清理开机服务…"
+    if [ -x "$ANTILOC_HELPER" ]; then
+        "$ANTILOC_HELPER" clear >/dev/null 2>&1 && cleared=1
+    else
+        if write_antiloc_helper && "$ANTILOC_HELPER" clear >/dev/null 2>&1; then
+            cleared=1
+        fi
+    fi
+    antiloc_remove_persistence
+    if [ "$cleared" -eq 1 ]; then
+        say_ok "已彻底删除 ${ANTILOC_HOSTS_FILE} 中的防送中规则块与开机保持服务，系统已恢复原样。"
+    else
+        say_err "清理 ${ANTILOC_HOSTS_FILE} 失败，请检查文件权限或只读属性（lsattr ${ANTILOC_HOSTS_FILE}）。"
+        return 1
+    fi
+}
+
+show_antiloc_proxy_guide() {
+    local proxies=""
+    proxies="$(antiloc_detect_proxies)"
+    echo ""
+    echo "========== 代理软件防送中傻瓜教程 =========="
+    if [ -n "$proxies" ]; then
+        say_info "检测到本机装有：${proxies}"
+    fi
+    echo ""
+    echo "【为什么要再加一次？】"
+    echo "  很多代理软件（3X-UI / Xray / sing-box）如果设置了外部 DNS（比如 1.1.1.1 或 DoH），"
+    echo "  会直接绕过系统 /etc/hosts。把下面 3 个域名加进代理的「黑洞拦截」才算彻底双保险！"
+    echo ""
+    echo "【需要拦截的 3 个谷歌定位域名（直接复制）】"
+    echo "  geolocation.googleapis.com"
+    echo "  locationreporting-pa.googleapis.com"
+    echo "  locationhistory-pa.googleapis.com"
+    echo ""
+    echo "【做法 A：3X-UI / x-ui 网页后台（最简单，推荐小白）】"
+    echo "  1. 打开你的 3X-UI 后台 → 点左侧「Xray 设置」→ 点「路由规则」→ 点「添加规则」"
+    echo "  2. Outbound Tag（出站标签）选：blocked（黑洞）"
+    echo "  3. Domain（域名）框里直接粘贴上面那 3 行"
+    echo "  4. 点「保存」→ 点击「重启面板/重启 Xray」"
+    echo "  5. 顺手进「入站列表」编辑你的节点，确认已打开「流量嗅探 (Sniffing)」"
+    echo ""
+    echo "【做法 B：Xray 原生 config.json（放到 routing.rules 数组最前面）】"
+    cat <<'EOF'
+  {
+    "type": "field",
+    "outboundTag": "block",
+    "domain": [
+      "full:geolocation.googleapis.com",
+      "full:locationreporting-pa.googleapis.com",
+      "full:locationhistory-pa.googleapis.com"
+    ]
+  }
+EOF
+    echo ""
+    echo "【做法 C：sing-box config.json（放到 route.rules 数组最前面）】"
+    cat <<'EOF'
+  {
+    "domain": [
+      "geolocation.googleapis.com",
+      "locationreporting-pa.googleapis.com",
+      "locationhistory-pa.googleapis.com"
+    ],
+    "action": "reject"
+  }
+EOF
+    echo "  （如果是 1.10 及更早的老版本 sing-box，把 \"action\": \"reject\" 换成 \"outbound\": \"block\"）"
+    echo ""
+    echo "【怎么验证代理层真的拦住了？（小白 5 秒自测）】"
+    echo "  连上这台机器的节点，用手机或电脑浏览器打开："
+    echo "    https://geolocation.googleapis.com"
+    echo "  ✓ 看到「无法访问 / 连接被重置 / 连接失败」 = 成功拦死！"
+    echo "  ✗ 看到 Google 的蓝色 404 报错页面         = 还没生效（检查是否重启、是否开嗅探）"
+    echo "============================================"
+}
+
+manage_anti_loc() {
+    local sub="${1:-}" c=""
+
+    case "$sub" in
+        status)
+            show_antiloc_status
+            return 0
+            ;;
+        on|enable|google)
+            need_root
+            antiloc_enable "google" 0
+            return $?
+            ;;
+        full|all)
+            need_root
+            antiloc_enable "full" 0
+            return $?
+            ;;
+        off|disable|clear|undo)
+            need_root
+            antiloc_disable
+            return $?
+            ;;
+        proxy|guide|help)
+            show_antiloc_proxy_guide
+            return 0
+            ;;
+        "")
+            ;;
+        *)
+            say_err "未知子参数：${sub}（可用：fuwuqi antiloc [status|on|full|off|proxy]）"
+            return 1
+            ;;
+    esac
+
+    if [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
+        say_err "交互菜单需要终端输入；命令行可直接执行：fuwuqi antiloc status / on / off / proxy"
+        return 1
+    fi
+
+    need_root
+    while true; do
+        show_antiloc_status
+        echo ""
+        echo " 1. 一键开启防送中（推荐：只拦谷歌 3 个定位域名，重启自动保持）"
+        echo " 2. 一键关闭并还原（删除所有拦截规则，恢复 /etc/hosts 原样）"
+        echo " 3. 进阶：开启全平台拦截（额外拦苹果/微软/Mozilla，共 7 个域名）"
+        echo " 4. 查看代理软件拦截教程（3X-UI / Xray / sing-box 傻瓜复制版）"
+        echo " 5. 刷新检测状态"
+        echo " 0. 返回"
+        read -rp "请选择 [0-5]: " c || return 0
+        c="$(printf '%s' "$c" | tr -d '[:space:]')"
+        case "$c" in
+            1) antiloc_enable "google" 1 || true; pause || return 0 ;;
+            2) antiloc_disable || true; pause || return 0 ;;
+            3) antiloc_enable "full" 1 || true; pause || return 0 ;;
+            4) show_antiloc_proxy_guide; pause || return 0 ;;
+            5) ;;
+            0|"") return 0 ;;
+            *) say_err "请输入 0~5 的数字" ;;
+        esac
+    done
+}
+
 todo_item() {
     say_info "这项还没写，后面再加。"
 }
@@ -5133,7 +5799,7 @@ show_menu() {
         echo " 5. 清理本机垃圾（缓存 / 卸载残留 / 无用代码仓库备份等）"
         echo " 6. 管理本机 IPv6 出口（开启 / 禁止 IPv6 出站 / IPv4 优先）"
         echo " 7. 管理本机 IPv4 出口（开启 / 禁止 IPv4 出站）"
-        echo " 8. 待定"
+        echo " 8. 防止服务器 IP 送中（一键阻断谷歌定位上报域名）"
         echo " 9. 待定"
         echo " 0. 退出"
         echo "=================================="
@@ -5147,7 +5813,8 @@ show_menu() {
             5) clean_system_junk || true; pause || return 0 ;;
             6) manage_ipv6_egress || true ;;
             7) manage_ipv4_egress || true ;;
-            8|9) todo_item; pause || return 0 ;;
+            8) manage_anti_loc || true ;;
+            9) todo_item; pause || return 0 ;;
             0) say_info "再见"; exit 0 ;;
             *) say_err "请输入 0~9 的数字" ;;
         esac
@@ -5202,6 +5869,12 @@ main() {
             install_shortcut || true
             manage_ipv4_egress "$@"
             ;;
+        antiloc|anti-loc|songzhong)
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
+            install_shortcut || true
+            manage_anti_loc "$@"
+            ;;
         ""|menu)
             self_update_if_installed "auto" "$@"
             if [ ! -t 0 ]; then
@@ -5214,7 +5887,7 @@ main() {
             show_menu
             ;;
         *)
-            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / ipv6 / ipv4 / update）"
+            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / ipv6 / ipv4 / antiloc / update）"
             exit 1
             ;;
     esac
