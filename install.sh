@@ -12,7 +12,7 @@
 #   6. 管理本机 IPv6 出口（禁止 / 开启本机 IPv6 出站 / 设置 IPv4 优先）
 #   7. 管理本机 IPv4 出口（禁止 / 开启本机 IPv4 出站）
 #   8. 防止服务器 IP 送中（一键阻断谷歌定位上报域名，支持开机自动保持）
-#   9. 还没写，先占着位置
+#   9. 重装系统 / 恢复出厂状态（一键网络真重装 / LXC 容器原地深度软重置）
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -5782,8 +5782,1312 @@ manage_anti_loc() {
     done
 }
 
-todo_item() {
-    say_info "这项还没写，后面再加。"
+# ==================== 9. 重装系统 / 恢复出厂状态 ====================
+REINSTALL_STATE_DIR="${REINSTALL_STATE_DIR:-/var/lib/fuwuqi}"
+REINSTALL_ENGINE="${REINSTALL_STATE_DIR}/reinstall.sh"
+REINSTALL_PENDING_FILE="${REINSTALL_STATE_DIR}/reinstall-pending"
+REINSTALL_URL_PRIMARY="https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh"
+REINSTALL_URL_CN="https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh"
+REINSTALL_URL_FALLBACK="https://cdn.jsdelivr.net/gh/bin456789/reinstall@main/reinstall.sh"
+
+# 检测虚拟化/容器环境，输出："container|<类型>" / "vm|<类型>" / "baremetal|物理机"
+reinstall_detect_virt() {
+    local v="" dmi=""
+
+    # 优先检测容器（容器共享宿主机内核，不支持 GRUB/网络真重装）
+    if command -v systemd-detect-virt >/dev/null 2>&1; then
+        v="$(systemd-detect-virt -c 2>/dev/null || true)"
+        if [ -n "$v" ] && [ "$v" != "none" ]; then
+            printf 'container|%s\n' "$v"
+            return 0
+        fi
+    fi
+
+    if [ -f /.dockerenv ]; then
+        printf 'container|docker\n'
+        return 0
+    fi
+    if [ -f /run/.containerenv ]; then
+        printf 'container|podman\n'
+        return 0
+    fi
+    if [ -d /proc/vz ] && [ ! -d /proc/bc ]; then
+        printf 'container|openvz\n'
+        return 0
+    fi
+    if [ -r /proc/1/environ ]; then
+        if tr '\0' '\n' </proc/1/environ 2>/dev/null | grep -qiE '^container=lxc'; then
+            printf 'container|lxc\n'
+            return 0
+        fi
+        if tr '\0' '\n' </proc/1/environ 2>/dev/null | grep -qiE '^container=(docker|podman|oci)'; then
+            printf 'container|oci\n'
+            return 0
+        fi
+    fi
+    if [ -r /proc/1/cgroup ]; then
+        if grep -qiE '(/lxc/|lxc\.payload)' /proc/1/cgroup 2>/dev/null; then
+            printf 'container|lxc\n'
+            return 0
+        fi
+        if grep -qiE '(docker|kubepods|containerd)' /proc/1/cgroup 2>/dev/null; then
+            printf 'container|docker\n'
+            return 0
+        fi
+    fi
+
+    # 检测虚拟机
+    if command -v systemd-detect-virt >/dev/null 2>&1; then
+        v="$(systemd-detect-virt -v 2>/dev/null || true)"
+        if [ -n "$v" ] && [ "$v" != "none" ]; then
+            printf 'vm|%s\n' "$v"
+            return 0
+        fi
+    fi
+
+    for dmi in /sys/class/dmi/id/product_name /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/board_vendor; do
+        [ -r "$dmi" ] || continue
+        v="$(tr -d '\0\r\n' <"$dmi" 2>/dev/null || true)"
+        case "$v" in
+            *KVM*|*QEMU*)              printf 'vm|kvm\n'; return 0 ;;
+            *VMware*)                  printf 'vm|vmware\n'; return 0 ;;
+            *VirtualBox*)              printf 'vm|virtualbox\n'; return 0 ;;
+            *Microsoft*|*Hyper-V*)     printf 'vm|hyper-v\n'; return 0 ;;
+            *Xen*)                     printf 'vm|xen\n'; return 0 ;;
+            *Amazon*|*EC2*)            printf 'vm|amazon\n'; return 0 ;;
+            *Google*)                  printf 'vm|google\n'; return 0 ;;
+            *Oracle*)                  printf 'vm|oracle\n'; return 0 ;;
+            *Alibaba*)                 printf 'vm|alibaba\n'; return 0 ;;
+            *Tencent*)                 printf 'vm|tencent\n'; return 0 ;;
+            *Bochs*|*Parallels*|*Virt*|*Cloud*) printf 'vm|kvm\n'; return 0 ;;
+        esac
+    done
+
+    if [ -r /proc/cpuinfo ] && grep -qi 'hypervisor' /proc/cpuinfo 2>/dev/null; then
+        printf 'vm|hypervisor\n'
+        return 0
+    fi
+
+    printf 'baremetal|物理机\n'
+}
+
+# 读取当前操作系统并映射到 bin456789/reinstall 目标参数
+# 输出："pretty|id|ver|target_distro|target_ver|supported"
+reinstall_detect_os_info() {
+    local pretty="未知" id="" ver="" major="" minor=""
+    local t_distro="debian" t_ver="12" supported=0
+
+    if [ -r /etc/os-release ]; then
+        pretty="$(awk -F= '/^PRETTY_NAME=/{sub(/^PRETTY_NAME=/,""); gsub(/^"|"$/,""); print; exit}' /etc/os-release)"
+        id="$(awk -F= '/^ID=/{sub(/^ID=/,""); gsub(/^"|"$/,""); print tolower($0); exit}' /etc/os-release)"
+        ver="$(awk -F= '/^VERSION_ID=/{sub(/^VERSION_ID=/,""); gsub(/^"|"$/,""); print; exit}' /etc/os-release)"
+    fi
+    [ -n "$pretty" ] || pretty="未知"
+    major="${ver%%.*}"
+    minor="$(printf '%s' "$ver" | awk -F. '{if (NF>=2) print $1"."$2; else print $1}')"
+
+    case "$id" in
+        debian)
+            case "$major" in
+                9|10|11|12|13) t_distro="debian"; t_ver="$major"; supported=1 ;;
+                *)             t_distro="debian"; t_ver="12"; supported=0 ;;
+            esac
+            ;;
+        ubuntu)
+            case "$minor" in
+                18.04|20.04|22.04|24.04|26.04|26.10) t_distro="ubuntu"; t_ver="$minor"; supported=1 ;;
+                *)                                   t_distro="ubuntu"; t_ver="24.04"; supported=0 ;;
+            esac
+            ;;
+        alpine)
+            case "$minor" in
+                3.21|3.22|3.23|3.24) t_distro="alpine"; t_ver="$minor"; supported=1 ;;
+                *)                   t_distro="alpine"; t_ver="3.23"; supported=0 ;;
+            esac
+            ;;
+        rocky)
+            case "$major" in
+                8|9|10) t_distro="rocky"; t_ver="$major"; supported=1 ;;
+                *)      t_distro="rocky"; t_ver="9"; supported=0 ;;
+            esac
+            ;;
+        almalinux)
+            case "$major" in
+                8|9|10) t_distro="almalinux"; t_ver="$major"; supported=1 ;;
+                *)      t_distro="almalinux"; t_ver="9"; supported=0 ;;
+            esac
+            ;;
+        centos)
+            case "$major" in
+                9|10) t_distro="centos"; t_ver="$major"; supported=1 ;;
+                *)    t_distro="centos"; t_ver="9"; supported=0 ;;
+            esac
+            ;;
+        fedora)
+            case "$major" in
+                44|45) t_distro="fedora"; t_ver="$major"; supported=1 ;;
+                *)     t_distro="fedora"; t_ver="44"; supported=0 ;;
+            esac
+            ;;
+        ol)
+            case "$major" in
+                8|9|10) t_distro="oracle"; t_ver="$major"; supported=1 ;;
+                *)      t_distro="oracle"; t_ver="9"; supported=0 ;;
+            esac
+            ;;
+        anolis)
+            case "$major" in
+                7|8|23) t_distro="anolis"; t_ver="$major"; supported=1 ;;
+                *)      t_distro="anolis"; t_ver="23"; supported=0 ;;
+            esac
+            ;;
+        opencloudos)
+            case "$major" in
+                8|9|23) t_distro="opencloudos"; t_ver="$major"; supported=1 ;;
+                *)      t_distro="opencloudos"; t_ver="9"; supported=0 ;;
+            esac
+            ;;
+        openeuler)
+            case "$minor" in
+                20.03|22.03|24.03|26.09) t_distro="openeuler"; t_ver="$minor"; supported=1 ;;
+                *)                       t_distro="openeuler"; t_ver="24.03"; supported=0 ;;
+            esac
+            ;;
+        opensuse*)
+            case "$minor" in
+                16.0|16.1) t_distro="opensuse"; t_ver="$minor"; supported=1 ;;
+                *)         t_distro="opensuse"; t_ver="tumbleweed"; supported=1 ;;
+            esac
+            ;;
+        arch)
+            t_distro="arch"; t_ver=""; supported=1
+            ;;
+        kali)
+            t_distro="kali"; t_ver="rolling"; supported=1
+            ;;
+        *)
+            t_distro="debian"; t_ver="12"; supported=0
+            ;;
+    esac
+
+    printf '%s|%s|%s|%s|%s|%s\n' "$pretty" "$id" "$ver" "$t_distro" "$t_ver" "$supported"
+}
+
+reinstall_detect_boot_mode() {
+    if [ -d /sys/firmware/efi ]; then
+        printf 'UEFI\n'
+    else
+        printf 'BIOS\n'
+    fi
+}
+
+# 返回："总内存MB|可用内存MB"
+reinstall_detect_mem_mb() {
+    if [ -r /proc/meminfo ]; then
+        awk '
+            /^MemTotal:/     { total = int($2 / 1024) }
+            /^MemAvailable:/ { avail = int($2 / 1024) }
+            /^MemFree:/      { free  = int($2 / 1024) }
+            END {
+                if (avail == 0) avail = free
+                printf "%d|%d\n", total, avail
+            }
+        ' /proc/meminfo
+    else
+        printf '0|0\n'
+    fi
+}
+
+# 返回："根总MB|根可用MB|/boot可用MB"
+reinstall_detect_disk_mb() {
+    local r_tot=0 r_avail=0 b_avail=0
+    if command -v df >/dev/null 2>&1; then
+        read -r r_tot r_avail < <(LC_ALL=C df -Pk / 2>/dev/null | awk 'NR==2{printf "%d %d\n", int($2/1024), int($4/1024)}') || true
+        if [ -d /boot ]; then
+            b_avail="$(LC_ALL=C df -Pk /boot 2>/dev/null | awk 'NR==2{printf "%d\n", int($4/1024)}')" || b_avail="$r_avail"
+        else
+            b_avail="$r_avail"
+        fi
+    fi
+    printf '%s|%s|%s\n' "${r_tot:-0}" "${r_avail:-0}" "${b_avail:-0}"
+}
+
+reinstall_detect_ssh_port() {
+    local p=""
+    if command -v sshd >/dev/null 2>&1; then
+        p="$(sshd -T 2>/dev/null | awk '$1=="port"{print $2; exit}')" || p=""
+    fi
+    if [ -z "$p" ] && [ -d /etc/ssh/sshd_config.d ]; then
+        p="$(grep -hE '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config.d/*.conf 2>/dev/null | awk '{print $2; exit}')" || p=""
+    fi
+    if [ -z "$p" ] && [ -r /etc/ssh/sshd_config ]; then
+        p="$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/{print $2; exit}' /etc/ssh/sshd_config 2>/dev/null)" || p=""
+    fi
+    case "$p" in
+        ''|*[!0-9]*) p="22" ;;
+    esac
+    if [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
+        p="22"
+    fi
+    printf '%s\n' "$p"
+}
+
+# 收集本机已有的合法 SSH 公钥（严格匹配 bin456789/reinstall 的格式要求）
+reinstall_collect_valid_ssh_keys() {
+    local f="" su_home=""
+    local files=("/root/.ssh/authorized_keys")
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        su_home="$(user_home_dir "$SUDO_USER" 2>/dev/null || true)"
+        if [ -n "$su_home" ] && [ -r "${su_home}/.ssh/authorized_keys" ]; then
+            files+=("${su_home}/.ssh/authorized_keys")
+        fi
+    fi
+
+    for f in "${files[@]}"; do
+        [ -r "$f" ] || continue
+        grep -E '^(ecdsa-sha2-nistp(256|384|521)|ssh-(ed25519|rsa)) ' "$f" 2>/dev/null || true
+    done | awk '!seen[$0]++'
+}
+
+reinstall_is_staged() {
+    if [ -f /boot/reinstall-vmlinuz ] \
+        || [ -f /boot/reinstall-initrd ] \
+        || [ -f /boot/limine/reinstall-vmlinuz ] \
+        || [ -f /boot/limine/reinstall-initrd ] \
+        || [ -f "$REINSTALL_PENDING_FILE" ]; then
+        return 0
+    fi
+    return 1
+}
+
+reinstall_generate_password() {
+    local pw=""
+    if command -v openssl >/dev/null 2>&1; then
+        pw="$(openssl rand -base64 24 2>/dev/null | tr -dc 'A-Za-z0-9' | head -c 16 || true)"
+    fi
+    if [ "${#pw}" -lt 12 ] && [ -r /dev/urandom ]; then
+        pw="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 16 || true)"
+    fi
+    if [ "${#pw}" -lt 12 ]; then
+        pw="Box$(date +%s)$$R9"
+    fi
+    printf '%s\n' "$pw"
+}
+
+reinstall_fmt_mb() {
+    local mb="${1:-0}"
+    awk -v m="$mb" 'BEGIN {
+        if (m >= 1024) printf "%.1f GB", m / 1024.0
+        else printf "%d MB", m
+    }'
+}
+
+reinstall_download_engine() {
+    local tmp="" ok="" u=""
+    if ! command -v curl >/dev/null 2>&1; then
+        say_err "缺少 curl，无法下载重装引擎。"
+        return 1
+    fi
+    mkdir -p "$REINSTALL_STATE_DIR" || { say_err "无法创建目录：${REINSTALL_STATE_DIR}"; return 1; }
+    tmp="$(mktemp "${REINSTALL_STATE_DIR}/.reinstall.XXXXXX")" || { say_err "创建临时文件失败"; return 1; }
+
+    say_info "正在下载开源重装引擎（bin456789/reinstall，三源自动回退）…"
+    for u in "$REINSTALL_URL_PRIMARY" "$REINSTALL_URL_CN" "$REINSTALL_URL_FALLBACK"; do
+        if curl -fsSL --connect-timeout 10 --max-time 45 -o "$tmp" "$u" \
+            && [ -s "$tmp" ] \
+            && head -n 1 "$tmp" | grep -q '^#!' \
+            && grep -q 'bin456789' "$tmp" \
+            && bash -n "$tmp" >/dev/null 2>&1; then
+            ok=1
+            break
+        fi
+        : >"$tmp"
+    done
+
+    if [ -z "$ok" ]; then
+        rm -f "$tmp"
+        say_err "下载重装引擎失败：三个源都连不上或校验未通过，请检查服务器网络后重试。"
+        return 1
+    fi
+
+    chmod 755 "$tmp" && mv -f "$tmp" "$REINSTALL_ENGINE" || {
+        rm -f "$tmp"
+        say_err "写入重装引擎失败：${REINSTALL_ENGINE}"
+        return 1
+    }
+    say_ok "重装引擎已就绪（${REINSTALL_ENGINE}）。"
+}
+
+show_reinstall_status() {
+    local os_info="" os_pretty="" os_id="" os_ver="" t_distro="" t_ver="" t_sup=0
+    local virt_info="" virt_kind="" virt_name="" boot_mode=""
+    local mem_info="" mem_tot=0 mem_avail=0
+    local disk_info="" disk_tot=0 disk_avail=0 boot_avail=0
+    local ssh_port="22" keys="" key_cnt=0 v4_st="" v6_st="" staged_summary=""
+
+    os_info="$(reinstall_detect_os_info)"
+    IFS='|' read -r os_pretty os_id os_ver t_distro t_ver t_sup <<< "$os_info"
+
+    virt_info="$(reinstall_detect_virt)"
+    virt_kind="${virt_info%%|*}"
+    virt_name="${virt_info#*|}"
+
+    boot_mode="$(reinstall_detect_boot_mode)"
+
+    mem_info="$(reinstall_detect_mem_mb)"
+    mem_tot="${mem_info%%|*}"
+    mem_avail="${mem_info#*|}"
+
+    disk_info="$(reinstall_detect_disk_mb)"
+    IFS='|' read -r disk_tot disk_avail boot_avail <<< "$disk_info"
+
+    ssh_port="$(reinstall_detect_ssh_port)"
+    keys="$(reinstall_collect_valid_ssh_keys)"
+    if [ -n "$keys" ]; then
+        key_cnt="$(printf '%s\n' "$keys" | wc -l | tr -d '[:space:]')"
+    fi
+
+    v4_st="$(ipv4_fw_status)"
+    v6_st="$(ipv6_fw_status)"
+
+    echo ""
+    echo "========== 重装系统 / 恢复出厂状态 =========="
+    echo "作用：将服务器彻底重装成全新干净系统，或在容器上原地还原回接近刚装完的洁净状态。"
+    echo "提醒：操作前请务必备份重要数据、网站、数据库与私钥！"
+    echo "--------------------------------------------"
+    echo "当前操作系统   ：${os_pretty}"
+    if [ "$t_sup" -eq 1 ]; then
+        echo "同款重装目标   ：${t_distro}${t_ver:+ ${t_ver}}（支持一键重装回同款全新系统）"
+    else
+        echo "同款重装目标   ：未精确匹配（推荐改选 Debian 12 或 Ubuntu 24.04）"
+    fi
+    echo "CPU 架构       ：$(uname -m)   |   引导方式：${boot_mode}"
+
+    if [ "$virt_kind" = "container" ]; then
+        printf '虚拟化环境     ：%b%s 容器（共享宿主机内核，不支持网络真重装）%b\n' "$C_YELLOW" "$virt_name" "$C_NC"
+        echo "                 建议：选第 3 项「原地恢复出厂状态（软重置）」，或去服务商后台点重装系统"
+    else
+        printf '虚拟化环境     ：%b%s（支持一键网络真重装）%b\n' "$C_GREEN" "$virt_name" "$C_NC"
+    fi
+
+    echo "内存 / 根硬盘  ：内存 $(reinstall_fmt_mb "$mem_tot")（可用 $(reinstall_fmt_mb "$mem_avail")） / 硬盘 $(reinstall_fmt_mb "$disk_tot")（剩余 $(reinstall_fmt_mb "$disk_avail")）"
+    echo "当前 SSH 端口  ：${ssh_port}"
+    if [ "$key_cnt" -gt 0 ]; then
+        echo "现有 SSH 公钥  ：已检测到 ${key_cnt} 条（重装时可一键沿用，软重置会绝对保留）"
+    else
+        echo "现有 SSH 公钥  ：未检测到（重装时建议设置 root 登录密码）"
+    fi
+
+    if [ "$v4_st" != "none" ] || [ "$v6_st" != "none" ]; then
+        printf '工具箱网络规则 ：%b检测到已拦截（IPv4:%s / IPv6:%s），真重装前建议先放通网络%b\n' "$C_YELLOW" "$v4_st" "$v6_st" "$C_NC"
+    fi
+
+    if reinstall_is_staged; then
+        if [ -r "$REINSTALL_PENDING_FILE" ]; then
+            staged_summary="$(tr '\n' ' ' <"$REINSTALL_PENDING_FILE" 2>/dev/null || true)"
+        fi
+        printf '待执行重装任务 ：%b⚠ 已准备就绪！重启后将立刻抹盘重装（不想重装请按 4 取消）%b\n' "$C_RED" "$C_NC"
+        [ -n "$staged_summary" ] && echo "                 任务详情：${staged_summary}"
+    else
+        echo "待执行重装任务 ：无"
+    fi
+    echo "============================================"
+}
+
+reinstall_cancel_staged() {
+    if ! reinstall_is_staged; then
+        say_info "当前没有待执行的重装任务，无需取消。"
+        return 0
+    fi
+
+    say_info "正在取消尚未重启的重装任务并清理引导残留…"
+    if [ ! -x "$REINSTALL_ENGINE" ]; then
+        reinstall_download_engine || {
+            say_warn "下载重装引擎失败，尝试手动清理 /boot/reinstall-* 临时文件…"
+            rm -f /boot/reinstall-vmlinuz /boot/reinstall-initrd \
+                  /boot/limine/reinstall-vmlinuz /boot/limine/reinstall-initrd \
+                  "$REINSTALL_PENDING_FILE"
+            say_warn "已删除引导内核文件，若曾修改 GRUB 默认项请手动检查 grub 配置。"
+            return 1
+        }
+    fi
+
+    if bash "$REINSTALL_ENGINE" reset; then
+        rm -f "$REINSTALL_PENDING_FILE"
+        say_ok "已成功取消重装任务！系统引导已恢复原样，重启将正常进入当前系统。"
+        return 0
+    else
+        say_err "执行 reset 失败，请检查上方输出。"
+        return 1
+    fi
+}
+
+show_reinstall_guide() {
+    local ip4="" ip6="" ssh_port=""
+    ip4="$(ipv6_probe_ip 4 || true)"
+    ip6="$(ipv6_probe_ip 6 || true)"
+    ssh_port="$(reinstall_detect_ssh_port)"
+    echo ""
+    echo "========== 重装进度查看与救砖指南 =========="
+    echo "【真重装的工作原理】"
+    echo "  1. 先把轻量化安装引导写入 /boot（此时原系统完好无损，重启前随时可取消）。"
+    echo "  2. 执行 reboot 后，服务器进入内存安装环境，自动格式化硬盘并从官方镜像源安装全新系统。"
+    echo "  3. 安装耗时通常 5~15 分钟，完成后会自动再重启一次进入崭新系统。"
+    echo ""
+    echo "【重启后怎么看实时进度？】"
+    if [ -n "$ip4" ]; then
+        echo "  - 网页查看（最省心）：重启 1~2 分钟后浏览器打开 http://${ip4}"
+        echo "  - SSH 查看日志      ：ssh -p ${ssh_port} root@${ip4}"
+    elif [ -n "$ip6" ]; then
+        echo "  - 网页查看（最省心）：重启 1~2 分钟后浏览器打开 http://[${ip6}]"
+        echo "  - SSH 查看日志      ：ssh -p ${ssh_port} root@${ip6}"
+    else
+        echo "  - 网页查看：重启 1~2 分钟后浏览器打开 http://<服务器IP>"
+        echo "  - SSH 查看：ssh -p ${ssh_port} root@<服务器IP>"
+    fi
+    echo "  - 商家后台 VNC / 串行控制台：可全程看到屏幕实时滚动画面。"
+    echo ""
+    echo "【如果重装完连不上 SSH，常见原因】"
+    echo "  1. 还没装完：请耐心等满 10~15 分钟，或进商家 VNC 看进度。"
+    echo "  2. 本地电脑报 Host Key 变更警告（正常！因为系统全新重装了）："
+    echo "     运行：ssh-keygen -R <服务器IP> 后重新连接即可。"
+    echo "  3. 如果选了非 22 端口，记得在云厂商安全组/防火墙里放行该端口！"
+    echo ""
+    echo "【万一安装中途卡死怎么救砖？】"
+    echo "  - 在安装环境里可通过 SSH 或 VNC 执行 /trans.sh alpine 一键救砖成 Alpine 系统，"
+    echo "    或者直接到云服务商后台面板点「重装系统 (Rebuild)」即可彻底恢复。"
+    echo "============================================"
+}
+
+# 交互式选择要重装的目标发行版与版本；结果通过全局变量返回：
+#   REINSTALL_PICK_DISTRO / REINSTALL_PICK_VER / REINSTALL_PICK_EXTRA
+reinstall_pick_distro_menu() {
+    local c="" custom_line="" d="" v="" extra=""
+    REINSTALL_PICK_DISTRO=""
+    REINSTALL_PICK_VER=""
+    REINSTALL_PICK_EXTRA=""
+
+    echo ""
+    echo "========== 选择目标 Linux 系统 =========="
+    echo "  1. Debian 12 (Bookworm)    [最稳省内存，VPS 首选，最低 256MB 内存]"
+    echo "  2. Debian 13 (Trixie)      [最新稳定版 Debian，最低 256MB 内存]"
+    echo "  3. Ubuntu 24.04 LTS        [长期支持，生态丰富，建议 >= 512MB 内存]"
+    echo "  4. Ubuntu 22.04 LTS        [经典长期支持，建议 >= 512MB 内存]"
+    echo "  5. Ubuntu 26.04 LTS        [最新 LTS，建议 >= 512MB 内存]"
+    echo "  6. Alpine Linux 3.23       [极简超轻，适合 256MB 低配小鸡]"
+    echo "  7. Rocky Linux 9           [RHEL 9 兼容，建议 >= 1GB 内存]"
+    echo "  8. AlmaLinux 9             [RHEL 9 兼容，建议 >= 1GB 内存]"
+    echo "  9. CentOS Stream 9         [建议 >= 1GB 内存]"
+    echo " 10. Arch Linux              [滚动发行版]"
+    echo " 11. 手动输入其他系统与版本（如 fedora 44 / kali rolling / debian 11 等）"
+    echo "  0. 取消返回"
+    echo "========================================="
+    read -rp "请选择 [0-11]: " c || return 1
+    c="$(printf '%s' "$c" | tr -d '[:space:]')"
+
+    case "$c" in
+        1)  REINSTALL_PICK_DISTRO="debian";    REINSTALL_PICK_VER="12" ;;
+        2)  REINSTALL_PICK_DISTRO="debian";    REINSTALL_PICK_VER="13" ;;
+        3)  REINSTALL_PICK_DISTRO="ubuntu";    REINSTALL_PICK_VER="24.04" ;;
+        4)  REINSTALL_PICK_DISTRO="ubuntu";    REINSTALL_PICK_VER="22.04" ;;
+        5)  REINSTALL_PICK_DISTRO="ubuntu";    REINSTALL_PICK_VER="26.04" ;;
+        6)  REINSTALL_PICK_DISTRO="alpine";    REINSTALL_PICK_VER="3.23" ;;
+        7)  REINSTALL_PICK_DISTRO="rocky";     REINSTALL_PICK_VER="9" ;;
+        8)  REINSTALL_PICK_DISTRO="almalinux"; REINSTALL_PICK_VER="9" ;;
+        9)  REINSTALL_PICK_DISTRO="centos";    REINSTALL_PICK_VER="9" ;;
+        10) REINSTALL_PICK_DISTRO="arch";      REINSTALL_PICK_VER="" ;;
+        11)
+            echo "支持示例：debian 11 | ubuntu 24.04 --minimal | alpine 3.24 | fedora 44 | kali rolling | rocky 10 | oracle 9"
+            read -rp "请输入目标系统与版本（空格分隔，留空取消）: " custom_line || return 1
+            read -r d v extra <<< "$custom_line"
+            d="$(printf '%s' "${d:-}" | tr '[:upper:]' '[:lower:]')"
+            if [ -z "$d" ]; then
+                say_info "已取消。"
+                return 1
+            fi
+            case "$d" in
+                debian|ubuntu|alpine|rocky|almalinux|centos|fedora|oracle|anolis|opencloudos|openeuler|opensuse|kali|arch|gentoo|nixos|aosc)
+                    REINSTALL_PICK_DISTRO="$d"
+                    REINSTALL_PICK_VER="${v:-}"
+                    REINSTALL_PICK_EXTRA="${extra:-}"
+                    ;;
+                *)
+                    say_err "不支持的发行版名称：${d}"
+                    return 1
+                    ;;
+            esac
+            ;;
+        0|"")
+            say_info "已取消。"
+            return 1
+            ;;
+        *)
+            say_err "请输入 0~11 的数字。"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# 一键网络真重装（mode: same | choose）
+reinstall_run_netboot() {
+    local mode="${1:-same}"
+    local virt_info="" virt_kind="" virt_name=""
+    local os_info="" os_pretty="" os_id="" os_ver="" t_distro="" t_ver="" t_sup=0 t_extra=""
+    local mem_info="" mem_tot=0 mem_avail=0 min_ram=256
+    local disk_info="" disk_tot=0 disk_avail=0 boot_avail=0
+    local v4_st="" ans_rc=0
+    local auth_choice="" pw1="" pw2="" pw_generated=0
+    local existing_keys="" key_cnt=0 key_sub="" key_input="" key_tmp=""
+    local ssh_port="" new_port="" no_cloud_kernel=0
+    local pub_ip4="" pub_ip6="" show_ip="" confirm_word=""
+    local cmd_args=()
+
+    virt_info="$(reinstall_detect_virt)"
+    virt_kind="${virt_info%%|*}"
+    virt_name="${virt_info#*|}"
+
+    if [ "$virt_kind" = "container" ]; then
+        echo ""
+        say_err "当前机器是 ${virt_name} 容器，无法执行 GRUB/网络真重装！"
+        echo "  原因：容器与宿主机共享内核，没有独立硬盘分区表和引导程序，任何 DD 重装脚本都会失败。"
+        echo "  解决办法（二选一）："
+        echo "    1. 要彻底换系统：请登录服务商网页后台，点击「重装系统 / Rebuild / Reinstall」。"
+        echo "    2. 只想把当前系统清理还原到刚装完的状态：直接返回选第 3 项「原地恢复出厂状态（软重置）」！"
+        return 1
+    fi
+
+    if reinstall_is_staged; then
+        echo ""
+        say_warn "检测到当前已经有一个尚未重启的重装任务！"
+        ask_yes "是否先取消旧的重装任务，再重新配置？[Y/n]: " 1
+        ans_rc=$?
+        if [ "$ans_rc" -ne 0 ]; then
+            say_info "已取消操作。"
+            return 1
+        fi
+        reinstall_cancel_staged || return 1
+    fi
+
+    v4_st="$(ipv4_fw_status)"
+    if [ "$v4_st" != "none" ]; then
+        echo ""
+        say_warn "检测到本机 IPv4 出站已被工具箱禁止（${v4_st}），重装下载系统镜像很可能会失败！"
+        ask_yes "是否先放通 IPv4 出口再继续重装？[Y/n]: " 1
+        ans_rc=$?
+        if [ "$ans_rc" -eq 0 ]; then
+            ipv4_egress_enable || true
+        fi
+    fi
+
+    # 1. 确定目标发行版
+    os_info="$(reinstall_detect_os_info)"
+    IFS='|' read -r os_pretty os_id os_ver t_distro t_ver t_sup <<< "$os_info"
+
+    if [ "$mode" = "same" ]; then
+        if [ "$t_sup" -eq 1 ]; then
+            echo ""
+            say_info "将恢复为当前同款全新系统：${t_distro}${t_ver:+ ${t_ver}}（原系统：${os_pretty}）"
+        else
+            echo ""
+            say_warn "当前系统（${os_pretty}）未在自动同款映射列表中，请从下方选择要安装的系统："
+            reinstall_pick_distro_menu || return 1
+            t_distro="$REINSTALL_PICK_DISTRO"
+            t_ver="$REINSTALL_PICK_VER"
+            t_extra="$REINSTALL_PICK_EXTRA"
+        fi
+    else
+        reinstall_pick_distro_menu || return 1
+        t_distro="$REINSTALL_PICK_DISTRO"
+        t_ver="$REINSTALL_PICK_VER"
+        t_extra="$REINSTALL_PICK_EXTRA"
+    fi
+
+    # 2. 内存与磁盘安全体检
+    mem_info="$(reinstall_detect_mem_mb)"
+    mem_tot="${mem_info%%|*}"
+    mem_avail="${mem_info#*|}"
+    disk_info="$(reinstall_detect_disk_mb)"
+    IFS='|' read -r disk_tot disk_avail boot_avail <<< "$disk_info"
+
+    case "$t_distro" in
+        alpine|debian) min_ram=256 ;;
+        ubuntu)        min_ram=512 ;;
+        *)             min_ram=768 ;;
+    esac
+
+    if [ "$mem_tot" -gt 0 ] && [ "$mem_tot" -lt "$min_ram" ]; then
+        echo ""
+        say_warn "当前内存仅 $(reinstall_fmt_mb "$mem_tot")，安装 ${t_distro}${t_ver:+ ${t_ver}} 建议至少 ${min_ram} MB，内存不足可能导致安装中途 OOM 失败！"
+        echo "  提示：低内存小鸡推荐选 Debian 12 或 Alpine 3.23（仅需 256MB 内存）。"
+        ask_yes "确认仍要强行尝试安装 ${t_distro}${t_ver:+ ${t_ver}} 吗？[y/N]: " 0
+        [ $? -eq 0 ] || { say_info "已取消。"; return 1; }
+    fi
+
+    if [ "$boot_avail" -gt 0 ] && [ "$boot_avail" -lt 100 ]; then
+        echo ""
+        say_warn "/boot 分区剩余空间仅 ${boot_avail} MB（建议 >= 100 MB），可能放不下重装引导镜像！"
+        ask_yes "仍要继续尝试吗？[y/N]: " 0
+        [ $? -eq 0 ] || { say_info "已取消。"; return 1; }
+    fi
+
+    # 3. 配置重装后的 SSH 登录凭据（注意：bin456789/reinstall 不允许同时传 --password 和 --ssh-key）
+    existing_keys="$(reinstall_collect_valid_ssh_keys)"
+    if [ -n "$existing_keys" ]; then
+        key_cnt="$(printf '%s\n' "$existing_keys" | wc -l | tr -d '[:space:]')"
+    fi
+
+    echo ""
+    echo "---------- 设置重装后登录方式 ----------"
+    echo "说明：重装引擎不支持同时设密码和公钥，请二选一（重装完进系统后随时可再修改）："
+    echo "  1. 设置 root 登录密码（推荐小白，直接用密码连 SSH）"
+    if [ "$key_cnt" -gt 0 ]; then
+        echo "  2. 使用 SSH 公钥登录（无密码更安全，可一键沿用本机现有的 ${key_cnt} 条公钥）"
+    else
+        echo "  2. 使用 SSH 公钥登录（无密码更安全，支持粘贴公钥或填 github:用户名）"
+    fi
+    read -rp "请选择登录方式 [1-2，默认 1]: " auth_choice || return 1
+    auth_choice="$(printf '%s' "$auth_choice" | tr -d '[:space:]')"
+    [ -n "$auth_choice" ] || auth_choice="1"
+
+    case "$auth_choice" in
+        1)
+            echo ""
+            echo "请输入新系统的 root 密码（输入时不可见；直接回车将自动生成 16 位强密码并显示给你）："
+            read -rsp "新 root 密码（回车自动生成）: " pw1 || return 1
+            echo ""
+            if [ -z "$pw1" ]; then
+                pw1="$(reinstall_generate_password)"
+                pw_generated=1
+                printf '%b已为你生成随机强密码：%s%b\n' "$C_YELLOW" "$pw1" "$C_NC"
+                echo "⚠ 请现在立刻复制保存这个密码！重装完成后将用它登录。"
+            else
+                case "$pw1" in
+                    *[[:space:]]*)
+                        say_err "密码不能包含空格或换行，请重新操作。"
+                        return 1
+                        ;;
+                esac
+                read -rsp "再输一次确认密码: " pw2 || return 1
+                echo ""
+                if [ "$pw1" != "$pw2" ]; then
+                    say_err "两次输入的密码不一致，已取消。"
+                    return 1
+                fi
+                if [ "${#pw1}" -lt 6 ]; then
+                    say_warn "密码长度不足 6 位，安全性较弱，建议至少 8 位以上。"
+                    ask_yes "确认仍使用这个短密码吗？[y/N]: " 0
+                    [ $? -eq 0 ] || { say_info "已取消。"; return 1; }
+                fi
+            fi
+            ;;
+        2)
+            if [ "$key_cnt" -gt 0 ]; then
+                echo ""
+                echo "  1. 直接沿用本机现有的 ${key_cnt} 条 SSH 公钥（推荐，原电脑无缝连回）"
+                echo "  2. 手动输入新的公钥 / github:用户名 / 公钥文件路径"
+                read -rp "请选择 [1-2，默认 1]: " key_sub || return 1
+                key_sub="$(printf '%s' "$key_sub" | tr -d '[:space:]')"
+                [ -n "$key_sub" ] || key_sub="1"
+            else
+                key_sub="2"
+            fi
+
+            if [ "$key_sub" = "1" ]; then
+                key_tmp="$(mktemp /tmp/fuwuqi_reinstall_keys.XXXXXX)" || { say_err "创建临时公钥文件失败"; return 1; }
+                chmod 600 "$key_tmp"
+                ERR_FILE="$key_tmp"
+                printf '%s\n' "$existing_keys" >"$key_tmp"
+                key_input="$key_tmp"
+            elif [ "$key_sub" = "2" ]; then
+                echo "支持格式：ssh-ed25519 AAAA... | ssh-rsa AAAA... | github:用户名 | gitlab:用户名 | 本地文件路径"
+                read -rp "请输入 SSH 公钥或来源: " key_input || return 1
+                if [ -z "$key_input" ]; then
+                    say_err "公钥不能为空，已取消。"
+                    return 1
+                fi
+                case "$key_input" in
+                    ssh-ed25519\ *|ssh-rsa\ *|ecdsa-sha2-nistp256\ *|ecdsa-sha2-nistp384\ *|ecdsa-sha2-nistp521\ *)
+                        ;;
+                    github:*|gh:*|gitlab:*|gl:*|http://*|https://*)
+                        ;;
+                    *)
+                        if [ ! -f "$key_input" ]; then
+                            say_err "公钥格式无效，且未找到本地文件：${key_input}"
+                            return 1
+                        fi
+                        if ! grep -qE '^(ecdsa-sha2-nistp(256|384|521)|ssh-(ed25519|rsa)) ' "$key_input" 2>/dev/null; then
+                            say_err "文件中未检测到有效的 ssh-ed25519 / ssh-rsa / ecdsa 公钥：${key_input}"
+                            return 1
+                        fi
+                        ;;
+                esac
+            else
+                say_err "无效选择，已取消。"
+                return 1
+            fi
+            ;;
+        *)
+            say_err "请输入 1 或 2。"
+            return 1
+            ;;
+    esac
+
+    # 4. SSH 端口
+    ssh_port="$(reinstall_detect_ssh_port)"
+    echo ""
+    read -rp "重装后的 SSH 端口（1~65535，回车默认沿用当前端口 ${ssh_port}）: " new_port || {
+        [ -n "$key_tmp" ] && rm -f "$key_tmp"
+        return 1
+    }
+    new_port="$(printf '%s' "$new_port" | tr -d '[:space:]')"
+    if [ -n "$new_port" ]; then
+        case "$new_port" in
+            *[!0-9]*)
+                say_err "端口必须是数字。"
+                [ -n "$key_tmp" ] && rm -f "$key_tmp"
+                return 1
+                ;;
+        esac
+        if [ "$new_port" -lt 1 ] || [ "$new_port" -gt 65535 ]; then
+            say_err "端口范围必须在 1~65535 之间。"
+            [ -n "$key_tmp" ] && rm -f "$key_tmp"
+            return 1
+        fi
+        ssh_port="$new_port"
+    fi
+
+    # 5. 可选：禁用云内核（仅部分支持发行版询问，默认回车跳过）
+    case "$t_distro" in
+        debian|ubuntu|alpine|opensuse)
+            ask_yes "是否禁用云内核（--no-cloud-kernel，一般选 N，仅部分机器花屏/缺驱动时需要）？[y/N]: " 0
+            [ $? -eq 0 ] && no_cloud_kernel=1
+            ;;
+    esac
+
+    pub_ip4="$(ipv6_probe_ip 4 || true)"
+    pub_ip6="$(ipv6_probe_ip 6 || true)"
+    if [ -n "$pub_ip4" ]; then
+        show_ip="$pub_ip4"
+    elif [ -n "$pub_ip6" ]; then
+        show_ip="[${pub_ip6}]"
+    else
+        show_ip="<服务器IP>"
+    fi
+
+    # 6. 最终核对与强二次确认
+    echo ""
+    printf '%b============================================================%b\n' "$C_RED" "$C_NC"
+    printf '%b⚠ 高危确认：即将准备抹盘重装整台服务器！%b\n' "$C_RED" "$C_NC"
+    echo "  目标系统   ：${t_distro}${t_ver:+ ${t_ver}}${t_extra:+ ${t_extra}}"
+    echo "  SSH 用户名 ：root"
+    if [ "$auth_choice" = "1" ]; then
+        if [ "$pw_generated" -eq 1 ]; then
+            echo "  登录方式   ：root 密码（随机生成：${pw1}）"
+        else
+            echo "  登录方式   ：root 密码（你刚才输入的自定义密码）"
+        fi
+    else
+        if [ "$key_sub" = "1" ]; then
+            echo "  登录方式   ：SSH 公钥（沿用本机现有的 ${key_cnt} 条公钥，无密码）"
+        else
+            echo "  登录方式   ：SSH 公钥（自定义来源，无密码）"
+        fi
+    fi
+    echo "  SSH 端口   ：${ssh_port}"
+    [ "$no_cloud_kernel" -eq 1 ] && echo "  内核选项   ：--no-cloud-kernel（使用通用标准内核）"
+    echo "  本机公网IP ：${show_ip}"
+    echo ""
+    printf '%b  警告：重启后整块系统硬盘的全部数据（网站、数据库、Docker、配置与所有分区）将被彻底清空且不可恢复！%b\n' "$C_YELLOW" "$C_NC"
+    echo "  安心提示：现在只是写入重装引导，不会立刻重启；在重启前你随时可以按 4 取消重装。"
+    printf '%b============================================================%b\n' "$C_RED" "$C_NC"
+    read -rp "确认无误，请输入大写 REINSTALL 开始准备（其他任意输入取消）: " confirm_word || {
+        [ -n "$key_tmp" ] && rm -f "$key_tmp"
+        return 1
+    }
+    if [ "$confirm_word" != "REINSTALL" ]; then
+        [ -n "$key_tmp" ] && rm -f "$key_tmp"
+        say_info "未输入 REINSTALL，已安全取消，系统未做任何改动。"
+        return 1
+    fi
+
+    # 7. 下载并调用 bin456789/reinstall
+    if ! reinstall_download_engine; then
+        [ -n "$key_tmp" ] && rm -f "$key_tmp"
+        return 1
+    fi
+
+    cmd_args=("$t_distro")
+    [ -n "$t_ver" ] && cmd_args+=("$t_ver")
+    if [ -n "$t_extra" ]; then
+        # 允许常见附加选项如 --minimal
+        local tok=""
+        for tok in $t_extra; do
+            cmd_args+=("$tok")
+        done
+    fi
+    if [ "$auth_choice" = "1" ]; then
+        cmd_args+=("--password" "$pw1")
+    else
+        cmd_args+=("--ssh-key" "$key_input")
+    fi
+    cmd_args+=("--ssh-port" "$ssh_port")
+    [ "$no_cloud_kernel" -eq 1 ] && cmd_args+=("--no-cloud-kernel")
+
+    echo ""
+    say_info "开始准备重装引导环境（期间会从官方镜像源下载内核与初始化镜像，请耐心等待）…"
+    if ! bash "$REINSTALL_ENGINE" "${cmd_args[@]}"; then
+        [ -n "$key_tmp" ] && rm -f "$key_tmp"
+        ERR_FILE=""
+        say_err "重装引导准备失败！原系统未被破坏，请查看上方报错信息。"
+        return 1
+    fi
+    [ -n "$key_tmp" ] && rm -f "$key_tmp"
+    ERR_FILE=""
+
+    # 记录非敏感状态（绝不落盘明文密码）
+    mkdir -p "$REINSTALL_STATE_DIR" 2>/dev/null || true
+    cat >"$REINSTALL_PENDING_FILE" <<EOF
+目标=${t_distro}${t_ver:+ ${t_ver}} | SSH端口=${ssh_port} | 登录=$( [ "$auth_choice" = "1" ] && echo "密码" || echo "SSH公钥" ) | 时间=$(date '+%Y-%m-%d %H:%M:%S')
+EOF
+
+    echo ""
+    say_ok "重装引导已准备完成！原系统目前尚未被清空，重启后将自动开始全新重装。"
+    echo "------------------------------------------------------------"
+    echo "  重装后连接命令 ：ssh -p ${ssh_port} root@${show_ip}"
+    if [ "$auth_choice" = "1" ] && [ "$pw_generated" -eq 1 ]; then
+        printf '  %b随机 root 密码 ：%s（请务必保存！）%b\n' "$C_YELLOW" "$pw1" "$C_NC"
+    fi
+    echo "  查看实时进度   ：重启 1~2 分钟后访问 http://${show_ip} 或通过商家 VNC / SSH 查看"
+    echo "  预计耗时       ：约 5~15 分钟，完成后会自动再重启进入全新系统"
+    echo "  后悔药（取消） ：如果不想重装了，切勿重启，执行 fuwuqi reinstall cancel 即可恢复原样"
+    echo "------------------------------------------------------------"
+
+    ask_yes "是否立即重启服务器，正式开始重装系统？[y/N]: " 0
+    if [ $? -eq 0 ]; then
+        say_warn "正在发送重启指令，SSH 将在几秒内断开…"
+        sync 2>/dev/null || true
+        reboot 2>/dev/null || systemctl reboot 2>/dev/null || /sbin/reboot 2>/dev/null || {
+            say_err "自动重启失败，请手动执行 reboot。"
+            return 1
+        }
+    else
+        say_info "暂不重启。准备好之后手动执行 reboot 即可开始重装；若反悔请执行 fuwuqi reinstall cancel。"
+    fi
+    return 0
+}
+
+# 安全删除封装：严禁删除根路径、系统核心目录或 SSH 目录
+reinstall_safe_rm() {
+    local target="$1"
+    [ -n "$target" ] || return 1
+    case "$target" in
+        /|/root|/root/|/root/.ssh|/root/.ssh/*|/home|/home/|/etc|/etc/*|/var|/var/|/usr|/usr/|/usr/local|/usr/local/|/usr/local/bin|/bin|/sbin|/lib|/lib64|/boot|/boot/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/run|/run/*|/tmp|/tmp/|/var/tmp|/var/tmp/|/var/log|/var/log/)
+            say_warn "安全拦截：拒绝删除受保护路径 ${target}"
+            return 1
+            ;;
+    esac
+    rm -rf -- "$target"
+}
+
+# 收集 /root 下除受保护项之外的所有顶层条目
+reinstall_scan_root_items() {
+    local item="" base=""
+    for item in /root/* /root/.*; do
+        [ -e "$item" ] || [ -L "$item" ] || continue
+        base="$(basename "$item")"
+        case "$base" in
+            .|..|.ssh|.bashrc|.profile|.bash_logout|.cshrc|.tcshrc)
+                continue
+                ;;
+        esac
+        printf '%s\n' "$item"
+    done
+}
+
+# 原地恢复出厂状态（软重置，支持 scan_only=1 仅预览扫描）
+reinstall_soft_reset() {
+    local scan_only="${1:-0}"
+    local v4_st="" v6_st="" gai_st="" antiloc_st="" has_box_rules=0
+    local root_items=() item="" item_sz=""
+    local has_docker=0 docker_containers=0 docker_images=0
+    local proxies=""
+    local cron_lines=0
+    local sel_1=0 sel_2=0 sel_3=0 sel_4=0 sel_5=1 sel_6=1 sel_7=0
+    local pick="" tok="" confirm_word=""
+    local disk_before="" disk_after="" avail_before=0 avail_after=0 freed_mb=0
+    local skel_f="" f="" svc="" p_dir="" hname="" tmp_hosts=""
+    local had_auth_keys=0
+
+    [ -f /root/.ssh/authorized_keys ] && had_auth_keys=1
+
+    # 扫描 1：Box 工具箱网络/防送中改动
+    v4_st="$(ipv4_fw_status)"
+    v6_st="$(ipv6_fw_status)"
+    gai_st="$(ipv6_gai_status)"
+    antiloc_st="$(antiloc_hosts_status)"
+    if [ "$v4_st" != "none" ] || [ "$v6_st" != "none" ] || [ "$gai_st" = "managed-v4" ] || [ "$antiloc_st" != "none" ]; then
+        has_box_rules=1
+        sel_1=1
+    fi
+
+    # 扫描 2：/root 下的用户目录、代码仓库、CLI 配置与缓存（排除 .ssh / .bashrc / .profile）
+    while IFS= read -r item; do
+        [ -n "$item" ] && root_items+=("$item")
+    done < <(reinstall_scan_root_items)
+    [ "${#root_items[@]}" -gt 0 ] && sel_2=1
+
+    # 扫描 3：Docker 容器/镜像
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        has_docker=1
+        docker_containers="$(docker ps -aq 2>/dev/null | wc -l | tr -d '[:space:]')"
+        docker_images="$(docker images -q 2>/dev/null | sort -u | wc -l | tr -d '[:space:]')"
+        if [ "${docker_containers:-0}" -gt 0 ] || [ "${docker_images:-0}" -gt 0 ]; then
+            sel_3=1
+        fi
+    fi
+
+    # 扫描 4：常见第三方代理/面板
+    proxies="$(antiloc_detect_proxies)"
+    [ -n "$proxies" ] && sel_4=1
+
+    # 扫描 5：root crontab
+    if command -v crontab >/dev/null 2>&1; then
+        cron_lines="$(crontab -l 2>/dev/null | grep -cvE '^[[:space:]]*(#|$)' || true)"
+    fi
+
+    echo ""
+    echo "========== 原地恢复出厂状态（软重置预览）=========="
+    echo "适用场景：LXC / OpenVZ 容器，或不想重启抹盘但想把服务器清回「刚装完系统」状态。"
+    printf '%b安全底线：绝对保留 /root/.ssh 公钥、/etc/ssh 配置、网卡 IP/路由/DNS 与系统核心组件，绝不失联！%b\n' "$C_GREEN" "$C_NC"
+    echo "---------------------------------------------------"
+
+    if [ "$has_box_rules" -eq 1 ]; then
+        echo " [1] 撤销 Box 工具箱改动（默认选中）：IPv4=${v4_st} / IPv6=${v6_st} / gai=${gai_st} / 防送中=${antiloc_st}"
+    else
+        echo " [1] 撤销 Box 工具箱改动（未检测到已启用的规则）"
+    fi
+
+    echo " [2] 清空 /root 用户文件、代码仓库与 CLI 配置，并从 /etc/skel 还原默认 .bashrc/.profile"
+    echo "     （严格保留 /root/.ssh；当前扫描到 ${#root_items[@]} 项）："
+    if [ "${#root_items[@]}" -gt 0 ]; then
+        local shown=0
+        for item in "${root_items[@]}"; do
+            shown=$((shown + 1))
+            if [ "$shown" -le 18 ]; then
+                item_sz="$(du -sh "$item" 2>/dev/null | awk '{print $1}' || echo '?')"
+                printf '       - %-36s (%s)\n' "$item" "$item_sz"
+            fi
+        done
+        if [ "${#root_items[@]}" -gt 18 ]; then
+            echo "       ... 以及另外 $((${#root_items[@]} - 18)) 项"
+        fi
+    else
+        echo "       （/root 已经非常干净）"
+    fi
+
+    if [ "$has_docker" -eq 1 ]; then
+        echo " [3] 清空 Docker 全部容器/镜像/数据卷（当前：${docker_containers} 个容器，${docker_images} 个镜像）"
+    else
+        echo " [3] 清空 Docker 全部容器/镜像/数据卷（未检测到运行中的 Docker）"
+    fi
+
+    if [ -n "$proxies" ]; then
+        echo " [4] 停止并移除常见代理/面板残留（检测到：${proxies}）"
+    else
+        echo " [4] 停止并移除常见代理/面板残留（未检测到常见代理软件）"
+    fi
+
+    echo " [5] 清空 root 定时任务（当前 ${cron_lines} 条）、清理 /tmp 临时文件与包管理器缓存/孤立依赖"
+    echo " [6] 清空系统日志（journalctl / /var/log 归零）、登录记录与 Shell 命令历史"
+    echo " [7] 还原 /etc/hosts 为最小出厂模板（仅保留 localhost 与当前主机名，默认不勾选）"
+    echo "==================================================="
+
+    if [ "$scan_only" -eq 1 ]; then
+        say_info "以上为只读扫描预览（未做任何修改）。如需执行请运行：fuwuqi reinstall"
+        return 0
+    fi
+
+    echo ""
+    echo "输入方式："
+    echo "  - 直接回车 或 输入 a ：执行推荐组合（已检测到的 [1][2][3][4] + [5][6]）"
+    echo "  - 输入数字编号（空格分隔，如 1 2 5 6）：仅执行你选中的项目"
+    echo "  - 输入 0 ：取消返回"
+    read -rp "请选择要执行的还原项 [回车=推荐组合 / 编号 / 0=取消]: " pick || return 1
+    pick="$(printf '%s' "$pick" | tr '[:upper:]' '[:lower:]')"
+
+    if [ "$pick" = "0" ] || [ "$pick" = "q" ]; then
+        say_info "已取消软重置。"
+        return 0
+    fi
+
+    if [ -n "$pick" ] && [ "$pick" != "a" ] && [ "$pick" != "all" ]; then
+        sel_1=0; sel_2=0; sel_3=0; sel_4=0; sel_5=0; sel_6=0; sel_7=0
+        for tok in $pick; do
+            case "$tok" in
+                1) sel_1=1 ;;
+                2) sel_2=1 ;;
+                3) sel_3=1 ;;
+                4) sel_4=1 ;;
+                5) sel_5=1 ;;
+                6) sel_6=1 ;;
+                7) sel_7=1 ;;
+                *) say_warn "忽略未知编号：${tok}" ;;
+            esac
+        done
+    fi
+
+    if [ "$sel_1" -eq 0 ] && [ "$sel_2" -eq 0 ] && [ "$sel_3" -eq 0 ] && [ "$sel_4" -eq 0 ] && [ "$sel_5" -eq 0 ] && [ "$sel_6" -eq 0 ] && [ "$sel_7" -eq 0 ]; then
+        say_info "未选中任何还原项，已退出。"
+        return 0
+    fi
+
+    echo ""
+    printf '%b即将执行以下还原项：%b' "$C_YELLOW" "$C_NC"
+    [ "$sel_1" -eq 1 ] && printf ' [1:撤销Box规则]'
+    [ "$sel_2" -eq 1 ] && printf ' [2:清空/root文件]'
+    [ "$sel_3" -eq 1 ] && printf ' [3:清空Docker]'
+    [ "$sel_4" -eq 1 ] && printf ' [4:清理代理/面板]'
+    [ "$sel_5" -eq 1 ] && printf ' [5:定时任务与缓存]'
+    [ "$sel_6" -eq 1 ] && printf ' [6:日志与历史]'
+    [ "$sel_7" -eq 1 ] && printf ' [7:还原/etc/hosts]'
+    echo ""
+    printf '%b⚠ 警告：选中的文件、容器与配置删除后不可恢复！%b\n' "$C_RED" "$C_NC"
+    read -rp "请输入大写 RESET 确认执行原地出厂还原（其他任意输入取消）: " confirm_word || return 1
+    if [ "$confirm_word" != "RESET" ]; then
+        say_info "未输入 RESET，已安全取消，未做任何修改。"
+        return 1
+    fi
+
+    disk_before="$(reinstall_detect_disk_mb)"
+    IFS='|' read -r _ avail_before _ <<< "$disk_before"
+
+    echo ""
+    # [1] 撤销 Box 工具箱改动
+    if [ "$sel_1" -eq 1 ]; then
+        say_info "[1] 正在撤销 Box 工具箱网络与防送中规则…"
+        ipv6_fw_clear_all
+        ipv6_gai_clear_managed
+        ipv4_fw_clear_all
+        if [ "$antiloc_st" != "none" ] || [ -f "$ANTILOC_SERVICE" ] || [ -f "$ANTILOC_OPENRC_START" ]; then
+            antiloc_disable >/dev/null 2>&1 || true
+        fi
+        say_ok "[1] 已恢复工具箱全部网络与 hosts 改动。"
+    fi
+
+    # [2] 清空 /root 用户文件并从 /etc/skel 还原默认 shell 配置
+    if [ "$sel_2" -eq 1 ]; then
+        say_info "[2] 正在清理 /root 用户文件并还原默认 Shell 配置（绝对保留 /root/.ssh）…"
+        if [ "${#root_items[@]}" -gt 0 ]; then
+            for item in "${root_items[@]}"; do
+                reinstall_safe_rm "$item" || true
+            done
+        fi
+        for skel_f in .bashrc .profile .bash_logout; do
+            if [ -r "/etc/skel/${skel_f}" ]; then
+                cp -f "/etc/skel/${skel_f}" "/root/${skel_f}" 2>/dev/null || true
+                chmod 644 "/root/${skel_f}" 2>/dev/null || true
+            fi
+        done
+        say_ok "[2] /root 目录已还原为出厂洁净状态（/root/.ssh 完好保留）。"
+    fi
+
+    # [3] 清空 Docker
+    if [ "$sel_3" -eq 1 ] && [ "$has_docker" -eq 1 ]; then
+        say_info "[3] 正在停止并清除全部 Docker 容器、镜像、网络与数据卷…"
+        local cids=""
+        cids="$(docker ps -aq 2>/dev/null || true)"
+        if [ -n "$cids" ]; then
+            # shellcheck disable=SC2086
+            docker rm -f $cids >/dev/null 2>&1 || true
+        fi
+        docker system prune -af --volumes >/dev/null 2>&1 || true
+        say_ok "[3] Docker 容器、镜像与数据卷已清空。"
+    fi
+
+    # [4] 停止并移除常见代理/面板
+    if [ "$sel_4" -eq 1 ] && [ -n "$proxies" ]; then
+        say_info "[4] 正在停止并清理常见代理/面板服务（${proxies}）…"
+        for svc in x-ui 3x-ui s-ui xray sing-box v2ray hysteria-server hysteria mihomo clash; do
+            if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+                systemctl stop "${svc}.service" >/dev/null 2>&1 || true
+                systemctl disable "${svc}.service" >/dev/null 2>&1 || true
+                rm -f "/etc/systemd/system/${svc}.service"
+            fi
+            if command -v rc-service >/dev/null 2>&1; then
+                rc-service "$svc" stop >/dev/null 2>&1 || true
+                command -v rc-update >/dev/null 2>&1 && rc-update del "$svc" >/dev/null 2>&1 || true
+            fi
+        done
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+        for p_dir in /usr/local/x-ui /etc/x-ui /usr/local/s-ui /usr/local/etc/xray /etc/xray \
+                     /usr/local/etc/sing-box /etc/sing-box /usr/local/etc/v2ray /etc/v2ray \
+                     /etc/hysteria /etc/mihomo \
+                     /usr/local/bin/x-ui /usr/local/bin/s-ui /usr/local/bin/xray \
+                     /usr/local/bin/sing-box /usr/local/bin/v2ray /usr/local/bin/hysteria \
+                     /usr/local/bin/mihomo /usr/local/bin/clash; do
+            if [ -e "$p_dir" ] || [ -L "$p_dir" ]; then
+                rm -rf -- "$p_dir" 2>/dev/null || true
+            fi
+        done
+        say_ok "[4] 已停止并清理常见代理/面板残留。"
+    fi
+
+    # [5] 定时任务、临时文件与包管理缓存
+    if [ "$sel_5" -eq 1 ]; then
+        say_info "[5] 正在清空 root 定时任务、清理临时文件与包管理器缓存…"
+        if command -v crontab >/dev/null 2>&1 && [ "${cron_lines:-0}" -gt 0 ]; then
+            crontab -r >/dev/null 2>&1 || true
+        fi
+        for f in /tmp/* /tmp/.* /var/tmp/* /var/tmp/.*; do
+            [ -e "$f" ] || [ -L "$f" ] || continue
+            case "$(basename "$f")" in
+                .|..|.X11-unix|.ICE-unix|.font-unix|.XIM-unix|.Test-unix|systemd-private-*|fuwuqi_*)
+                    continue
+                    ;;
+            esac
+            rm -rf -- "$f" 2>/dev/null || true
+        done
+        if command -v apt-get >/dev/null 2>&1; then
+            DEBIAN_FRONTEND=noninteractive apt-get autoremove --purge -y >/dev/null 2>&1 || true
+            apt-get clean >/dev/null 2>&1 || true
+            rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+        elif command -v dnf >/dev/null 2>&1; then
+            dnf autoremove -y >/dev/null 2>&1 || true
+            dnf clean all >/dev/null 2>&1 || true
+        elif command -v yum >/dev/null 2>&1; then
+            yum clean all >/dev/null 2>&1 || true
+        elif command -v apk >/dev/null 2>&1; then
+            apk cache clean >/dev/null 2>&1 || true
+        elif command -v pacman >/dev/null 2>&1; then
+            pacman -Scc --noconfirm >/dev/null 2>&1 || true
+        fi
+        say_ok "[5] 定时任务、临时文件与包管理器缓存已清理完成。"
+    fi
+
+    # [6] 系统日志与命令历史
+    if [ "$sel_6" -eq 1 ]; then
+        say_info "[6] 正在清空系统日志、登录记录与命令历史…"
+        if command -v journalctl >/dev/null 2>&1; then
+            journalctl --rotate >/dev/null 2>&1 || true
+            journalctl --vacuum-time=1s >/dev/null 2>&1 || true
+        fi
+        if [ -d /var/log ]; then
+            find /var/log -type f \( -name '*.gz' -o -name '*.xz' -o -name '*.bz2' -o -name '*.zst' -o -name '*.old' -o -name '*.[0-9]' \) -delete 2>/dev/null || true
+            find /var/log -type f \( -name '*.log' -o -name 'syslog' -o -name 'messages' -o -name 'auth.log' -o -name 'kern.log' -o -name 'daemon.log' -o -name 'wtmp' -o -name 'btmp' -o -name 'lastlog' -o -name 'faillog' \) -exec sh -c 'for p do : >"$p"; done' _ {} + 2>/dev/null || true
+        fi
+        for f in /root/.bash_history /root/.ash_history /root/.zsh_history /root/.sh_history; do
+            [ -e "$f" ] && : >"$f" 2>/dev/null || true
+        done
+        history -c 2>/dev/null || true
+        say_ok "[6] 系统日志与命令历史已清空。"
+    fi
+
+    # [7] 还原 /etc/hosts 为最小出厂模板
+    if [ "$sel_7" -eq 1 ]; then
+        say_info "[7] 正在还原 /etc/hosts 为最小出厂模板…"
+        hname="$(hostname 2>/dev/null || uname -n 2>/dev/null || echo 'localhost')"
+        tmp_hosts="$(mktemp /tmp/fuwuqi_hosts.XXXXXX)" || tmp_hosts=""
+        if [ -n "$tmp_hosts" ]; then
+            cat >"$tmp_hosts" <<EOF
+127.0.0.1 localhost
+127.0.1.1 ${hname}
+
+::1 localhost ip6-localhost ip6-loopback
+ff02::1 ip6-allnodes
+ff02::2 ip6-allrouters
+EOF
+            cat "$tmp_hosts" >/etc/hosts 2>/dev/null || true
+            rm -f "$tmp_hosts"
+            say_ok "[7] /etc/hosts 已还原为出厂标准配置。"
+        fi
+    fi
+
+    disk_after="$(reinstall_detect_disk_mb)"
+    IFS='|' read -r _ avail_after _ <<< "$disk_after"
+    freed_mb=$((avail_after - avail_before))
+    [ "$freed_mb" -lt 0 ] && freed_mb=0
+
+    echo ""
+    echo "==================================================="
+    say_ok "原地出厂还原已完成！（本次释放磁盘空间约 $(reinstall_fmt_mb "$freed_mb")）"
+    if [ "$had_auth_keys" -eq 1 ] && [ -s /root/.ssh/authorized_keys ]; then
+        say_ok "安全复检：/root/.ssh/authorized_keys 完好无损，SSH 登录不受影响。"
+    fi
+    echo "提示：如果想让当前终端立即应用还原后的 .bashrc 提示符，重新连接 SSH 或执行 exec bash -l 即可。"
+    echo "==================================================="
+}
+
+manage_reinstall_system() {
+    local sub="${1:-}" c=""
+
+    case "$sub" in
+        status)
+            show_reinstall_status
+            return 0
+            ;;
+        cancel|reset|abort)
+            need_root
+            reinstall_cancel_staged
+            return $?
+            ;;
+        guide|help)
+            show_reinstall_guide
+            return 0
+            ;;
+        soft-scan|preview)
+            need_root
+            reinstall_soft_reset 1
+            return $?
+            ;;
+        soft)
+            if [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
+                say_err "原地软重置需要交互确认；只读预览可执行：fuwuqi reinstall soft-scan"
+                return 1
+            fi
+            need_root
+            reinstall_soft_reset 0
+            return $?
+            ;;
+        "")
+            ;;
+        *)
+            say_err "未知子参数：${sub}（可用：fuwuqi reinstall [status|soft-scan|soft|cancel|guide]）"
+            return 1
+            ;;
+    esac
+
+    if [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
+        say_err "重装系统菜单需要终端交互；命令行可执行：fuwuqi reinstall status / soft-scan / cancel / guide"
+        return 1
+    fi
+
+    need_root
+    while true; do
+        show_reinstall_status
+        echo ""
+        echo " 1. 一键真重装：恢复为当前同款全新系统（彻底抹盘，像刚装完一样）[推荐]"
+        echo " 2. 一键真重装：选择其他 Linux 发行版（Debian / Ubuntu / Alpine / Rocky 等）"
+        echo " 3. 原地恢复出厂状态（软重置：不重装内核，适合 LXC/OpenVZ 容器，绝不失联）"
+        echo " 4. 取消尚未重启的重装任务（后悔药：重启前随时恢复原引导）"
+        echo " 5. 查看重装进度与救砖说明（网页 / SSH / VNC 观察进度）"
+        echo " 6. 刷新环境体检"
+        echo " 0. 返回"
+        read -rp "请选择 [0-6]: " c || return 0
+        c="$(printf '%s' "$c" | tr -d '[:space:]')"
+        case "$c" in
+            1) reinstall_run_netboot "same" || true; pause || return 0 ;;
+            2) reinstall_run_netboot "choose" || true; pause || return 0 ;;
+            3) reinstall_soft_reset 0 || true; pause || return 0 ;;
+            4) reinstall_cancel_staged || true; pause || return 0 ;;
+            5) show_reinstall_guide; pause || return 0 ;;
+            6) ;;
+            0|"") return 0 ;;
+            *) say_err "请输入 0~6 的数字" ;;
+        esac
+    done
 }
 
 # ==================== 主菜单 ====================
@@ -5800,7 +7104,7 @@ show_menu() {
         echo " 6. 管理本机 IPv6 出口（开启 / 禁止 IPv6 出站 / IPv4 优先）"
         echo " 7. 管理本机 IPv4 出口（开启 / 禁止 IPv4 出站）"
         echo " 8. 防止服务器 IP 送中（一键阻断谷歌定位上报域名）"
-        echo " 9. 待定"
+        echo " 9. 重装系统 / 恢复出厂状态（一键真重装 / 容器原地软重置）"
         echo " 0. 退出"
         echo "=================================="
         read -rp "请选择 [0-9]: " c || { say_info "输入已结束，退出菜单"; return 0; }
@@ -5814,7 +7118,7 @@ show_menu() {
             6) manage_ipv6_egress || true ;;
             7) manage_ipv4_egress || true ;;
             8) manage_anti_loc || true ;;
-            9) todo_item; pause || return 0 ;;
+            9) manage_reinstall_system || true ;;
             0) say_info "再见"; exit 0 ;;
             *) say_err "请输入 0~9 的数字" ;;
         esac
@@ -5875,6 +7179,12 @@ main() {
             install_shortcut || true
             manage_anti_loc "$@"
             ;;
+        reinstall|reset-os|dd)
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
+            install_shortcut || true
+            manage_reinstall_system "$@"
+            ;;
         ""|menu)
             self_update_if_installed "auto" "$@"
             if [ ! -t 0 ]; then
@@ -5887,7 +7197,7 @@ main() {
             show_menu
             ;;
         *)
-            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / ipv6 / ipv4 / antiloc / update）"
+            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / ipv6 / ipv4 / antiloc / reinstall / update）"
             exit 1
             ;;
     esac
