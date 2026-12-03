@@ -8,11 +8,10 @@
 #   2. 只有密钥、没有密码时，给系统账号设一个登录密码
 #   3. 配置反重力 CLI（始终批准 / 选模型与思考档 / 工作中立即发送 / 底部实时额度栏）
 #   4. 清理本机 CLI 聊天记录（扫描 Claude / 反重力 / Grok / Codex 等，交互选择清理）
-#   5. 清理本机垃圾（系统与开发缓存 / 卸载残留 / 无用代码仓库备份等，交互选择清理）
-#   6. 管理本机 IPv6 出口（禁止 / 开启本机 IPv6 出站 / 设置 IPv4 优先）
-#   7. 管理本机 IPv4 出口（禁止 / 开启本机 IPv4 出站）
-#   8. 防止服务器 IP 送中（一键阻断谷歌定位上报域名，支持开机自动保持）
-#   9. 重装系统 / 恢复出厂状态（一键网络真重装 / LXC 容器原地深度软重置）
+#   5. 清理本机垃圾（一键安全清理 / 自选清理 / 硬盘空间占用排查）
+#   6. 管理本机 IPv4 / IPv6 出口（开启 / 禁止出站 / 优先级切换 / 一键恢复）
+#   7. 防止服务器 IP 送中（一键阻断谷歌定位上报域名，支持开机自动保持）
+#   8. 重装系统 / 恢复出厂状态（一键网络真重装 / LXC 容器原地深度软重置）
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -2544,14 +2543,16 @@ PY_CLEAN_CLI_CHATS
 
 # ==================== 5. 清理本机垃圾 ====================
 clean_system_junk() {
-    local py_bin="" py_script="" rc=0 scan_only=0
+    local py_bin="" py_script="" rc=0 non_interactive=0
     local arg=""
     for arg in "$@"; do
-        [ "$arg" = "--scan" ] && scan_only=1
+        case "$arg" in
+            --scan|--safe|--top|--disk) non_interactive=1 ;;
+        esac
     done
 
-    if [ "$scan_only" -eq 0 ] && [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
-        say_err "清理本机垃圾需要交互选择清理项，不能用管道运行。"
+    if [ "$non_interactive" -eq 0 ] && [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
+        say_err "交互清理本机垃圾需要终端输入；命令行可直接运行：fuwuqi clean --scan / --safe / --top"
         return 1
     fi
 
@@ -2566,12 +2567,13 @@ clean_system_junk() {
 
     cat >"$py_script" <<'PY_CLEAN_SYSTEM_JUNK'
 #!/usr/bin/env python3
-"""Scan and selectively clean system caches, uninstall residuals, and stale code repo backups."""
+"""Beginner-friendly, accurate, and safe Linux junk scanner, cleaner & disk space inspector."""
 
 import os
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -2591,16 +2593,24 @@ if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
     C_RED = C_GREEN = C_YELLOW = C_BLUE = C_CYAN = C_BOLD = C_DIM = C_NC = ""
 
 PROTECTED_PATHS = {
-    "/", "/root", "/home", "/etc", "/var", "/usr", "/bin", "/sbin", "/lib",
-    "/lib64", "/opt", "/srv", "/boot", "/dev", "/proc", "/sys", "/run",
-    "/tmp", "/var/tmp", "/var/log", "/var/cache", "/usr/local", "/usr/local/bin",
+    "/", "/root", "/home", "/Users", "/etc", "/var", "/usr", "/bin", "/sbin",
+    "/lib", "/lib64", "/opt", "/srv", "/boot", "/dev", "/proc", "/sys", "/run",
+    "/tmp", "/var/tmp", "/var/log", "/var/cache", "/var/lib", "/var/www",
+    "/usr/local", "/usr/local/bin", "/usr/local/sbin", "/snap",
 }
 
-RISK_LABELS = {
-    "safe": (f"{C_GREEN}[安全]{C_NC}", "[安全]"),
-    "notice": (f"{C_YELLOW}[留意]{C_NC}", "[留意]"),
-    "confirm": (f"{C_RED}[确认]{C_NC}", "[确认]"),
+TIER_META = {
+    "safe": (f"{C_GREEN}[放心清]{C_NC}", "[放心清]"),
+    "confirm": (f"{C_YELLOW}[需确认]{C_NC}", "[需确认]"),
 }
+
+# Minimum byte thresholds so we never clutter the report with meaningless KB noise
+MIN_CACHE_BYTES = 512 * 1024        # 512 KB for dev caches
+MIN_TMP_BYTES = 256 * 1024          # 256 KB for /tmp stale files
+MIN_LOG_BYTES = 256 * 1024          # 256 KB for rotated /var/log files
+MIN_PYC_BYTES = 1024 * 1024         # 1 MB for __pycache__
+MIN_HEAVY_BYTES = 10 * 1024 * 1024  # 10 MB for AI model / browser caches
+MIN_REPO_BYTES = 5 * 1024 * 1024    # 5 MB for duplicate repos / backup dirs
 
 
 def fmt_size(num: int) -> str:
@@ -2612,6 +2622,24 @@ def fmt_size(num: int) -> str:
             return f"{n:.1f} {unit}"
         n /= 1024.0
     return f"{n:.1f} TB"
+
+
+def parse_human_size(text: str) -> int:
+    """Parse human-readable size strings like '131.2M', '27.9 MB', '1.4GiB', '512kB'."""
+    m = re.search(r"([\d.,]+)\s*([KMGTPE]?)(i?B)?\b", text.strip(), re.I)
+    if not m:
+        return 0
+    try:
+        val = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return 0
+    prefix = m.group(2).upper()
+    suffix = (m.group(3) or "").lower()
+    # Use 1000 for explicit SI units like kB/MB/GB (apt/docker), 1024 for binary/bare K/M/G/KiB/MiB
+    base = 1000 if (suffix == "b" and prefix in ("K", "M", "G", "T", "P", "E")) else 1024
+    # Note: journalctl prints '131.2M', '1.2G' (binary 1024); docker prints '1.2GB' (SI 1000)
+    exp = {"": 0, "K": 1, "M": 2, "G": 3, "T": 4, "P": 5, "E": 6}.get(prefix, 0)
+    return int(val * (base ** exp))
 
 
 def display_width(text: str) -> int:
@@ -2629,13 +2657,68 @@ def pad_right(text: str, width: int) -> str:
     return text + (" " * pad)
 
 
-def path_size_and_files(path: Path):
+def run_cmd(cmd, timeout=15, env_extra=None):
+    """Run subprocess with forced C locale and non-interactive stdin."""
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    if env_extra:
+        env.update(env_extra)
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except Exception as e:
+        return -1, "", str(e)
+
+
+def get_disk_usage_info(path: str = "/"):
+    try:
+        st = os.statvfs(path)
+        total = st.f_blocks * st.f_frsize
+        free = st.f_bavail * st.f_frsize
+        used = max(0, total - (st.f_bfree * st.f_frsize))
+        pct = int(round((used / total) * 100)) if total > 0 else 0
+        return total, used, free, pct
+    except OSError:
+        return 0, 0, 0, 0
+
+
+def stat_allocated_bytes(st) -> int:
+    """Return real disk-allocated bytes (handles sparse files accurately)."""
+    blocks = getattr(st, "st_blocks", 0)
+    if blocks > 0:
+        return blocks * 512
+    return st.st_size
+
+
+def calc_path_usage(path: Path, seen_inodes=None, stay_on_dev: bool = True):
+    """Calculate real allocated disk bytes and file count without following symlinks or crossing mounts."""
+    if seen_inodes is None:
+        seen_inodes = set()
     try:
         st = os.lstat(path)
     except OSError:
         return 0, 0
-    if not os.path.isdir(path) or os.path.islink(path):
-        return st.st_size, 1
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        if st.st_nlink > 1:
+            key = (st.st_dev, st.st_ino)
+            if key in seen_inodes:
+                return 0, 1
+            seen_inodes.add(key)
+        return stat_allocated_bytes(st), 1
+
+    root_dev = st.st_dev
     total = 0
     count = 0
     stack = [str(path)]
@@ -2645,35 +2728,111 @@ def path_size_and_files(path: Path):
             with os.scandir(cur) as it:
                 for entry in it:
                     try:
-                        if entry.is_symlink():
-                            total += entry.stat(follow_symlinks=False).st_size
-                            count += 1
-                        elif entry.is_dir(follow_symlinks=False):
-                            stack.append(entry.path)
-                        else:
-                            total += entry.stat(follow_symlinks=False).st_size
-                            count += 1
+                        est = entry.stat(follow_symlinks=False)
                     except OSError:
-                        pass
+                        continue
+                    mode = est.st_mode
+                    if stat.S_ISDIR(mode):
+                        if stay_on_dev and est.st_dev != root_dev:
+                            continue
+                        stack.append(entry.path)
+                    else:
+                        if est.st_nlink > 1:
+                            key = (est.st_dev, est.st_ino)
+                            if key in seen_inodes:
+                                count += 1
+                                continue
+                            seen_inodes.add(key)
+                        total += stat_allocated_bytes(est)
+                        count += 1
         except OSError:
             pass
     return total, count
 
 
-def run_cmd_capture(cmd, timeout=5):
+def collect_active_process_paths():
+    """Fast scan of /proc/*/fd and /proc/*/cwd to avoid touching files/dirs currently in use."""
+    open_paths = set()
+    active_cwds = set()
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return open_paths, active_cwds
     try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        return proc.returncode, proc.stdout, proc.stderr
-    except Exception:
-        return -1, "", ""
+        for entry in os.scandir(proc_root):
+            if not entry.name.isdigit():
+                continue
+            pdir = entry.path
+            try:
+                cwd = os.readlink(os.path.join(pdir, "cwd"))
+                if cwd.startswith("/"):
+                    active_cwds.add(cwd.rstrip("/") or "/")
+            except OSError:
+                pass
+            fd_dir = os.path.join(pdir, "fd")
+            try:
+                with os.scandir(fd_dir) as fds:
+                    for fd in fds:
+                        try:
+                            target = os.readlink(fd.path)
+                            if target.startswith("/"):
+                                if target.endswith(" (deleted)"):
+                                    target = target[:-10]
+                                open_paths.add(target)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return open_paths, active_cwds
+
+
+def is_dir_in_use(dir_path: Path, open_paths: set, active_cwds: set) -> bool:
+    try:
+        rp = os.path.realpath(dir_path)
+    except OSError:
+        rp = str(dir_path)
+    rp_slash = rp.rstrip("/") + "/"
+    for p in active_cwds:
+        if p == rp or p.startswith(rp_slash):
+            return True
+    for p in open_paths:
+        if p == rp or p.startswith(rp_slash):
+            return True
+    return False
+
+
+class ClaimRegistry:
+    """Prevents the same file/directory from being scanned or counted in multiple items."""
+
+    def __init__(self):
+        self.claimed = set()
+
+    def _norm(self, path: Path) -> str:
+        try:
+            if path.is_symlink():
+                return os.path.abspath(str(path))
+            return os.path.realpath(str(path))
+        except OSError:
+            return os.path.abspath(str(path))
+
+    def claim(self, path: Path):
+        self.claimed.add(self._norm(path))
+
+    def is_claimed(self, path: Path) -> bool:
+        rp = self._norm(path)
+        if rp in self.claimed:
+            return True
+        # Check if any ancestor directory is already claimed
+        cur = os.path.dirname(rp)
+        while cur and cur != "/":
+            if cur in self.claimed:
+                return True
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        return False
 
 
 def discover_homes(custom_home: str = ""):
@@ -2723,12 +2882,660 @@ def discover_homes(custom_home: str = ""):
     return homes
 
 
-def get_disk_free_bytes(path: str = "/") -> int:
+def _rmtree_onerror(func, path, _exc_info):
+    """Handle read-only files/dirs (e.g. Go module cache, git pack files) before retrying deletion."""
     try:
-        st = os.statvfs(path)
-        return st.f_bavail * st.f_frsize
+        parent = os.path.dirname(path)
+        if parent and os.path.exists(parent):
+            os.chmod(parent, os.stat(parent).st_mode | 0o700)
+        if os.path.exists(path) and not os.path.islink(path):
+            os.chmod(path, os.stat(path).st_mode | 0o700)
+        func(path)
     except OSError:
+        pass
+
+
+def safe_delete(path: Path, extra_protected=None):
+    """Safely delete a file, symlink, or directory with strict protected-path guards."""
+    raw_str = os.path.abspath(str(path))
+    protected = set(PROTECTED_PATHS)
+    if extra_protected:
+        protected.update(extra_protected)
+
+    if raw_str in protected:
+        return False, f"受保护路径拒绝删除: {path}"
+
+    try:
+        is_link = path.is_symlink()
+    except OSError:
+        is_link = False
+
+    if not is_link:
+        try:
+            real_str = os.path.realpath(raw_str)
+        except OSError:
+            real_str = raw_str
+        if real_str in protected:
+            return False, f"受保护路径拒绝删除: {path}"
+        if os.path.ismount(raw_str):
+            return False, f"挂载点拒绝删除: {path}"
+
+    try:
+        if is_link or not path.is_dir():
+            try:
+                os.unlink(path)
+            except PermissionError:
+                parent = os.path.dirname(raw_str)
+                if parent:
+                    try:
+                        os.chmod(parent, os.stat(parent).st_mode | 0o700)
+                    except OSError:
+                        pass
+                os.unlink(path)
+        else:
+            shutil.rmtree(path, onerror=_rmtree_onerror)
+        return True, ""
+    except FileNotFoundError:
+        return True, ""
+    except OSError as e:
+        return False, f"{path}: {e.strerror or e}"
+
+
+def dir_safety_inspect_tmp(path: Path, open_paths: set, active_cwds: set):
+    """Recursively inspect a /tmp or /var/tmp directory for newest mtime, open files, sockets & mounts."""
+    try:
+        root_st = os.lstat(path)
+    except OSError:
+        return 0, 0, time.time(), False
+
+    if os.path.ismount(path) or is_dir_in_use(path, open_paths, active_cwds):
+        return 0, 0, time.time(), False
+
+    root_dev = root_st.st_dev
+    newest_mt = root_st.st_mtime
+    total_sz = 0
+    file_cnt = 0
+    seen_inodes = set()
+    stack = [str(path)]
+    visited_dirs = 0
+
+    while stack:
+        cur = stack.pop()
+        visited_dirs += 1
+        if visited_dirs > 20000:
+            return 0, 0, time.time(), False
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        est = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        return 0, 0, time.time(), False
+                    mode = est.st_mode
+                    if est.st_mtime > newest_mt:
+                        newest_mt = est.st_mtime
+                    if stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode) or stat.S_ISBLK(mode) or stat.S_ISCHR(mode):
+                        return 0, 0, time.time(), False
+                    if stat.S_ISDIR(mode):
+                        if est.st_dev != root_dev or os.path.ismount(entry.path):
+                            return 0, 0, time.time(), False
+                        stack.append(entry.path)
+                    else:
+                        if entry.path in open_paths:
+                            return 0, 0, time.time(), False
+                        if est.st_nlink > 1:
+                            key = (est.st_dev, est.st_ino)
+                            if key not in seen_inodes:
+                                seen_inodes.add(key)
+                                total_sz += stat_allocated_bytes(est)
+                        else:
+                            total_sz += stat_allocated_bytes(est)
+                        file_cnt += 1
+        except OSError:
+            return 0, 0, time.time(), False
+
+    return total_sz, file_cnt, newest_mt, True
+
+
+def read_journal_disk_bytes() -> int:
+    if not shutil.which("journalctl"):
         return 0
+    rc, out, _ = run_cmd(["journalctl", "--disk-usage"], timeout=5)
+    if rc == 0 and out:
+        m = re.search(r"take up\s+([\d.,]+)\s*([KMGTPE]?)(?:i?B)?", out, re.I)
+        if m:
+            val = float(m.group(1).replace(",", ""))
+            unit = m.group(2).upper()
+            mult = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}.get(unit, 1)
+            return int(val * mult)
+    # Fallback: measure journal files directly
+    total = 0
+    seen = set()
+    for jd in (Path("/var/log/journal"), Path("/run/log/journal")):
+        if jd.is_dir():
+            sz, _ = calc_path_usage(jd, seen_inodes=seen)
+            total += sz
+    return total
+
+
+def parse_docker_reclaimed(text: str) -> int:
+    m = re.search(r"Total reclaimed space:\s*([\d.,]+\s*[KMGTPE]?B)", text, re.I)
+    if not m:
+        return 0
+    return parse_human_size(m.group(1))
+
+
+# ==================== Scanners ====================
+
+def scan_system_safe_items(is_root: bool, open_paths: set, active_cwds: set, registry: ClaimRegistry):
+    items = []
+    if not is_root:
+        return items
+
+    # 1. APT cache
+    apt_archives = Path("/var/cache/apt/archives")
+    if apt_archives.is_dir() and shutil.which("apt-get"):
+        apt_targets = []
+        apt_sz = 0
+        apt_cnt = 0
+        try:
+            for entry in os.scandir(apt_archives):
+                if entry.name == "lock":
+                    continue
+                p = Path(entry.path)
+                if entry.name == "partial" and entry.is_dir(follow_symlinks=False):
+                    sz, cnt = calc_path_usage(p)
+                    if cnt > 0 and sz > 0:
+                        apt_targets.append((p, sz, "dir_contents"))
+                        apt_sz += sz
+                        apt_cnt += cnt
+                elif entry.name.endswith(".deb") and entry.is_file(follow_symlinks=False):
+                    sz, _ = calc_path_usage(p)
+                    if sz > 0:
+                        apt_targets.append((p, sz, "remove"))
+                        apt_sz += sz
+                        apt_cnt += 1
+        except OSError:
+            pass
+        if apt_targets and apt_sz >= 100 * 1024:
+            registry.claim(apt_archives)
+            items.append({
+                "tier": "safe",
+                "title": "系统安装包缓存（APT）",
+                "desc": "装完软件留下的安装包，删掉完全不影响已装软件",
+                "size": apt_sz,
+                "count_desc": f"{apt_cnt} 个安装包",
+                "kind": "apt_clean",
+                "paths": apt_targets,
+            })
+
+    # 2. Other package managers (DNF / YUM / Zypper / Pacman / APK)
+    other_pms = [
+        ("系统安装包缓存（DNF）", Path("/var/cache/dnf"), ["dnf", "clean", "all"], "dnf", 1024 * 1024),
+        ("系统安装包缓存（YUM）", Path("/var/cache/yum"), ["yum", "clean", "all"], "yum", 1024 * 1024),
+        ("系统安装包缓存（Zypper）", Path("/var/cache/zypp/packages"), ["zypper", "clean", "--all"], "zypper", 1024 * 1024),
+        ("系统安装包缓存（Pacman）", Path("/var/cache/pacman/pkg"), None, "pacman", 1024 * 1024),
+        ("系统安装包缓存（APK）", Path("/var/cache/apk"), None, "apk", 512 * 1024),
+    ]
+    for title, cdir, cmd, bin_name, min_sz in other_pms:
+        if cdir.is_dir() and shutil.which(bin_name):
+            sz, cnt = calc_path_usage(cdir)
+            if sz >= min_sz and cnt > 0:
+                registry.claim(cdir)
+                items.append({
+                    "tier": "safe",
+                    "title": title,
+                    "desc": "装完软件留下的安装包缓存，删掉不影响已装软件",
+                    "size": sz,
+                    "count_desc": f"{cnt} 个文件",
+                    "kind": "pkg_cache_clean",
+                    "cmd": cmd,
+                    "cache_dir": cdir,
+                    "paths": [(cdir, sz, "dir_contents")],
+                })
+
+    # 3. systemd journal logs (rotate + keep 50MB)
+    if shutil.which("journalctl"):
+        j_size = read_journal_disk_bytes()
+        keep_bytes = 50 * 1024 * 1024
+        if j_size > keep_bytes + 5 * 1024 * 1024:
+            reclaim = j_size - keep_bytes
+            items.append({
+                "tier": "safe",
+                "title": "系统运行旧日志（保留最近 50MB）",
+                "desc": "只清理过久的历史日志，不影响日常排错",
+                "size": reclaim,
+                "count_desc": f"当前共 {fmt_size(j_size)}",
+                "kind": "journal_vacuum",
+                "paths": [(Path("/var/log/journal"), reclaim, "info")],
+            })
+
+    # 4. Rotated/compressed old logs in /var/log
+    log_root = Path("/var/log")
+    if log_root.is_dir():
+        old_logs = []
+        old_log_sz = 0
+        now = time.time()
+        rot_re = re.compile(r"(?:\.gz$|\.xz$|\.bz2$|\.old$|\.[0-9]+(?:\.(?:gz|xz|bz2))?$)")
+        skip_log_dirs = {"journal", "installer", "dist-upgrade"}
+        try:
+            root_dev = os.lstat(log_root).st_dev
+        except OSError:
+            root_dev = None
+        stack = [str(log_root)]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if entry.is_symlink():
+                            continue
+                        try:
+                            est = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISDIR(est.st_mode):
+                            if entry.name in skip_log_dirs:
+                                continue
+                            if root_dev is not None and est.st_dev != root_dev:
+                                continue
+                            stack.append(entry.path)
+                        elif stat.S_ISREG(est.st_mode) and rot_re.search(entry.name):
+                            if entry.path in open_paths:
+                                continue
+                            if (now - est.st_mtime) < 3600:
+                                continue
+                            sz = stat_allocated_bytes(est)
+                            if sz > 0:
+                                old_logs.append((Path(entry.path), sz, "remove"))
+                                old_log_sz += sz
+            except OSError:
+                pass
+        if old_logs and old_log_sz >= MIN_LOG_BYTES:
+            items.append({
+                "tier": "safe",
+                "title": "已打包归档的旧系统日志（/var/log）",
+                "desc": "系统定期轮转压缩的旧日志，不影响正在写入的新日志",
+                "size": old_log_sz,
+                "count_desc": f"{len(old_logs)} 个文件",
+                "kind": "paths",
+                "paths": old_logs,
+            })
+
+    # 5. Crash dumps & coredumps
+    crash_paths = []
+    crash_sz = 0
+    for cdir in (Path("/var/crash"), Path("/var/lib/systemd/coredump")):
+        if not cdir.is_dir():
+            continue
+        try:
+            for entry in os.scandir(cdir):
+                if entry.path in open_paths:
+                    continue
+                p = Path(entry.path)
+                sz, cnt = calc_path_usage(p)
+                if cnt > 0 and sz > 0:
+                    crash_paths.append((p, sz, "remove"))
+                    crash_sz += sz
+        except OSError:
+            pass
+    if crash_paths and crash_sz >= 100 * 1024:
+        items.append({
+            "tier": "safe",
+            "title": "程序崩溃排查转储（crash / coredump）",
+            "desc": "程序异常崩溃时留下的排查记录，平时用不上",
+            "size": crash_sz,
+            "count_desc": f"{len(crash_paths)} 项",
+            "kind": "paths",
+            "paths": crash_paths,
+        })
+
+    # 6. Stale /tmp and /var/tmp files (> 3 days untouched recursively & not in use)
+    now = time.time()
+    cutoff = now - 3 * 86400
+    tmp_skip_names = {
+        ".X11-unix", ".ICE-unix", ".font-unix", ".XIM-unix", ".Test-unix",
+        "lost+found", "snap-private-tmp", "cloud-init", "sessions",
+    }
+    tmp_skip_prefixes = (
+        "systemd-private-", "snap.", "ssh-", "tmux-", "screen-",
+        "fuwuqi_", "agy_", "grok-", "claude-", "codex-", "antigravity",
+        "vscode-", "cursor-", "mysql", "postgres", "redis", "docker",
+        "containerd", "podman",
+    )
+    tmp_skip_suffixes = (".lock", ".pid", ".sock")
+    tmp_targets = []
+    tmp_sz = 0
+    for tdir in (Path("/tmp"), Path("/var/tmp")):
+        if not tdir.is_dir():
+            continue
+        try:
+            for entry in os.scandir(tdir):
+                name = entry.name
+                low = name.lower()
+                if (
+                    name in tmp_skip_names
+                    or low.startswith(tmp_skip_prefixes)
+                    or low.endswith(tmp_skip_suffixes)
+                ):
+                    continue
+                p = Path(entry.path)
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                mode = st.st_mode
+                if stat.S_ISLNK(mode):
+                    continue
+                if stat.S_ISDIR(mode):
+                    sz, cnt, newest_mt, ok = dir_safety_inspect_tmp(p, open_paths, active_cwds)
+                    if ok and cnt > 0 and sz > 0 and newest_mt < cutoff:
+                        tmp_targets.append((p, sz, "remove"))
+                        tmp_sz += sz
+                        registry.claim(p)
+                elif stat.S_ISREG(mode):
+                    if entry.path in open_paths:
+                        continue
+                    if st.st_mtime < cutoff:
+                        sz = stat_allocated_bytes(st)
+                        if sz > 0:
+                            tmp_targets.append((p, sz, "remove"))
+                            tmp_sz += sz
+                            registry.claim(p)
+        except OSError:
+            pass
+    if tmp_targets and tmp_sz >= MIN_TMP_BYTES:
+        items.append({
+            "tier": "safe",
+            "title": "过期临时文件（/tmp 超过 3 天未动）",
+            "desc": "已确认没有程序正在占用、且超过 3 天没动过的临时文件",
+            "size": tmp_sz,
+            "count_desc": f"{len(tmp_targets)} 项",
+            "kind": "paths",
+            "paths": tmp_targets,
+        })
+
+    # 7. Snap disabled old revisions & orphan (non-hardlinked) cache
+    snap_disabled = []  # list of (name, rev, snap_file_path, snap_sz)
+    snap_sz_total = 0
+    if shutil.which("snap"):
+        rc, out, _ = run_cmd(["snap", "list", "--all"], timeout=8)
+        if rc == 0 and out:
+            for line in out.splitlines()[1:]:
+                cols = line.split()
+                if len(cols) >= 6:
+                    notes_tokens = [t.strip() for t in cols[-1].split(",")]
+                    if "disabled" in notes_tokens:
+                        sname, srev = cols[0], cols[2]
+                        sfile = Path(f"/var/lib/snapd/snaps/{sname}_{srev}.snap")
+                        ssz = 0
+                        if sfile.is_file():
+                            ssz, _ = calc_path_usage(sfile)
+                        snap_disabled.append((sname, srev, sfile, ssz))
+                        snap_sz_total += ssz
+
+    # Only count snapd cache files with nlink == 1 (hardlinks to active snaps free 0 bytes!)
+    snap_orphan_cache = []
+    sc_dir = Path("/var/lib/snapd/cache")
+    if sc_dir.is_dir():
+        try:
+            for entry in os.scandir(sc_dir):
+                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                    continue
+                if entry.path in open_paths:
+                    continue
+                try:
+                    est = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if est.st_nlink == 1:
+                    sz = stat_allocated_bytes(est)
+                    if sz > 0:
+                        snap_orphan_cache.append((Path(entry.path), sz, "remove"))
+                        snap_sz_total += sz
+        except OSError:
+            pass
+
+    if snap_disabled or (snap_orphan_cache and snap_sz_total >= 1024 * 1024):
+        desc_parts = []
+        if snap_disabled:
+            desc_parts.append(f"{len(snap_disabled)} 个旧版本")
+        if snap_orphan_cache:
+            desc_parts.append(f"{len(snap_orphan_cache)} 个无用缓存")
+        detail_paths = [
+            (sfile if sfile.exists() else Path(f"snap:{n}@{r}"), ssz, "info")
+            for n, r, sfile, ssz in snap_disabled
+        ] + snap_orphan_cache
+        items.append({
+            "tier": "safe",
+            "title": "Snap 升级遗留的旧版本软件",
+            "desc": "Snap 自动更新后留下的停用旧版，删除不影响当前软件",
+            "size": snap_sz_total,
+            "count_desc": " + ".join(desc_parts),
+            "kind": "snap_clean",
+            "snap_revisions": [(n, r, sfile) for n, r, sfile, _ in snap_disabled],
+            "orphan_cache": snap_orphan_cache,
+            "paths": detail_paths,
+        })
+
+    # 8. Package manager unused dependencies & residual rc configs
+    if shutil.which("apt-get"):
+        rc, out, _ = run_cmd(["apt-get", "--dry-run", "autoremove"], timeout=12)
+        if rc == 0:
+            remv_pkgs = []
+            freed_est = 0
+            for line in out.splitlines():
+                if line.startswith("Remv "):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        remv_pkgs.append(parts[1])
+                m = re.search(r"([\d.,]+\s*[kMG]?B)\s+disk space will be freed", line, re.I)
+                if m:
+                    freed_est = parse_human_size(m.group(1))
+            if remv_pkgs:
+                items.append({
+                    "tier": "safe",
+                    "title": "卸载软件后残留的无用依赖包（APT）",
+                    "desc": "原软件已卸载、现在没有任何程序需要的孤立依赖包",
+                    "size": freed_est,
+                    "count_desc": f"{len(remv_pkgs)} 个依赖包",
+                    "kind": "apt_autoremove",
+                    "packages": remv_pkgs,
+                    "paths": [(Path(f"apt-autoremove: {p}"), 0, "info") for p in remv_pkgs],
+                })
+
+    if shutil.which("dpkg-query") and shutil.which("dpkg"):
+        rc, out, _ = run_cmd(["dpkg-query", "-W", "-f=${Status}\t${Package}\n"], timeout=8)
+        if rc == 0:
+            rc_pkgs = []
+            for line in out.splitlines():
+                if line.startswith("deinstall ok config-files\t"):
+                    pkg = line.split("\t", 1)[1].strip()
+                    if pkg:
+                        rc_pkgs.append(pkg)
+            if rc_pkgs:
+                items.append({
+                    "tier": "safe",
+                    "title": "已卸载软件的残留空配置（DPKG）",
+                    "desc": "软件已卸载但留下的空壳配置记录，清理不影响现用软件",
+                    "size": 0,
+                    "count_desc": f"{len(rc_pkgs)} 个残留记录",
+                    "kind": "dpkg_purge",
+                    "packages": rc_pkgs,
+                    "paths": [(Path(f"dpkg-rc: {p}"), 0, "info") for p in rc_pkgs],
+                })
+
+    if shutil.which("pacman") and not shutil.which("apt-get"):
+        rc, out, _ = run_cmd(["pacman", "-Qtdq"], timeout=8)
+        if rc == 0 and out.strip():
+            orphans = [x.strip() for x in out.splitlines() if x.strip()]
+            items.append({
+                "tier": "safe",
+                "title": "卸载软件后残留的无用依赖包（Pacman）",
+                "desc": "已没有任何软件依赖的孤立包",
+                "size": 0,
+                "count_desc": f"{len(orphans)} 个孤立包",
+                "kind": "pacman_orphans",
+                "packages": orphans,
+                "paths": [(Path(f"pacman-orphan: {p}"), 0, "info") for p in orphans],
+            })
+
+    return items
+
+
+def scan_dev_and_user_safe_items(homes, registry: ClaimRegistry):
+    """Strictly whitelisted, 100% regenerable developer/user caches & Trash."""
+    items = []
+
+    def collect_whitelist(rel_paths, mode="dir_contents"):
+        found = []
+        tot_sz = 0
+        tot_cnt = 0
+        seen = set()
+        for _, h in homes:
+            for rel in rel_paths:
+                p = h / rel
+                if p.is_dir() and not p.is_symlink() and not registry.is_claimed(p):
+                    sz, cnt = calc_path_usage(p, seen_inodes=seen)
+                    if cnt > 0 and sz > 0:
+                        found.append((p, sz, mode))
+                        tot_sz += sz
+                        tot_cnt += cnt
+                        registry.claim(p)
+        return found, tot_sz, tot_cnt
+
+    # 1. Python package download caches
+    py_found, py_sz, py_cnt = collect_whitelist([
+        ".cache/pip", ".cache/uv", ".cache/poetry", ".cache/pypoetry",
+        ".cache/pipenv", ".cache/pre-commit", ".cache/matplotlib",
+    ])
+    if py_found and py_sz >= MIN_CACHE_BYTES:
+        items.append({
+            "tier": "safe",
+            "title": "Python 下载缓存（pip / uv / poetry 等）",
+            "desc": "装 Python 包时留下的下载缓存，删掉不影响已装程序",
+            "size": py_sz,
+            "count_desc": f"{py_cnt} 个文件",
+            "kind": "paths",
+            "paths": py_found,
+        })
+
+    # 2. Node.js / JS download caches (never violently delete pnpm store)
+    js_found, js_sz, js_cnt = collect_whitelist([
+        ".npm/_cacache", ".npm/_logs", ".cache/yarn",
+        ".bun/install/cache", ".cache/node-gyp", ".cache/typescript",
+    ])
+    if js_found and js_sz >= MIN_CACHE_BYTES:
+        items.append({
+            "tier": "safe",
+            "title": "Node.js 下载缓存（npm / yarn / bun 等）",
+            "desc": "装前端/JS 包时留下的下载缓存，删掉不影响已装项目",
+            "size": js_sz,
+            "count_desc": f"{js_cnt} 个文件",
+            "kind": "paths",
+            "paths": js_found,
+        })
+
+    # 3. Go / Rust / Gradle / Composer download caches
+    lang_found, lang_sz, lang_cnt = collect_whitelist([
+        "go/pkg/mod/cache", ".cache/go-build",
+        ".cargo/registry/cache", ".cargo/registry/src",
+        ".gradle/caches", ".cache/composer",
+    ])
+    if lang_found and lang_sz >= MIN_CACHE_BYTES:
+        items.append({
+            "tier": "safe",
+            "title": "Go / Rust / Java / PHP 下载缓存",
+            "desc": "编译和拉取依赖留下的缓存，下次构建时会自动重新下载",
+            "size": lang_sz,
+            "count_desc": f"{lang_cnt} 个文件",
+            "kind": "paths",
+            "paths": lang_found,
+        })
+
+    # 4. Python bytecode & test caches (__pycache__, .pytest_cache, etc.)
+    py_tool_names = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+    py_skip = {
+        ".git", "node_modules", ".cache", ".local", ".config", ".venv", "venv",
+        ".pyenv", ".conda", ".miniconda3", ".anaconda3", ".gemini", ".grok",
+        ".claude", ".codex", "snap",
+    }
+    pyc_paths = []
+    pyc_sz = 0
+    pyc_cnt = 0
+    seen_pyc = set()
+    for _, h in homes:
+        try:
+            home_dev = os.lstat(h).st_dev
+        except OSError:
+            continue
+        stack = [(h, 0)]
+        while stack:
+            cur, d = stack.pop()
+            if d > 4:
+                continue
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                        try:
+                            if entry.stat(follow_symlinks=False).st_dev != home_dev:
+                                continue
+                        except OSError:
+                            continue
+                        name = entry.name
+                        p = Path(entry.path)
+                        if registry.is_claimed(p):
+                            continue
+                        if name in py_tool_names:
+                            sz, cnt = calc_path_usage(p, seen_inodes=seen_pyc)
+                            if cnt > 0 and sz > 0:
+                                pyc_paths.append((p, sz, "remove"))
+                                pyc_sz += sz
+                                pyc_cnt += cnt
+                                registry.claim(p)
+                        elif name not in py_skip and not (d == 0 and name.startswith(".")):
+                            if d < 4:
+                                stack.append((p, d + 1))
+            except OSError:
+                pass
+    if pyc_paths and pyc_sz >= MIN_PYC_BYTES:
+        items.append({
+            "tier": "safe",
+            "title": "Python 临时字节码缓存（__pycache__ 等）",
+            "desc": "Python 运行和测试自动生成的临时缓存，下次运行会自动重建",
+            "size": pyc_sz,
+            "count_desc": f"{len(pyc_paths)} 个目录",
+            "kind": "paths",
+            "paths": pyc_paths,
+        })
+
+    # 5. User Trash
+    trash_paths = []
+    trash_sz = 0
+    trash_cnt = 0
+    for _, h in homes:
+        for sub in (h / ".local" / "share" / "Trash" / "files", h / ".local" / "share" / "Trash" / "info"):
+            if sub.is_dir() and not sub.is_symlink():
+                sz, cnt = calc_path_usage(sub)
+                if cnt > 0:
+                    trash_paths.append((sub, sz, "dir_contents"))
+                    trash_sz += sz
+                    trash_cnt += cnt
+                    registry.claim(sub)
+    if trash_paths and trash_sz > 0:
+        items.append({
+            "tier": "safe",
+            "title": "用户回收站文件（Trash）",
+            "desc": "之前放进回收站但还没清空的文件",
+            "size": trash_sz,
+            "count_desc": f"{trash_cnt} 个文件",
+            "kind": "paths",
+            "paths": trash_paths,
+        })
+
+    return items
 
 
 def normalize_git_url(url: str) -> str:
@@ -2738,9 +3545,7 @@ def normalize_git_url(url: str) -> str:
     u = re.sub(r"^https?://", "", u)
     u = re.sub(r"^ssh://", "", u)
     u = re.sub(r"^git@", "", u)
-    # Convert host:org/repo -> host/org/repo
     u = re.sub(r"^([^/:]+):(?![0-9]+/)", r"\1/", u)
-    # Strip credentials user:pass@
     u = re.sub(r"^[^/@]+@", "", u)
     u = u.rstrip("/")
     if u.endswith(".git"):
@@ -2770,12 +3575,11 @@ def read_git_origin_url(repo_dir: Path) -> str:
 
 
 def git_is_dirty(repo_dir: Path):
-    """Return True if dirty, False if clean, None if unknown (strictly read-only)."""
     if not shutil.which("git"):
         return None
-    rc, out, _ = run_cmd_capture(
+    rc, out, _ = run_cmd(
         ["git", "--no-optional-locks", "-c", "safe.directory=*", "-C", str(repo_dir), "status", "--porcelain"],
-        timeout=3,
+        timeout=4,
     )
     if rc != 0:
         return None
@@ -2804,704 +3608,113 @@ def repo_name_from_url(norm_url: str) -> str:
     return parts[-1].lower() if parts else ""
 
 
-BACKUP_DIR_RE = re.compile(
-    r"(?:^.+[-_.](?:bak|backup|old|orig|copy|tmp|temp|archive)(?:[._-]?\d+)?$"
-    r"|^.+[-_.]20[2-3]\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[-_]\d{4,6})?$"
-    r"|^.+(?:备份|副本)\d*$)",
-    re.IGNORECASE,
-)
-
-BACKUP_FILE_RE = re.compile(
-    r"(?:\.bak(?:\.[A-Za-z0-9_-]+)?$|\.old$|\.orig$|\.swp$|\.swo$|~$)",
-    re.IGNORECASE,
-)
-
-ARCHIVE_EXTS = (
-    ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst",
-    ".zip", ".7z", ".rar", ".bundle", ".sql.gz", ".sql.bak", ".dump",
-)
-
-ARCHIVE_BACKUP_HINT_RE = re.compile(
-    r"(?:bak|backup|old|copy|repo|code|dump|archive|snapshot|export|备份|副本|20[2-3]\d[01]\d[0-3]\d)",
+STRICT_BACKUP_DIR_RE = re.compile(
+    r"(?:^.+[-_.](?:bak|backup|old)(?:[._-]?\d+)?$|^.+(?:备份|副本)\d*$)",
     re.IGNORECASE,
 )
 
 
-def strip_archive_ext(name: str) -> str:
-    low = name.lower()
-    for ext in ARCHIVE_EXTS:
-        if low.endswith(ext):
-            return name[: -len(ext)]
-    return name
-
-
-def is_archive_file(name: str) -> bool:
-    low = name.lower()
-    return any(low.endswith(ext) for ext in ARCHIVE_EXTS)
-
-
-def scan_system_caches(is_root: bool):
+def scan_confirm_items(homes, is_root: bool, custom_home: str, open_paths: set, active_cwds: set, registry: ClaimRegistry):
+    """High-impact or user-owned items that require explicit human confirmation."""
     items = []
-    if not is_root:
-        return items
 
-    # 1. APT cache
-    apt_archives = Path("/var/cache/apt/archives")
-    if apt_archives.is_dir():
-        debs = []
-        total_sz = 0
-        for entry in os.scandir(apt_archives):
-            p = Path(entry.path)
-            if entry.name == "lock":
-                continue
-            if entry.name == "partial" and entry.is_dir(follow_symlinks=False):
-                sz, cnt = path_size_and_files(p)
-                if cnt > 0:
-                    debs.append((p, sz, cnt, "dir_contents"))
-                    total_sz += sz
-            elif entry.name.endswith(".deb") and entry.is_file(follow_symlinks=False):
-                sz = entry.stat(follow_symlinks=False).st_size
-                debs.append((p, sz, 1, "remove"))
-                total_sz += sz
-        if debs and total_sz > 0:
-            items.append({
-                "group": "系统与包管理器缓存",
-                "title": "APT 软件包缓存",
-                "risk": "safe",
-                "size": total_sz,
-                "count_desc": f"{sum(x[2] for x in debs)} 个安装包",
-                "note": "/var/cache/apt/archives",
-                "kind": "apt_clean",
-                "paths": [(x[0], x[1], x[3]) for x in debs],
-            })
+    # 1. Docker (accurately split so scanned bytes == cleaned bytes!)
+    if shutil.which("docker") and is_root and not custom_home:
+        rc_info, _, _ = run_cmd(["docker", "info", "--format", "{{.ID}}"], timeout=4)
+        if rc_info == 0:
+            # 1a. Dangling images + Build Cache (NEVER touches tagged images, containers, or volumes)
+            dangling_cnt = 0
+            dangling_sz = 0
+            rc_img, out_img, _ = run_cmd(["docker", "images", "-f", "dangling=true", "--format", "{{.ID}}\t{{.Size}}"], timeout=6)
+            if rc_img == 0 and out_img.strip():
+                for line in out_img.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) >= 2:
+                        dangling_cnt += 1
+                        dangling_sz += parse_human_size(parts[1])
 
-    # 2. Other package managers (dnf / yum / pacman / zypper / apk)
-    pkg_caches = [
-        ("DNF 软件包缓存", Path("/var/cache/dnf"), ["dnf", "clean", "all"], "dnf"),
-        ("YUM 软件包缓存", Path("/var/cache/yum"), ["yum", "clean", "all"], "yum"),
-        ("Pacman 软件包缓存", Path("/var/cache/pacman/pkg"), None, "pacman"),
-        ("Zypper 软件包缓存", Path("/var/cache/zypp/packages"), ["zypper", "clean", "--all"], "zypper"),
-        ("APK 软件包缓存", Path("/var/cache/apk"), None, "apk"),
-    ]
-    for title, cdir, cmd, bin_name in pkg_caches:
-        if cdir.is_dir() and shutil.which(bin_name):
-            sz, cnt = path_size_and_files(cdir)
-            if sz > 1024 * 1024 and cnt > 0:
+            build_cache_sz = 0
+            rc_df, out_df, _ = run_cmd(["docker", "system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"], timeout=6)
+            if rc_df == 0 and out_df.strip():
+                for line in out_df.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) >= 2 and "build cache" in parts[0].lower():
+                        # Format: "123.4MB (100%)"
+                        r_val = parts[1].split("(")[0].strip()
+                        build_cache_sz = parse_human_size(r_val)
+
+            docker_cache_total = dangling_sz + build_cache_sz
+            if dangling_cnt > 0 or build_cache_sz >= 5 * 1024 * 1024:
+                notes = []
+                if dangling_cnt > 0:
+                    notes.append(f"{dangling_cnt} 个无名镜像")
+                if build_cache_sz > 0:
+                    notes.append(f"构建缓存 {fmt_size(build_cache_sz)}")
                 items.append({
-                    "group": "系统与包管理器缓存",
-                    "title": title,
-                    "risk": "safe",
-                    "size": sz,
-                    "count_desc": f"{cnt} 个文件",
-                    "note": str(cdir),
-                    "kind": "cmd_or_dir_contents",
-                    "cmd": cmd,
-                    "paths": [(cdir, sz, "dir_contents")],
+                    "tier": "confirm",
+                    "title": "Docker 构建缓存与无名镜像",
+                    "desc": "只清构建缓存和无名镜像，不影响运行中容器、常用镜像和任何数据卷",
+                    "size": docker_cache_total,
+                    "count_desc": " + ".join(notes),
+                    "kind": "docker_cache_prune",
+                    "paths": [
+                        (Path(f"docker: image prune ({dangling_cnt} dangling) + builder prune ({fmt_size(build_cache_sz)})"), docker_cache_total, "info")
+                    ],
                 })
 
-    # 3. systemd journal logs (keep 50MB)
-    if shutil.which("journalctl"):
-        j_size = 0
-        rc_j, out_j, _ = run_cmd_capture(["journalctl", "--disk-usage"], timeout=4)
-        if rc_j == 0 and out_j:
-            mj = re.search(r"([\d.]+)\s*([KMGTPE]?)(?:i?B)?\b", out_j, re.I)
-            if mj:
-                val = float(mj.group(1))
-                unit = mj.group(2).upper()
-                mult = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}.get(unit, 1)
-                j_size = int(val * mult)
-        if j_size == 0:
-            for jd in (Path("/var/log/journal"), Path("/run/log/journal")):
-                if jd.is_dir():
-                    for root_d, _, files in os.walk(jd):
-                        for fn in files:
-                            try:
-                                st = os.lstat(os.path.join(root_d, fn))
-                                j_size += min(st.st_size, st.st_blocks * 512) if hasattr(st, "st_blocks") else st.st_size
-                            except OSError:
-                                pass
-        keep_bytes = 50 * 1024 * 1024
-        if j_size > keep_bytes + 5 * 1024 * 1024:
-            reclaim = j_size - keep_bytes
-            items.append({
-                "group": "系统与包管理器缓存",
-                "title": "systemd 系统日志（保留最近 50MB）",
-                "risk": "safe",
-                "size": reclaim,
-                "count_desc": f"当前共 {fmt_size(j_size)}",
-                "note": "journalctl --vacuum-size=50M",
-                "kind": "journal_vacuum",
-                "paths": [(Path("/var/log/journal"), reclaim, "info")],
-            })
-
-    # 4. Rotated/compressed old logs in /var/log
-    log_root = Path("/var/log")
-    if log_root.is_dir():
-        old_logs = []
-        old_log_sz = 0
-        rot_re = re.compile(r"(?:\.gz$|\.xz$|\.bz2$|\.old$|\.[0-9]+(?:\.gz)?$)")
-        stack = [str(log_root)]
-        while stack:
-            cur = stack.pop()
-            try:
-                with os.scandir(cur) as it:
-                    for entry in it:
-                        if entry.is_symlink():
-                            continue
-                        if entry.is_dir(follow_symlinks=False):
-                            if entry.name != "journal":
-                                stack.append(entry.path)
-                        elif rot_re.search(entry.name):
-                            try:
-                                sz = entry.stat(follow_symlinks=False).st_size
-                                old_logs.append((Path(entry.path), sz, "remove"))
-                                old_log_sz += sz
-                            except OSError:
-                                pass
-            except OSError:
-                pass
-        if old_logs and old_log_sz > 0:
-            items.append({
-                "group": "系统与包管理器缓存",
-                "title": "已轮转/压缩的旧系统日志",
-                "risk": "safe",
-                "size": old_log_sz,
-                "count_desc": f"{len(old_logs)} 个文件",
-                "note": "/var/log 下 *.gz / *.old / *.[0-9]",
-                "kind": "paths",
-                "paths": old_logs,
-            })
-
-    # 5. Crash dumps & coredumps
-    crash_paths = []
-    crash_sz = 0
-    for cdir in (Path("/var/crash"), Path("/var/lib/systemd/coredump")):
-        if cdir.is_dir():
-            try:
-                for entry in os.scandir(cdir):
-                    p = Path(entry.path)
-                    sz, cnt = path_size_and_files(p)
-                    if cnt > 0:
-                        crash_paths.append((p, sz, "remove"))
-                        crash_sz += sz
-            except OSError:
-                pass
-    if crash_paths:
-        items.append({
-            "group": "系统与包管理器缓存",
-            "title": "系统崩溃转储 (crash / coredump)",
-            "risk": "safe",
-            "size": crash_sz,
-            "count_desc": f"{len(crash_paths)} 项",
-            "note": "/var/crash 与 systemd coredump",
-            "kind": "paths",
-            "paths": crash_paths,
-        })
-
-    # 6. Stale /tmp and /var/tmp files (> 3 days old)
-    now = time.time()
-    cutoff = now - 3 * 86400
-    tmp_skip_prefixes = ("systemd-private-", "ssh-", "tmux-", "screen-", "fuwuqi_", "agy_")
-    tmp_skip_names = {".X11-unix", ".ICE-unix", ".font-unix", ".XIM-unix", ".Test-unix", "lost+found"}
-    tmp_targets = []
-    tmp_sz = 0
-    for tdir in (Path("/tmp"), Path("/var/tmp")):
-        if not tdir.is_dir():
-            continue
-        try:
-            for entry in os.scandir(tdir):
-                name = entry.name
-                if name in tmp_skip_names or name.startswith(tmp_skip_prefixes):
-                    continue
-                p = Path(entry.path)
-                try:
-                    st = os.lstat(p)
-                    # Skip sockets, FIFOs, devices
-                    mode_type = st.st_mode & 0o170000
-                    if mode_type not in (0o100000, 0o040000, 0o120000):
-                        continue
-                    if st.st_mtime >= cutoff:
-                        continue
-                    if os.path.ismount(p):
-                        continue
-                    sz, cnt = path_size_and_files(p)
-                    if cnt > 0:
-                        tmp_targets.append((p, sz, "remove"))
-                        tmp_sz += sz
-                except OSError:
-                    pass
-        except OSError:
-            pass
-    if tmp_targets and tmp_sz > 0:
-        items.append({
-            "group": "系统与包管理器缓存",
-            "title": "过期系统临时文件（超过 3 天）",
-            "risk": "safe",
-            "size": tmp_sz,
-            "count_desc": f"{len(tmp_targets)} 项",
-            "note": "/tmp 与 /var/tmp 过期临时文件",
-            "kind": "paths",
-            "paths": tmp_targets,
-        })
-
-    return items
-
-
-def scan_uninstall_residuals(is_root: bool, homes):
-    items = []
-
-    if is_root:
-        # 1. DPKG rc residual configs
-        if shutil.which("dpkg-query") and shutil.which("dpkg"):
-            rc, out, _ = run_cmd_capture(
-                ["dpkg-query", "-W", "-f=${Status}\t${Package}\n"], timeout=5
+            # 1b. Stopped containers (separate item so users never accidentally delete a paused container!)
+            rc_ps, out_ps, _ = run_cmd(
+                ["docker", "ps", "-a", "-f", "status=exited", "-f", "status=created", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}"],
+                timeout=6,
             )
-            if rc == 0:
-                rc_pkgs = []
-                for line in out.splitlines():
-                    if line.startswith("deinstall ok config-files\t"):
-                        pkg = line.split("\t", 1)[1].strip()
-                        if pkg:
-                            rc_pkgs.append(pkg)
-                if rc_pkgs:
+            if rc_ps == 0 and out_ps.strip():
+                stopped = []
+                for line in out_ps.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) >= 2:
+                        stopped.append((parts[0], parts[1], parts[2] if len(parts) > 2 else ""))
+                if stopped:
+                    preview = ", ".join(x[0] for x in stopped[:3]) + ("…" if len(stopped) > 3 else "")
                     items.append({
-                        "group": "卸载残留与孤立配置",
-                        "title": "DPKG 已卸载软件残留配置 (rc 状态)",
-                        "risk": "safe",
+                        "tier": "confirm",
+                        "title": f"Docker 已停止的容器（{preview}）",
+                        "desc": "确认以后不再重新启动这些容器再清理（不删数据卷 Volumes）",
                         "size": 0,
-                        "count_desc": f"{len(rc_pkgs)} 个残留包",
-                        "note": ", ".join(rc_pkgs[:5]) + ("…" if len(rc_pkgs) > 5 else ""),
-                        "kind": "dpkg_purge",
-                        "packages": rc_pkgs,
-                        "paths": [(Path(f"dpkg-rc:{p}"), 0, "info") for p in rc_pkgs],
+                        "count_desc": f"{len(stopped)} 个已停止容器",
+                        "kind": "docker_container_prune",
+                        "paths": [(Path(f"容器: {n} ({img}) - {st}"), 0, "info") for n, img, st in stopped],
                     })
 
-        # 2. APT autoremove unused dependencies
-        if shutil.which("apt-get"):
-            rc, out, _ = run_cmd_capture(["apt-get", "--dry-run", "autoremove"], timeout=8)
-            if rc == 0:
-                remv_pkgs = []
-                freed_est = 0
-                for line in out.splitlines():
-                    if line.startswith("Remv "):
-                        parts = line.split()
-                        if len(parts) >= 2:
-                            remv_pkgs.append(parts[1])
-                    m = re.search(r"([\d.,]+)\s*(kB|MB|GB|B)\s+disk space will be freed", line, re.I)
-                    if m:
-                        val = float(m.group(1).replace(",", ""))
-                        unit = m.group(2).lower()
-                        mult = {"b": 1, "kb": 1000, "mb": 1000**2, "gb": 1000**3}.get(unit, 1)
-                        freed_est = int(val * mult)
-                if remv_pkgs:
-                    items.append({
-                        "group": "卸载残留与孤立配置",
-                        "title": "APT 无用孤立依赖包 (autoremove)",
-                        "risk": "safe",
-                        "size": freed_est,
-                        "count_desc": f"{len(remv_pkgs)} 个依赖包",
-                        "note": ", ".join(remv_pkgs[:5]) + ("…" if len(remv_pkgs) > 5 else ""),
-                        "kind": "apt_autoremove",
-                        "packages": remv_pkgs,
-                        "paths": [(Path(f"apt-autoremove:{p}"), 0, "info") for p in remv_pkgs],
-                    })
-
-        # 3. Pacman orphaned deps
-        if shutil.which("pacman"):
-            rc, out, _ = run_cmd_capture(["pacman", "-Qtdq"], timeout=5)
-            if rc == 0 and out.strip():
-                orphans = [x.strip() for x in out.splitlines() if x.strip()]
-                items.append({
-                    "group": "卸载残留与孤立配置",
-                    "title": "Pacman 无用孤立依赖包",
-                    "risk": "safe",
-                    "size": 0,
-                    "count_desc": f"{len(orphans)} 个孤立包",
-                    "note": ", ".join(orphans[:5]) + ("…" if len(orphans) > 5 else ""),
-                    "kind": "pacman_orphans",
-                    "packages": orphans,
-                    "paths": [(Path(f"pacman-orphan:{p}"), 0, "info") for p in orphans],
-                })
-
-        # 4. Snap disabled old revisions & snapd cache
-        snap_disabled = []
-        if shutil.which("snap"):
-            rc, out, _ = run_cmd_capture(["snap", "list", "--all"], timeout=5)
-            if rc == 0:
-                for line in out.splitlines()[1:]:
-                    cols = line.split()
-                    if len(cols) >= 6 and "disabled" in cols[5]:
-                        snap_disabled.append((cols[0], cols[2]))
-        snap_cache_paths = []
-        snap_cache_sz = 0
-        sc_dir = Path("/var/lib/snapd/cache")
-        if sc_dir.is_dir():
-            try:
-                for entry in os.scandir(sc_dir):
-                    p = Path(entry.path)
-                    sz, cnt = path_size_and_files(p)
-                    if cnt > 0:
-                        snap_cache_paths.append((p, sz, "remove"))
-                        snap_cache_sz += sz
-            except OSError:
-                pass
-        if snap_disabled or snap_cache_sz > 1024 * 1024:
-            desc_parts = []
-            if snap_disabled:
-                desc_parts.append(f"{len(snap_disabled)} 个旧版本")
-            if snap_cache_sz > 0:
-                desc_parts.append(f"缓存 {fmt_size(snap_cache_sz)}")
-            items.append({
-                "group": "卸载残留与孤立配置",
-                "title": "Snap 禁用旧版本与缓存残留",
-                "risk": "safe",
-                "size": snap_cache_sz,
-                "count_desc": " + ".join(desc_parts),
-                "note": "snap remove disabled / /var/lib/snapd/cache",
-                "kind": "snap_clean",
-                "snap_revisions": snap_disabled,
-                "paths": snap_cache_paths + [(Path(f"snap:{n}@{r}"), 0, "info") for n, r in snap_disabled],
-            })
-
-    # 5. Broken symlinks in bin dirs (classic uninstall residual)
-    bin_dirs = []
-    if is_root:
-        bin_dirs.extend([Path("/usr/local/bin"), Path("/usr/local/sbin")])
+    # 2. Large AI model / headless browser caches (>= 10 MB)
+    heavy_paths = []
+    heavy_sz = 0
+    heavy_cnt = 0
+    seen_heavy = set()
     for _, h in homes:
-        bin_dirs.extend([h / ".local" / "bin", h / "bin"])
-    broken_links = []
-    seen_bl = set()
-    for bd in bin_dirs:
-        if not bd.is_dir():
-            continue
-        try:
-            for entry in os.scandir(bd):
-                p = Path(entry.path)
-                if p.is_symlink() and not p.exists():
-                    sp = str(p)
-                    if sp not in seen_bl:
-                        seen_bl.add(sp)
-                        broken_links.append((p, 0, "remove"))
-        except OSError:
-            pass
-    if broken_links:
+        for rel in (
+            ".cache/huggingface", ".cache/torch", ".cache/ms-playwright",
+            ".cache/puppeteer", ".cache/whisper",
+        ):
+            p = h / rel
+            if p.is_dir() and not p.is_symlink() and not registry.is_claimed(p):
+                sz, cnt = calc_path_usage(p, seen_inodes=seen_heavy)
+                if cnt > 0 and sz >= MIN_HEAVY_BYTES:
+                    heavy_paths.append((p, sz, "dir_contents"))
+                    heavy_sz += sz
+                    heavy_cnt += cnt
+                    registry.claim(p)
+    if heavy_paths and heavy_sz >= MIN_HEAVY_BYTES:
         items.append({
-            "group": "卸载残留与孤立配置",
-            "title": "失效命令软链接（软件卸载残留）",
-            "risk": "notice",
-            "size": 0,
-            "count_desc": f"{len(broken_links)} 处失效链接",
-            "note": ", ".join(str(x[0]) for x in broken_links[:3]) + ("…" if len(broken_links) > 3 else ""),
-            "kind": "paths",
-            "paths": broken_links,
-        })
-
-    # 6. Residual config/script backup files (*.bak, *.bak.*, *.old, *.orig, *.swp)
-    bak_files = []
-    bak_sz = 0
-    seen_bak = set()
-    for _, h in homes:
-        scan_dirs = [
-            (h, 1),
-            (h / ".config", 2),
-            (h / ".gemini" / "antigravity-cli", 1),
-            (h / ".claude", 1),
-            (h / ".grok", 1),
-            (h / ".codex", 1),
-        ]
-        for sdir, max_d in scan_dirs:
-            if not sdir.is_dir() or sdir.is_symlink():
-                continue
-            stack = [(sdir, 0)]
-            while stack:
-                cur, d = stack.pop()
-                try:
-                    with os.scandir(cur) as it:
-                        for entry in it:
-                            if entry.is_symlink():
-                                continue
-                            name = entry.name
-                            if entry.is_dir(follow_symlinks=False):
-                                if d < max_d and name not in (
-                                    ".git", "node_modules", ".cache", ".local",
-                                    ".ssh", ".gnupg", ".pki", ".aws", ".kube",
-                                ):
-                                    stack.append((Path(entry.path), d + 1))
-                            elif BACKUP_FILE_RE.search(name):
-                                ep = str(Path(entry.path))
-                                if ep not in seen_bak:
-                                    seen_bak.add(ep)
-                                    try:
-                                        sz = entry.stat(follow_symlinks=False).st_size
-                                        bak_files.append((Path(ep), sz, "remove"))
-                                        bak_sz += sz
-                                    except OSError:
-                                        pass
-                except OSError:
-                    pass
-    if bak_files:
-        items.append({
-            "group": "卸载残留与孤立配置",
-            "title": "配置与脚本残留备份文件 (*.bak / *.old / *.swp)",
-            "risk": "notice",
-            "size": bak_sz,
-            "count_desc": f"{len(bak_files)} 个文件",
-            "note": ", ".join(x[0].name for x in bak_files[:3]) + ("…" if len(bak_files) > 3 else ""),
-            "kind": "paths",
-            "paths": bak_files,
-        })
-
-    return items
-
-
-def scan_dev_and_user_caches(homes, is_root: bool):
-    items = []
-    claimed = set()
-
-    def claim(p: Path):
-        try:
-            claimed.add(str(p.resolve()))
-        except OSError:
-            claimed.add(str(p))
-
-    def collect_group(rel_paths, mode="dir_contents"):
-        found = []
-        tot_sz = 0
-        tot_cnt = 0
-        for _, h in homes:
-            for rel in rel_paths:
-                p = h / rel
-                if p.is_dir() and not p.is_symlink():
-                    claim(p)
-                    sz, cnt = path_size_and_files(p)
-                    if cnt > 0 and sz > 0:
-                        found.append((p, sz, mode))
-                        tot_sz += sz
-                        tot_cnt += cnt
-        return found, tot_sz, tot_cnt
-
-    # 1. Python package tool caches
-    py_found, py_sz, py_cnt = collect_group([
-        ".cache/pip", ".cache/uv", ".cache/poetry", ".cache/pypoetry",
-        ".cache/pipenv", ".cache/pre-commit", ".cache/matplotlib",
-    ])
-    if py_found:
-        items.append({
-            "group": "开发者与用户缓存",
-            "title": "Python 包管理器缓存 (pip / uv / poetry / pre-commit)",
-            "risk": "safe",
-            "size": py_sz,
-            "count_desc": f"{py_cnt} 个文件",
-            "note": ", ".join(str(x[0]) for x in py_found[:3]) + ("…" if len(py_found) > 3 else ""),
-            "kind": "paths",
-            "paths": py_found,
-        })
-
-    # 2. Node.js / JS caches
-    js_found, js_sz, js_cnt = collect_group([
-        ".npm/_cacache", ".npm/_logs", ".cache/yarn",
-        ".local/share/pnpm/store", ".pnpm-store",
-        ".bun/install/cache", ".cache/node-gyp", ".cache/typescript",
-    ])
-    if js_found:
-        items.append({
-            "group": "开发者与用户缓存",
-            "title": "Node.js / JS 包缓存 (npm / yarn / pnpm / bun)",
-            "risk": "safe",
-            "size": js_sz,
-            "count_desc": f"{js_cnt} 个文件",
-            "note": ", ".join(str(x[0]) for x in js_found[:3]) + ("…" if len(js_found) > 3 else ""),
-            "kind": "paths",
-            "paths": js_found,
-        })
-
-    # 3. Go / Rust / Java / PHP caches
-    lang_found, lang_sz, lang_cnt = collect_group([
-        "go/pkg/mod/cache", ".cache/go-build",
-        ".cargo/registry/cache", ".cargo/registry/src", ".cargo/git/checkouts",
-        ".gradle/caches", ".cache/composer",
-    ])
-    if lang_found:
-        items.append({
-            "group": "开发者与用户缓存",
-            "title": "Go / Rust / Gradle / Composer 缓存",
-            "risk": "safe",
-            "size": lang_sz,
-            "count_desc": f"{lang_cnt} 个文件",
-            "note": ", ".join(str(x[0]) for x in lang_found[:3]) + ("…" if len(lang_found) > 3 else ""),
-            "kind": "paths",
-            "paths": lang_found,
-        })
-
-    # 4. Large AI model / browser automation caches (notice)
-    heavy_found, heavy_sz, heavy_cnt = collect_group([
-        ".cache/huggingface", ".cache/torch", ".cache/ms-playwright",
-        ".cache/puppeteer", ".cache/whisper",
-    ])
-    if heavy_found and heavy_sz > 1024 * 1024:
-        items.append({
-            "group": "开发者与用户缓存",
-            "title": "模型与浏览器自动化缓存 (huggingface / torch / playwright)",
-            "risk": "notice",
+            "tier": "confirm",
+            "title": "大模型与无头浏览器缓存（huggingface / playwright 等）",
+            "desc": "重新下载非常耗时，请确认不再使用后再清理",
             "size": heavy_sz,
             "count_desc": f"{heavy_cnt} 个文件",
-            "note": "重新下载耗时，确认不再需要再清理",
             "kind": "paths",
-            "paths": heavy_found,
+            "paths": heavy_paths,
         })
 
-    # 5. Python __pycache__ / tool caches in user workspaces
-    py_tool_names = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
-    py_skip = {
-        ".git", "node_modules", ".cache", ".local", ".config", ".venv", "venv",
-        ".pyenv", ".conda", ".miniconda3", ".anaconda3", ".gemini", ".grok", ".claude", "snap",
-    }
-    pyc_paths = []
-    pyc_sz = 0
-    pyc_cnt = 0
-    for _, h in homes:
-        stack = [(h, 0)]
-        while stack:
-            cur, d = stack.pop()
-            if d > 4:
-                continue
-            try:
-                with os.scandir(cur) as it:
-                    for entry in it:
-                        if not entry.is_dir(follow_symlinks=False) or entry.is_symlink():
-                            continue
-                        name = entry.name
-                        if name in py_tool_names:
-                            p = Path(entry.path)
-                            sz, cnt = path_size_and_files(p)
-                            if cnt > 0:
-                                pyc_paths.append((p, sz, "remove"))
-                                pyc_sz += sz
-                                pyc_cnt += cnt
-                        elif name not in py_skip and not (d == 0 and name.startswith(".")):
-                            if d < 4:
-                                stack.append((Path(entry.path), d + 1))
-            except OSError:
-                pass
-    if pyc_paths and pyc_sz > 0:
-        items.append({
-            "group": "开发者与用户缓存",
-            "title": "Python 字节码与测试缓存 (__pycache__ / .pytest_cache 等)",
-            "risk": "safe",
-            "size": pyc_sz,
-            "count_desc": f"{len(pyc_paths)} 个目录 ({pyc_cnt} 个文件)",
-            "note": "下次运行会自动重新生成",
-            "kind": "paths",
-            "paths": pyc_paths,
-        })
-
-    # 6. User Trash
-    trash_paths = []
-    trash_sz = 0
-    trash_cnt = 0
-    for _, h in homes:
-        for sub in (h / ".local" / "share" / "Trash" / "files", h / ".local" / "share" / "Trash" / "info"):
-            if sub.is_dir() and not sub.is_symlink():
-                sz, cnt = path_size_and_files(sub)
-                if cnt > 0:
-                    trash_paths.append((sub, sz, "dir_contents"))
-                    trash_sz += sz
-                    trash_cnt += cnt
-    if trash_paths:
-        items.append({
-            "group": "开发者与用户缓存",
-            "title": "用户回收站 (Trash)",
-            "risk": "safe",
-            "size": trash_sz,
-            "count_desc": f"{trash_cnt} 个文件",
-            "note": "~/.local/share/Trash",
-            "kind": "paths",
-            "paths": trash_paths,
-        })
-
-    # 7. Remaining ~/.cache/* entries (skip claimed & protected)
-    cache_skip = {
-        "antigravity-cli-statusline", "fontconfig", "mesa_shader_cache",
-        "motd.legal-displayed", "dconf",
-    }
-    other_cache = []
-    other_sz = 0
-    other_cnt = 0
-    for _, h in homes:
-        cdir = h / ".cache"
-        if not cdir.is_dir() or cdir.is_symlink():
-            continue
-        try:
-            for entry in os.scandir(cdir):
-                if entry.name in cache_skip or entry.is_symlink():
-                    continue
-                p = Path(entry.path)
-                try:
-                    rp = str(p.resolve())
-                except OSError:
-                    rp = str(p)
-                if rp in claimed:
-                    continue
-                sz, cnt = path_size_and_files(p)
-                if cnt > 0 and sz > 0:
-                    other_cache.append((p, sz, "remove"))
-                    other_sz += sz
-                    other_cnt += cnt
-        except OSError:
-            pass
-    if other_cache and other_sz > 0:
-        items.append({
-            "group": "开发者与用户缓存",
-            "title": "其他用户应用缓存 (~/.cache)",
-            "risk": "safe",
-            "size": other_sz,
-            "count_desc": f"{len(other_cache)} 项 ({other_cnt} 个文件)",
-            "note": ", ".join(x[0].name for x in other_cache[:4]) + ("…" if len(other_cache) > 4 else ""),
-            "kind": "paths",
-            "paths": other_cache,
-        })
-
-    # 8. Docker reclaimable cache/images/stopped containers (never volumes)
-    if shutil.which("docker") and is_root:
-        rc, out, _ = run_cmd_capture(
-            ["docker", "system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"], timeout=4
-        )
-        if rc == 0 and out.strip():
-            reclaim_notes = []
-            reclaim_bytes = 0
-            for line in out.splitlines():
-                parts = line.split("\t")
-                if len(parts) < 2:
-                    continue
-                dtype, rstr = parts[0].strip(), parts[1].strip()
-                if "volume" in dtype.lower():
-                    continue
-                m = re.match(r"([\d.]+)\s*(B|kB|KB|MB|GB|TB)", rstr)
-                if m:
-                    val = float(m.group(1))
-                    unit = m.group(2).upper()
-                    mult = {"B": 1, "KB": 1000, "MB": 1000**2, "GB": 1000**3, "TB": 1000**4}.get(unit, 1)
-                    b = int(val * mult)
-                    if b > 0:
-                        reclaim_bytes += b
-                        reclaim_notes.append(f"{dtype}: {m.group(1)}{m.group(2)}")
-            if reclaim_bytes > 1024 * 1024:
-                items.append({
-                    "group": "开发者与用户缓存",
-                    "title": "Docker 悬空镜像 / 构建缓存 / 已停止容器",
-                    "risk": "notice",
-                    "size": reclaim_bytes,
-                    "count_desc": "不含数据卷 Volumes",
-                    "note": " / ".join(reclaim_notes),
-                    "kind": "docker_prune",
-                    "paths": [(Path("docker:prune"), reclaim_bytes, "info")],
-                })
-
-    return items
-
-
-def scan_repo_backups_and_artifacts(homes, is_root: bool, custom_home: str = ""):
-    items = []
+    # 3. Duplicate git repo clones & strict unambiguous backup dirs (>= 5 MB)
     search_roots = []
     seen_roots = set()
 
@@ -3509,7 +3722,7 @@ def scan_repo_backups_and_artifacts(homes, is_root: bool, custom_home: str = "")
         if not p.is_dir() or p.is_symlink():
             return
         try:
-            rp = str(p.resolve())
+            rp = os.path.realpath(str(p))
         except OSError:
             return
         if rp in seen_roots:
@@ -3518,29 +3731,27 @@ def scan_repo_backups_and_artifacts(homes, is_root: bool, custom_home: str = "")
         search_roots.append((p, max_depth))
 
     for _, h in homes:
-        add_root(h, 4)
+        add_root(h, 3)
     if is_root and not custom_home:
-        for extra in (Path("/opt"), Path("/srv"), Path("/var/www")):
-            add_root(extra, 3)
+        for extra in (Path("/opt"), Path("/srv")):
+            add_root(extra, 2)
 
-    skip_walk_dirs = {
-        ".git", "node_modules", "vendor", "target", "dist", "build", ".next", ".nuxt",
+    skip_walk = {
+        ".git", "node_modules", "vendor", "target", "dist", "build", ".next",
         ".venv", "venv", "__pycache__", ".cache", ".local", ".config", ".gemini",
-        ".claude", ".grok", ".codex", ".qwen", ".cursor", ".cargo", ".rustup",
-        ".npm", ".nvm", ".pyenv", ".conda", ".ssh", ".gnupg", "snap", "go",
+        ".claude", ".grok", ".codex", ".cargo", ".rustup", ".npm", ".nvm",
+        ".pyenv", ".conda", ".ssh", ".gnupg", "snap", "go",
     }
 
     backup_dirs = []
-    flagged_dir_reals = set()
-    git_repos = []  # list of (repo_path, norm_url, mtime, dirty, size)
-    archive_files = []
-    stale_builds = []
-
-    now = time.time()
-    build_cutoff = now - 14 * 86400
-    min_build_size = 20 * 1024 * 1024
+    git_repos = []
+    cwd_real = os.path.realpath(os.getcwd())
 
     for root, max_depth in search_roots:
+        try:
+            root_dev = os.lstat(root).st_dev
+        except OSError:
+            continue
         stack = [(root, 0)]
         while stack:
             cur, depth = stack.pop()
@@ -3550,148 +3761,86 @@ def scan_repo_backups_and_artifacts(homes, is_root: bool, custom_home: str = "")
                 continue
 
             child_names = {e.name for e in entries}
-            child_dirs = {e.name for e in entries if e.is_dir(follow_symlinks=False) and not e.is_symlink()}
-
-            # Detect git repo at current dir (depth > 0 so we don't treat /root itself as repo backup)
             if depth > 0 and ".git" in child_names:
                 origin = read_git_origin_url(cur)
                 if origin:
-                    mt = repo_latest_mtime(cur)
-                    git_repos.append((cur, origin, mt))
+                    git_repos.append((cur, origin, repo_latest_mtime(cur)))
 
             for entry in entries:
-                if entry.is_symlink():
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                     continue
                 name = entry.name
+                if name in skip_walk or name.startswith("."):
+                    continue
+                try:
+                    if entry.stat(follow_symlinks=False).st_dev != root_dev:
+                        continue
+                except OSError:
+                    continue
                 p = Path(entry.path)
-
-                if entry.is_dir(follow_symlinks=False):
-                    # Check stale build artifacts inside projects
-                    if depth >= 1 and name in ("node_modules", "target", "dist", "build"):
-                        is_proj_artifact = (
-                            (name == "node_modules" and "package.json" in child_names)
-                            or (name == "target" and ("Cargo.toml" in child_names or "pom.xml" in child_names))
-                            or (name in ("dist", "build") and bool(child_names & {"package.json", "Cargo.toml", "pyproject.toml", "Makefile"}))
-                        )
-                        if is_proj_artifact:
-                            try:
-                                parent_mt = os.lstat(cur).st_mtime
-                                dir_mt = entry.stat(follow_symlinks=False).st_mtime
-                                if max(parent_mt, dir_mt) < build_cutoff:
-                                    sz, cnt = path_size_and_files(p)
-                                    if sz >= min_build_size:
-                                        days = int((now - max(parent_mt, dir_mt)) // 86400)
-                                        stale_builds.append((p, sz, cnt, days))
-                            except OSError:
-                                pass
+                if registry.is_claimed(p):
+                    continue
+                if STRICT_BACKUP_DIR_RE.match(name):
+                    if os.path.realpath(str(p)) == cwd_real or is_dir_in_use(p, open_paths, active_cwds):
                         continue
+                    sz, cnt = calc_path_usage(p)
+                    if sz >= MIN_REPO_BYTES and cnt > 0:
+                        has_git = (p / ".git").exists()
+                        dirty = git_is_dirty(p) if has_git else None
+                        backup_dirs.append((p, sz, cnt, has_git, dirty))
+                        registry.claim(p)
+                    continue
+                if depth < max_depth:
+                    stack.append((p, depth + 1))
 
-                    if name in skip_walk_dirs or name.startswith("."):
-                        continue
-
-                    # Check if this directory itself looks like a backup copy
-                    if BACKUP_DIR_RE.match(name):
-                        sz, cnt = path_size_and_files(p)
-                        if cnt > 0 and sz > 0:
-                            has_git = (p / ".git").exists()
-                            dirty = git_is_dirty(p) if has_git else None
-                            backup_dirs.append((p, sz, cnt, has_git, dirty))
-                            try:
-                                flagged_dir_reals.add(str(p.resolve()))
-                            except OSError:
-                                flagged_dir_reals.add(str(p))
-                        continue  # Don't recurse inside an already flagged backup dir
-
-                    if depth < max_depth:
-                        stack.append((p, depth + 1))
-
-                else:
-                    # Check archive/repo backup files (depth <= 1 in home/root)
-                    if depth <= 1 and is_archive_file(name):
-                        try:
-                            st = entry.stat(follow_symlinks=False)
-                            sz = st.st_size
-                        except OSError:
-                            continue
-                        stem = strip_archive_ext(name)
-                        has_sibling_dir = stem in child_dirs
-                        has_hint = bool(ARCHIVE_BACKUP_HINT_RE.search(name))
-                        is_bundle = name.lower().endswith(".bundle")
-                        if has_sibling_dir or has_hint or is_bundle or sz >= 20 * 1024 * 1024:
-                            reason = (
-                                "Git 仓库打包备份 (.bundle)" if is_bundle
-                                else (f"与同名目录 {stem}/ 并存的归档" if has_sibling_dir
-                                      else ("疑似备份归档文件" if has_hint else "家目录大型压缩包"))
-                            )
-                            archive_files.append((p, sz, reason))
-
-    # Also check /tmp and /var/tmp for cloned duplicate git repos (depth <= 2)
-    if not custom_home:
-        for troot in (Path("/tmp"), Path("/var/tmp")):
-            if not troot.is_dir():
-                continue
-            try:
-                for entry in os.scandir(troot):
-                    if entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
-                        tp = Path(entry.path)
-                        if (tp / ".git" / "config").is_file():
-                            origin = read_git_origin_url(tp)
-                            if origin:
-                                git_repos.append((tp, origin, repo_latest_mtime(tp)))
-            except OSError:
-                pass
-
-    # 1. Emit backup-named directories
+    # Emit unambiguous backup dirs
     backup_dirs.sort(key=lambda x: x[1], reverse=True)
-    for p, sz, cnt, has_git, dirty in backup_dirs[:15]:
-        if has_git:
-            git_note = "含 .git，⚠ 有未提交改动" if dirty is True else ("含 .git，工作区干净" if dirty is False else "含 .git 仓库")
+    for p, sz, cnt, has_git, dirty in backup_dirs[:8]:
+        if has_git and dirty is True:
+            desc = "目录名含备份/旧版标记（⚠ 检测到未提交改动，请先核对！）"
+        elif has_git and dirty is False:
+            desc = "目录名含备份/旧版标记（Git 工作区干净）"
         else:
-            git_note = "命名符合备份/旧副本规则"
+            desc = "目录名含备份/旧版标记，请确认无用后再删"
         items.append({
-            "group": "无用代码仓库备份与构建残留",
-            "title": f"备份/旧副本目录：{p}",
-            "risk": "confirm",
+            "tier": "confirm",
+            "title": f"旧备份目录：{p}",
+            "desc": desc,
             "size": sz,
             "count_desc": f"{cnt} 个文件",
-            "note": git_note,
             "kind": "paths",
             "paths": [(p, sz, "remove")],
         })
 
-    # 2. Emit duplicate git repo clones (same remote.origin.url)
+    # Emit duplicate git repo clones (same remote.origin.url)
     by_remote = {}
     for repo_path, origin, mt in git_repos:
         by_remote.setdefault(origin, []).append((repo_path, mt))
 
     dup_items = []
     for origin, entries_list in by_remote.items():
-        # Deduplicate by realpath
         uniq = []
         seen_r = set()
         for rp, mt in entries_list:
-            try:
-                key = str(rp.resolve())
-            except OSError:
-                key = str(rp)
+            key = os.path.realpath(str(rp))
             if key not in seen_r:
                 seen_r.add(key)
                 uniq.append((rp, mt, key))
         if len(uniq) < 2:
             continue
-
-        # Score each clone to identify primary copy (higher score = keep as primary)
         expected_name = repo_name_from_url(origin)
         scored = []
         for rp, mt, key in uniq:
             dirty = git_is_dirty(rp)
-            in_tmp = str(rp).startswith(("/tmp/", "/var/tmp/"))
-            is_bak_name = bool(BACKUP_DIR_RE.match(rp.name))
-            exact_name = bool(expected_name) and rp.name.lower() == expected_name
+            is_cwd = (key == cwd_real)
+            in_use = is_dir_in_use(rp, open_paths, active_cwds)
+            is_bak = bool(STRICT_BACKUP_DIR_RE.match(rp.name))
+            exact = bool(expected_name) and rp.name.lower() == expected_name
             score = (
-                0 if in_tmp else 1,
-                0 if is_bak_name else 1,
-                1 if exact_name else 0,
+                1 if is_cwd else 0,
+                1 if in_use else 0,
+                0 if is_bak else 1,
+                1 if exact else 0,
                 1 if dirty is True else 0,
                 int(mt),
                 -len(str(rp)),
@@ -3699,101 +3848,508 @@ def scan_repo_backups_and_artifacts(homes, is_root: bool, custom_home: str = "")
             scored.append((score, rp, dirty, key))
         scored.sort(key=lambda x: x[0], reverse=True)
         primary_path = scored[0][1]
-
         for _, rp, dirty, key in scored[1:]:
-            if key in flagged_dir_reals:
+            if registry.is_claimed(rp) or key == cwd_real or is_dir_in_use(rp, open_paths, active_cwds):
                 continue
-            sz, cnt = path_size_and_files(rp)
-            status_str = "⚠ 有未提交改动" if dirty is True else ("工作区干净" if dirty is False else "状态未知")
+            sz, cnt = calc_path_usage(rp)
+            if sz < MIN_REPO_BYTES:
+                continue
+            registry.claim(rp)
+            status_str = "⚠ 有未提交改动，请先核对！" if dirty is True else ("工作区干净" if dirty is False else "状态未知")
             dup_items.append((rp, sz, cnt, primary_path, status_str))
 
     dup_items.sort(key=lambda x: x[1], reverse=True)
-    for rp, sz, cnt, primary, status_str in dup_items[:15]:
+    for rp, sz, cnt, primary, status_str in dup_items[:8]:
         items.append({
-            "group": "无用代码仓库备份与构建残留",
-            "title": f"重复克隆仓库副本：{rp}",
-            "risk": "confirm",
+            "tier": "confirm",
+            "title": f"重复代码仓库副本：{rp}",
+            "desc": f"与 {primary} 来自同一远程仓库（{status_str}）",
             "size": sz,
             "count_desc": f"{cnt} 个文件",
-            "note": f"与 {primary} 同源，{status_str}",
             "kind": "paths",
             "paths": [(rp, sz, "remove")],
-        })
-
-    # 3. Emit archive backup files
-    archive_files.sort(key=lambda x: x[1], reverse=True)
-    if len(archive_files) <= 6:
-        for p, sz, reason in archive_files:
-            items.append({
-                "group": "无用代码仓库备份与构建残留",
-                "title": f"归档/备份文件：{p}",
-                "risk": "confirm",
-                "size": sz,
-                "count_desc": "1 个文件",
-                "note": reason,
-                "kind": "paths",
-                "paths": [(p, sz, "remove")],
-            })
-    elif archive_files:
-        tot_sz = sum(x[1] for x in archive_files)
-        items.append({
-            "group": "无用代码仓库备份与构建残留",
-            "title": "疑似仓库/项目归档备份文件集合",
-            "risk": "confirm",
-            "size": tot_sz,
-            "count_desc": f"{len(archive_files)} 个压缩/归档文件",
-            "note": "输入 d <编号> 查看具体文件列表",
-            "kind": "paths",
-            "paths": [(x[0], x[1], "remove") for x in archive_files],
-        })
-
-    # 4. Emit large stale build artifacts
-    stale_builds.sort(key=lambda x: x[1], reverse=True)
-    for p, sz, cnt, days in stale_builds[:10]:
-        items.append({
-            "group": "无用代码仓库备份与构建残留",
-            "title": f"长期未动构建产物：{p}",
-            "risk": "confirm",
-            "size": sz,
-            "count_desc": f"{days} 天未改动 ({cnt} 个文件)",
-            "note": "删除后可随时重新 install / build 恢复",
-            "kind": "paths",
-            "paths": [(p, sz, "remove")],
         })
 
     return items
 
 
-def parse_selection(raw: str, items):
-    max_n = len(items)
-    raw = raw.strip().lower()
-    if not raw or raw in ("0", "q", "quit", "exit"):
-        return ("cancel", [])
-    if raw in ("s", "safe"):
-        safe_idx = [i for i, it in enumerate(items, 1) if it["risk"] == "safe"]
-        if not safe_idx:
-            return ("error", "当前扫描结果中没有标记为 [安全] 的项目，请直接输入编号选择。")
-        return ("select", safe_idx)
-    if raw in ("a", "all"):
-        return ("select", list(range(1, max_n + 1)))
-    if raw.startswith("d ") or raw.startswith("detail "):
-        parts = raw.split(None, 1)
-        if len(parts) == 2 and parts[1].strip().isdigit():
-            idx = int(parts[1].strip())
-            if 1 <= idx <= max_n:
-                return ("detail", [idx])
-        return ("error", "查看明细请输入：d <编号>（例如 d 1）")
+def run_full_scan(homes, is_root: bool, custom_home: str):
+    open_paths, active_cwds = collect_active_process_paths()
+    registry = ClaimRegistry()
+    items = []
+    if not custom_home:
+        items.extend(scan_system_safe_items(is_root, open_paths, active_cwds, registry))
+    items.extend(scan_dev_and_user_safe_items(homes, registry))
+    items.extend(scan_confirm_items(homes, is_root, custom_home, open_paths, active_cwds, registry))
+    # Order: all [放心清] sorted by size desc, then all [需确认] sorted by size desc
+    safe_items = sorted([x for x in items if x["tier"] == "safe"], key=lambda x: x["size"], reverse=True)
+    confirm_items = sorted([x for x in items if x["tier"] == "confirm"], key=lambda x: x["size"], reverse=True)
+    return safe_items + confirm_items
+
+
+# ==================== Cleaning Engine ====================
+
+def execute_clean_item(item: dict, extra_protected: set):
+    kind = item["kind"]
+    errors = []
+    freed = 0
+
+    if kind == "apt_clean":
+        apt_archives = Path("/var/cache/apt/archives")
+        before, _ = calc_path_usage(apt_archives)
+        rc, _, err = run_cmd(["apt-get", "clean"], timeout=45)
+        if rc == 0:
+            after, _ = calc_path_usage(apt_archives)
+            return max(0, before - after), []
+        # Fallback: delete each file/child individually, measuring each child's own size
+        for p, _, mode in item["paths"]:
+            if mode == "dir_contents" and p.is_dir():
+                try:
+                    children = list(os.scandir(p))
+                except OSError as e:
+                    errors.append(f"{p}: {e}")
+                    continue
+                for c in children:
+                    cp = Path(c.path)
+                    csz, _ = calc_path_usage(cp)
+                    ok, emsg = safe_delete(cp, extra_protected)
+                    if ok:
+                        freed += csz
+                    else:
+                        errors.append(emsg)
+            else:
+                csz, _ = calc_path_usage(p)
+                ok, emsg = safe_delete(p, extra_protected)
+                if ok:
+                    freed += csz
+                else:
+                    errors.append(emsg)
+        if err.strip() and errors:
+            errors.append(err.strip())
+        return freed, errors
+
+    if kind == "pkg_cache_clean":
+        cdir = item["cache_dir"]
+        cmd = item.get("cmd")
+        before, _ = calc_path_usage(cdir)
+        if cmd:
+            rc, _, err = run_cmd(cmd, timeout=60)
+            if rc != 0:
+                errors.append(err.strip() or f"命令执行失败: {' '.join(cmd)}")
+                return 0, errors
+            after, _ = calc_path_usage(cdir)
+            return max(0, before - after), []
+        if cdir.is_dir():
+            try:
+                children = list(os.scandir(cdir))
+            except OSError as e:
+                return 0, [f"{cdir}: {e}"]
+            for c in children:
+                cp = Path(c.path)
+                csz, _ = calc_path_usage(cp)
+                ok, emsg = safe_delete(cp, extra_protected)
+                if ok:
+                    freed += csz
+                else:
+                    errors.append(emsg)
+        return freed, errors
+
+    if kind == "journal_vacuum":
+        before = read_journal_disk_bytes()
+        # Rotate active journal first so vacuum can actually reclaim active logs!
+        run_cmd(["journalctl", "--rotate"], timeout=20)
+        rc, _, err = run_cmd(["journalctl", "--vacuum-size=50M"], timeout=45)
+        if rc != 0:
+            errors.append(err.strip() or "journalctl 清理失败")
+            return 0, errors
+        after = read_journal_disk_bytes()
+        return max(0, before - after), []
+
+    if kind == "snap_clean":
+        for name, rev, sfile in item.get("snap_revisions", []):
+            before_sz = calc_path_usage(sfile)[0] if sfile.is_file() else 0
+            rc, _, err = run_cmd(["snap", "remove", name, f"--revision={rev}"], timeout=90)
+            if rc == 0:
+                after_sz = calc_path_usage(sfile)[0] if sfile.is_file() else 0
+                freed += max(0, before_sz - after_sz)
+            else:
+                errors.append(f"snap {name}@{rev}: {err.strip() or '移除失败'}")
+        for p, _, _ in item.get("orphan_cache", []):
+            try:
+                est = os.lstat(p)
+                if est.st_nlink != 1:
+                    continue
+                csz = stat_allocated_bytes(est)
+            except OSError:
+                continue
+            ok, emsg = safe_delete(p, extra_protected)
+            if ok:
+                freed += csz
+            else:
+                errors.append(emsg)
+        return freed, errors
+
+    if kind == "apt_autoremove":
+        _, _, free_b, _ = get_disk_usage_info("/")
+        rc, _, err = run_cmd(["apt-get", "autoremove", "--purge", "-y"], timeout=240)
+        if rc != 0:
+            errors.append(err.strip() or "apt-get autoremove 执行失败")
+            return 0, errors
+        _, _, free_a, _ = get_disk_usage_info("/")
+        delta = max(0, free_a - free_b)
+        return (delta if delta > 0 else item["size"]), []
+
+    if kind == "dpkg_purge":
+        pkgs = item.get("packages", [])
+        # Re-check which packages are still in rc state (apt autoremove --purge may have already cleaned some)
+        rc_q, out_q, _ = run_cmd(["dpkg-query", "-W", "-f=${Status}\t${Package}\n"], timeout=8)
+        if rc_q == 0:
+            still_rc = set()
+            for line in out_q.splitlines():
+                if line.startswith("deinstall ok config-files\t"):
+                    still_rc.add(line.split("\t", 1)[1].strip())
+            pkgs = [p for p in pkgs if p in still_rc]
+        if pkgs:
+            rc, _, err = run_cmd(["dpkg", "--purge"] + pkgs, timeout=120)
+            if rc != 0:
+                errors.append(err.strip() or "dpkg --purge 执行失败")
+        return 0, errors
+
+    if kind == "pacman_orphans":
+        pkgs = item.get("packages", [])
+        if pkgs:
+            _, _, free_b, _ = get_disk_usage_info("/")
+            rc, _, err = run_cmd(["pacman", "-Rns", "--noconfirm"] + pkgs, timeout=180)
+            if rc != 0:
+                errors.append(err.strip() or "pacman -Rns 执行失败")
+                return 0, errors
+            _, _, free_a, _ = get_disk_usage_info("/")
+            return max(0, free_a - free_b), []
+        return 0, errors
+
+    if kind == "docker_cache_prune":
+        rc1, out1, err1 = run_cmd(["docker", "image", "prune", "-f"], timeout=120)
+        rc2, out2, err2 = run_cmd(["docker", "builder", "prune", "-f"], timeout=120)
+        if rc1 == 0:
+            freed += parse_docker_reclaimed(out1)
+        else:
+            errors.append(err1.strip() or "docker image prune 失败")
+        if rc2 == 0:
+            freed += parse_docker_reclaimed(out2)
+        else:
+            errors.append(err2.strip() or "docker builder prune 失败")
+        return freed, errors
+
+    if kind == "docker_container_prune":
+        rc, out, err = run_cmd(["docker", "container", "prune", "-f"], timeout=120)
+        if rc != 0:
+            errors.append(err.strip() or "docker container prune 失败")
+            return 0, errors
+        return parse_docker_reclaimed(out), []
+
+    # Default: paths deletion (share seen_inodes so hardlinks are never double-counted)
+    seen_inodes = set()
+    for p, _, mode in item.get("paths", []):
+        if mode == "dir_contents":
+            if not p.is_dir() or p.is_symlink():
+                continue
+            before_sz, _ = calc_path_usage(p, seen_inodes=seen_inodes)
+            try:
+                children = list(os.scandir(p))
+            except OSError as e:
+                errors.append(f"{p}: {e}")
+                continue
+            for c in children:
+                cp = Path(c.path)
+                ok, emsg = safe_delete(cp, extra_protected)
+                if not ok:
+                    errors.append(emsg)
+            after_sz, _ = calc_path_usage(p)
+            freed += max(0, before_sz - after_sz)
+        elif mode == "remove":
+            csz, _ = calc_path_usage(p, seen_inodes=seen_inodes)
+            ok, emsg = safe_delete(p, extra_protected)
+            if ok:
+                freed += csz
+            else:
+                errors.append(emsg)
+
+    return freed, errors
+
+
+# ==================== Disk Space Inspector (Read-Only) ====================
+
+PATH_HINTS = [
+    ("/var/lib/docker", "Docker 镜像、容器与数据卷"),
+    ("/var/lib/containerd", "容器运行时存储"),
+    ("/var/lib/snapd", "Snap 软件包与缓存"),
+    ("/var/log", "系统与应用日志"),
+    ("/var/cache", "系统软件缓存"),
+    ("/var/lib", "系统服务与软件数据目录"),
+    ("/var/lib/mysql", "MySQL / MariaDB 数据库"),
+    ("/var/lib/postgresql", "PostgreSQL 数据库"),
+    ("/var/www", "网站文件目录"),
+    ("/usr", "系统已安装的程序与运行库（勿手动删）"),
+    ("/lib", "系统内核与运行库（勿手动删）"),
+    ("/boot", "系统启动内核文件（勿手动删）"),
+    ("/root", "root 用户目录"),
+    ("/home", "普通用户目录"),
+    ("/opt", "第三方软件安装目录"),
+    ("/srv", "服务数据目录"),
+    ("/tmp", "系统临时目录"),
+]
+
+
+def hint_for_path(pstr: str) -> str:
+    for prefix, desc in PATH_HINTS:
+        if pstr == prefix or pstr.startswith(prefix + "/"):
+            return desc
+    return ""
+
+
+def show_disk_space_inspector():
+    print("")
+    print(f"{C_BOLD}========== 硬盘空间占用排查（只看不删） =========={C_NC}")
+
+    # 1. Mounted partitions
+    rc, out, _ = run_cmd(["df", "-h", "-x", "tmpfs", "-x", "devtmpfs", "-x", "squashfs", "-x", "overlay"], timeout=5)
+    if rc == 0 and out.strip():
+        lines = out.splitlines()
+        print(f"\n{C_BOLD}【1. 硬盘分区概览】{C_NC}")
+        print(f"  {pad_right('挂载目录', 18)} {pad_right('总容量', 10)} {pad_right('已用', 10)} {pad_right('剩余', 10)} 使用率")
+        for line in lines[1:]:
+            cols = line.split()
+            if len(cols) >= 6:
+                size_s, used_s, avail_s, pct_s, mount_s = cols[1], cols[2], cols[3], cols[4], cols[5]
+                if mount_s.startswith(("/snap", "/run", "/dev", "/sys", "/proc")):
+                    continue
+                print(f"  {pad_right(mount_s, 18)} {pad_right(size_s, 10)} {pad_right(used_s, 10)} {pad_right(avail_s, 10)} {pct_s}")
+
+    # 2. Top 10 largest directories on root filesystem (fast du -x)
+    print(f"\n{C_BOLD}【2. 根分区最占空间的目录（Top 10）】{C_NC}")
+    print(f"{C_DIM}正在统计目录大小，请稍候…{C_NC}")
+    top_dirs = []
+    if shutil.which("du"):
+        rc_du, out_du, _ = run_cmd(["du", "-x", "-B1", "--max-depth=2", "/"], timeout=15)
+        if out_du.strip():
+            rows = []
+            for line in out_du.splitlines():
+                parts = line.split("\t", 1)
+                if len(parts) != 2:
+                    continue
+                try:
+                    sz = int(parts[0])
+                except ValueError:
+                    continue
+                pstr = parts[1].strip()
+                if pstr in ("/", "/proc", "/sys", "/dev", "/run"):
+                    continue
+                # Prefer depth-2 directories (e.g. /var/lib, /usr/lib, /root/xxx) over broad top-level sums
+                depth = len([seg for seg in pstr.split("/") if seg])
+                if depth == 2 and sz >= 10 * 1024 * 1024:
+                    rows.append((sz, pstr))
+            rows.sort(key=lambda x: x[0], reverse=True)
+            top_dirs = rows[:10]
+
+    if top_dirs:
+        for idx, (sz, pstr) in enumerate(top_dirs, 1):
+            hint = hint_for_path(pstr)
+            hint_s = f"  {C_DIM}({hint}){C_NC}" if hint else ""
+            print(f"  {idx:2d}. {C_BOLD}{fmt_size(sz):>10}{C_NC}  {pstr}{hint_s}")
+    else:
+        print(f"  {C_DIM}未能获取目录排行（可能无权限或超时）。{C_NC}")
+
+    # 3. Top 10 largest single files (>= 50 MB) in user/data areas
+    print(f"\n{C_BOLD}【3. 最大的单个文件（≥ 50MB，Top 10）】{C_NC}")
+    big_files = []
+    scan_areas = [Path("/root"), Path("/home"), Path("/var"), Path("/opt"), Path("/srv"), Path("/tmp")]
+    skip_big_dirs = {"/var/lib/docker/overlay2", "/var/lib/containerd", "/proc", "/sys", "/dev", "/run"}
+    try:
+        root_dev = os.lstat("/").st_dev
+    except OSError:
+        root_dev = None
+
+    for base in scan_areas:
+        if not base.is_dir():
+            continue
+        stack = [str(base)]
+        visited = 0
+        while stack and visited < 50000:
+            cur = stack.pop()
+            if cur in skip_big_dirs:
+                continue
+            visited += 1
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if entry.is_symlink():
+                            continue
+                        try:
+                            est = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISDIR(est.st_mode):
+                            if root_dev is not None and est.st_dev != root_dev:
+                                continue
+                            stack.append(entry.path)
+                        elif stat.S_ISREG(est.st_mode):
+                            sz = stat_allocated_bytes(est)
+                            if sz >= 50 * 1024 * 1024:
+                                big_files.append((sz, entry.path))
+            except OSError:
+                pass
+
+    big_files.sort(key=lambda x: x[0], reverse=True)
+    if big_files:
+        for idx, (sz, pstr) in enumerate(big_files[:10], 1):
+            print(f"  {idx:2d}. {C_BOLD}{fmt_size(sz):>10}{C_NC}  {pstr}")
+    else:
+        print(f"  {C_GREEN}未发现超过 50MB 的单个大文件。{C_NC}")
+
+    print("\n--------------------------------------------------")
+    print(f"{C_DIM}提示：以上结果仅用于帮您定位是谁占了硬盘，本功能不会删除任何文件。{C_NC}")
+
+
+# ==================== Beginner-Friendly UI ====================
+
+def print_disk_header(custom_home: str):
+    if custom_home:
+        print(f"扫描目录：{custom_home}")
+        return
+    total, used, free, pct = get_disk_usage_info("/")
+    if total > 0:
+        pct_color = C_RED if pct >= 85 else (C_YELLOW if pct >= 70 else C_GREEN)
+        print(
+            f"当前系统盘：已用 {fmt_size(used)} / 总计 {fmt_size(total)}"
+            f"（还剩 {C_BOLD}{fmt_size(free)}{C_NC}，使用率 {pct_color}{pct}%{C_NC}）"
+        )
+
+
+def print_report(items, custom_home: str):
+    print("")
+    print(f"{C_BOLD}========== 本机垃圾体检报告 =========={C_NC}")
+    print_disk_header(custom_home)
+
+    safe_items = [(i, it) for i, it in enumerate(items, 1) if it["tier"] == "safe"]
+    confirm_items = [(i, it) for i, it in enumerate(items, 1) if it["tier"] == "confirm"]
+
+    if safe_items:
+        safe_total = sum(it["size"] for _, it in safe_items)
+        print(f"\n{C_GREEN}{C_BOLD}【放心清】安全垃圾（不影响任何程序、配置和个人文件）：{C_NC}")
+        for idx, it in safe_items:
+            sz_s = fmt_size(it["size"]) if it["size"] > 0 else "按包清理"
+            print(
+                f"  {C_CYAN}{idx:2d}.{C_NC} {pad_right(it['title'], 36)} "
+                f"{C_BOLD}{sz_s:>10}{C_NC}  {C_DIM}({it['count_desc']}){C_NC}"
+            )
+            print(f"      {C_DIM}└ {it['desc']}{C_NC}")
+        print(
+            f"  {C_GREEN}安全垃圾合计：共 {len(safe_items)} 项，约可释放 {C_BOLD}{fmt_size(safe_total)}{C_NC}"
+        )
+
+    if confirm_items:
+        confirm_total = sum(it["size"] for _, it in confirm_items)
+        print(f"\n{C_YELLOW}{C_BOLD}【需确认】进阶大项（默认不一键清理，确认不再需要再单独清）：{C_NC}")
+        for idx, it in confirm_items:
+            sz_s = fmt_size(it["size"]) if it["size"] > 0 else "按项清理"
+            print(
+                f"  {C_CYAN}{idx:2d}.{C_NC} {pad_right(it['title'], 36)} "
+                f"{C_BOLD}{sz_s:>10}{C_NC}  {C_DIM}({it['count_desc']}){C_NC}"
+            )
+            print(f"      {C_DIM}└ {it['desc']}{C_NC}")
+        if confirm_total > 0:
+            print(f"  {C_YELLOW}进阶大项合计：共 {len(confirm_items)} 项，约 {fmt_size(confirm_total)}{C_NC}")
+
+    if not items:
+        print(f"\n{C_GREEN}✓ 太棒了！未发现可清理的系统垃圾，机器很干净。{C_NC}")
+
+    print("======================================")
+
+
+def show_item_detail(item: dict):
+    print("")
+    tag = TIER_META[item["tier"]][0]
+    print(f"{C_BOLD}--- 详情预览：{tag} {item['title']} ---{C_NC}")
+    print(f"说明：{item['desc']}")
+    rows = []
+    for p, sz, mode in item.get("paths", []):
+        if mode == "dir_contents" and isinstance(p, Path) and p.is_dir():
+            try:
+                for child in os.scandir(p):
+                    cp = Path(child.path)
+                    csz, _ = calc_path_usage(cp)
+                    rows.append((csz, str(cp)))
+            except OSError:
+                rows.append((sz, str(p)))
+        else:
+            rows.append((sz, str(p)))
+    rows.sort(key=lambda r: r[0], reverse=True)
+    for sz, pstr in rows[:30]:
+        sz_s = fmt_size(sz) if sz > 0 else "-"
+        print(f"  {sz_s:>10}  {pstr}")
+    if len(rows) > 30:
+        print(f"  … 其余 {len(rows) - 30} 项已省略（共 {len(rows)} 项）")
+    print("")
+
+
+def run_clean_batch(selected, extra_protected: set, custom_home: str):
+    # Ensure apt_autoremove runs before dpkg_purge when both are selected
+    order_map = {"apt_autoremove": 1, "dpkg_purge": 2}
+    ordered = sorted(selected, key=lambda it: order_map.get(it["kind"], 0))
+
+    _, _, free_before, _ = get_disk_usage_info("/")
+    print(f"\n{C_BLUE}正在清理，请稍候…{C_NC}")
+    total_freed = 0
+    all_errors = []
+
+    for it in ordered:
+        freed, errs = execute_clean_item(it, extra_protected)
+        total_freed += freed
+        all_errors.extend(errs)
+        sz_note = f"释放 {fmt_size(freed)}" if freed > 0 else "已清理完成"
+        if errs:
+            print(f"  {C_YELLOW}⚠ {it['title']}：{sz_note}（{len(errs)} 项跳过/出错）{C_NC}")
+        else:
+            print(f"  {C_GREEN}✓ {it['title']}：{sz_note}{C_NC}")
+
+    _, _, free_after, _ = get_disk_usage_info("/")
+    delta_disk = max(0, free_after - free_before)
+    shown_freed = max(total_freed, delta_disk) if (not custom_home and any(
+        it["kind"] in ("apt_autoremove", "dpkg_purge", "pacman_orphans", "snap_clean", "docker_cache_prune", "docker_container_prune")
+        for it in ordered
+    )) else total_freed
+
+    print("")
+    print(f"{C_GREEN}{C_BOLD}✓ 清理完成！本次共释放约 {fmt_size(shown_freed)}{C_NC}")
+    if not custom_home and free_after > 0:
+        print(f"  系统盘剩余空间：{fmt_size(free_before)} -> {C_BOLD}{fmt_size(free_after)}{C_NC}")
+    if all_errors:
+        print(f"{C_YELLOW}以下 {len(all_errors)} 项未能删除（可能正被程序占用或无权限）：{C_NC}")
+        for e in all_errors[:8]:
+            print(f"  - {e}")
+
+
+def parse_pick_input(raw: str, max_n: int):
+    s = raw.strip()
+    if not s or s in ("0", "q", "Q"):
+        return ("back", [])
+    # Beginner-friendly detail command: 看 3 / 看3 / d 3 / d3 / v 3
+    m_det = re.match(r"^(?:看|查看|详情|detail|d|v)\s*(\d+)$", s, re.I)
+    if m_det:
+        idx = int(m_det.group(1))
+        if 1 <= idx <= max_n:
+            return ("detail", [idx])
+        return ("error", f"编号超出范围，请输入 1~{max_n} 之间的数字。")
 
     chosen = []
     seen = set()
-    tokens = re.split(r"[\s,，]+", raw)
-    for tok in tokens:
+    for tok in re.split(r"[\s,，、]+", s):
         if not tok:
             continue
         if "-" in tok:
             m = re.match(r"^(\d+)-(\d+)$", tok)
             if not m:
-                return ("error", f"无法识别的区间：{tok}")
+                return ("error", f"看不懂这个区间：{tok}（正确示例：1-3）")
             a, b = int(m.group(1)), int(m.group(2))
             if a < 1 or b > max_n or a > b:
                 return ("error", f"编号超出范围：{tok}（有效范围 1-{max_n}）")
@@ -3809,260 +4365,98 @@ def parse_selection(raw: str, items):
                 seen.add(i)
                 chosen.append(i)
         else:
-            return ("error", f"无法识别的输入：{tok}")
+            return ("error", f"看不懂「{tok}」：请输入编号（如 1 或 1 3 或 1-3），或输入「看 编号」查看具体文件。")
     if not chosen:
-        return ("cancel", [])
-    return ("select", chosen)
+        return ("back", [])
+    return ("clean", chosen)
 
 
-def show_detail(item: dict):
-    print("")
-    tag = RISK_LABELS[item["risk"]][0]
-    print(f"{C_BOLD}--- 明细：{tag} {item['title']} ---{C_NC}")
-    if item.get("note"):
-        print(f"说明：{item['note']}")
-    rows = []
-    for p, sz, mode in item.get("paths", []):
-        if mode == "dir_contents" and p.is_dir():
-            try:
-                for child in os.scandir(p):
-                    cp = Path(child.path)
-                    csz, _ = path_size_and_files(cp)
-                    rows.append((csz, str(cp)))
-            except OSError:
-                rows.append((sz, str(p)))
-        else:
-            rows.append((sz, str(p)))
-    rows.sort(key=lambda r: r[0], reverse=True)
-    for sz, pstr in rows[:40]:
-        sz_s = fmt_size(sz) if sz > 0 else "-"
-        print(f"  {sz_s:>10}  {pstr}")
-    if len(rows) > 40:
-        print(f"  … 其余 {len(rows) - 40} 项已省略（共 {len(rows)} 项）")
-    print("")
-
-
-def safe_delete(path: Path) -> bool:
-    sp = str(path)
-    if sp in PROTECTED_PATHS:
-        return False
-    try:
-        if path.is_symlink() or not path.is_dir():
-            os.unlink(path)
-        else:
-            shutil.rmtree(path)
-        return True
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-
-
-def execute_clean_item(item: dict):
-    kind = item["kind"]
-    errors = []
-    freed = 0
-
-    if kind == "apt_clean":
-        before = sum(x[1] for x in item["paths"])
-        rc, _, err = run_cmd_capture(["apt-get", "clean"], timeout=30)
-        if rc == 0:
-            freed = before
-        else:
-            for p, sz, mode in item["paths"]:
-                if mode == "dir_contents" and p.is_dir():
-                    for c in list(os.scandir(p)):
-                        if safe_delete(Path(c.path)):
-                            freed += sz
-                elif safe_delete(p):
-                    freed += sz
-                else:
-                    errors.append(f"删除失败: {p}")
-            if err.strip() and errors:
-                errors.append(err.strip())
-        return freed, errors
-
-    if kind == "cmd_or_dir_contents":
-        cmd = item.get("cmd")
-        before = item["size"]
-        if cmd:
-            rc, _, err = run_cmd_capture(cmd, timeout=60)
-            if rc == 0:
-                after = sum(path_size_and_files(x[0])[0] for x in item["paths"])
-                return max(0, before - after), []
-            errors.append(err.strip() or f"执行失败: {' '.join(cmd)}")
-            return 0, errors
-        for p, _, _ in item["paths"]:
-            if p.is_dir():
-                for c in list(os.scandir(p)):
-                    cp = Path(c.path)
-                    sz, _ = path_size_and_files(cp)
-                    if safe_delete(cp):
-                        freed += sz
-                    else:
-                        errors.append(f"删除失败: {cp}")
-        return freed, errors
-
-    if kind == "journal_vacuum":
-        def _journal_disk_bytes():
-            rc_j, out_j, _ = run_cmd_capture(["journalctl", "--disk-usage"], timeout=4)
-            if rc_j == 0 and out_j:
-                mj = re.search(r"([\d.]+)\s*([KMGTPE]?)(?:i?B)?\b", out_j, re.I)
-                if mj:
-                    val = float(mj.group(1))
-                    unit = mj.group(2).upper()
-                    mult = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}.get(unit, 1)
-                    return int(val * mult)
-            return 0
-
-        before = _journal_disk_bytes()
-        rc, _, err = run_cmd_capture(["journalctl", "--vacuum-size=50M"], timeout=30)
-        if rc != 0:
-            errors.append(err.strip() or "journalctl 执行失败")
-            return 0, errors
-        after = _journal_disk_bytes()
-        return max(0, before - after), []
-
-    if kind == "dpkg_purge":
-        pkgs = item.get("packages", [])
-        if pkgs:
-            rc, _, err = run_cmd_capture(["dpkg", "--purge"] + pkgs, timeout=120)
-            if rc != 0:
-                errors.append(err.strip() or "dpkg --purge 执行失败")
-        return 0, errors
-
-    if kind == "apt_autoremove":
-        env = dict(os.environ)
-        env["DEBIAN_FRONTEND"] = "noninteractive"
+def interactive_pick_flow(items, extra_protected: set, custom_home: str) -> bool:
+    """Return True if any cleanup was performed (caller should re-scan)."""
+    while True:
+        print("")
+        print(f"{C_BOLD}--- 自己挑选要清理的项目 ---{C_NC}")
+        for idx, it in enumerate(items, 1):
+            tag = TIER_META[it["tier"]][0]
+            sz_s = fmt_size(it["size"]) if it["size"] > 0 else it["count_desc"]
+            print(f"  {C_CYAN}{idx:2d}.{C_NC} {tag} {pad_right(it['title'], 34)} {C_BOLD}{sz_s:>10}{C_NC}")
+        print("")
+        print("操作提示：")
+        print("  · 清理某项：直接输入编号（可多选，如 1 或 1 3 或 1-4）")
+        print("  · 先看里面有什么文件：输入 看 编号（例如：看 1）")
+        print("  · 返回上一级：输入 0 或直接按回车")
         try:
-            proc = subprocess.run(
-                ["apt-get", "autoremove", "--purge", "-y"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=env,
-                text=True,
-                timeout=180,
-                check=False,
-            )
-            if proc.returncode != 0:
-                errors.append(proc.stderr.strip() or "apt-get autoremove 执行失败")
-                return 0, errors
-            return item["size"], []
-        except Exception as e:
-            errors.append(str(e))
-            return 0, errors
+            raw = input("请输入: ")
+        except EOFError:
+            return False
 
-    if kind == "pacman_orphans":
-        pkgs = item.get("packages", [])
-        if pkgs:
-            rc, _, err = run_cmd_capture(["pacman", "-Rns", "--noconfirm"] + pkgs, timeout=120)
-            if rc != 0:
-                errors.append(err.strip() or "pacman -Rns 执行失败")
-        return 0, errors
-
-    if kind == "snap_clean":
-        for name, rev in item.get("snap_revisions", []):
-            rc, _, err = run_cmd_capture(["snap", "remove", name, f"--revision={rev}"], timeout=60)
-            if rc != 0:
-                errors.append(f"snap {name}@{rev}: {err.strip()}")
-        for p, sz, mode in item.get("paths", []):
-            if mode == "remove":
-                if safe_delete(p):
-                    freed += sz
-                else:
-                    errors.append(f"删除失败: {p}")
-        return freed, errors
-
-    if kind == "docker_prune":
-        rc1, _, err1 = run_cmd_capture(["docker", "container", "prune", "-f"], timeout=60)
-        rc2, _, err2 = run_cmd_capture(["docker", "image", "prune", "-f"], timeout=60)
-        rc3, _, err3 = run_cmd_capture(["docker", "builder", "prune", "-f"], timeout=60)
-        if rc1 != 0:
-            errors.append(err1.strip() or "docker container prune 失败")
-        if rc2 != 0:
-            errors.append(err2.strip() or "docker image prune 失败")
-        if rc3 != 0:
-            errors.append(err3.strip() or "docker builder prune 失败")
-        return (item["size"] if not errors else 0), errors
-
-    # Default: paths deletion
-    for p, sz, mode in item.get("paths", []):
-        if mode == "dir_contents":
-            if not p.is_dir() or p.is_symlink():
-                continue
+        action, payload = parse_pick_input(raw, len(items))
+        if action == "back":
+            return False
+        if action == "error":
+            print(f"{C_RED}✗ {payload}{C_NC}")
+            continue
+        if action == "detail":
+            it = items[payload[0] - 1]
+            show_item_detail(it)
             try:
-                children = list(os.scandir(p))
-            except OSError as e:
-                errors.append(f"{p}: {e}")
-                continue
-            for c in children:
-                cp = Path(c.path)
-                csz, _ = path_size_and_files(cp)
-                if safe_delete(cp):
-                    freed += csz
-                else:
-                    errors.append(f"删除失败: {cp}")
-        elif mode == "remove":
-            csz, _ = path_size_and_files(p)
-            if safe_delete(p):
-                freed += csz
-            else:
-                errors.append(f"删除失败: {p}")
+                ans = input("看完详情了：要立即清理这一项吗？[y/N]（直接回车返回列表）: ").strip().lower()
+            except EOFError:
+                return False
+            if ans in ("y", "yes"):
+                run_clean_batch([it], extra_protected, custom_home)
+                return True
+            continue
 
-    return freed, errors
+        selected = [items[i - 1] for i in payload]
+        sel_sz = sum(x["size"] for x in selected)
+        has_confirm = any(x["tier"] == "confirm" for x in selected)
 
+        print("")
+        print(f"{C_BOLD}您选了以下 {len(selected)} 项（预计可释放 {fmt_size(sel_sz)}）：{C_NC}")
+        for it in selected:
+            tag = TIER_META[it["tier"]][0]
+            sz_s = fmt_size(it["size"]) if it["size"] > 0 else it["count_desc"]
+            print(f"  - {tag} {it['title']}（{sz_s}）")
+        if has_confirm:
+            print(f"{C_YELLOW}⚠ 您选中的项目包含 [需确认] 大项，删除后无法恢复，请确认不再需要！{C_NC}")
 
-def print_table(items):
-    print("")
-    print(f"{C_BOLD}========== 本机垃圾扫描结果 =========={C_NC}")
-    cur_group = None
-    safe_total = 0
-    all_total = 0
-    for idx, it in enumerate(items, 1):
-        if it["group"] != cur_group:
-            cur_group = it["group"]
-            print(f"\n{C_BOLD}【{cur_group}】{C_NC}")
-        tag_colored, _ = RISK_LABELS[it["risk"]]
-        if it["size"] > 0:
-            sz_s = fmt_size(it["size"])
-        elif it["kind"] in ("dpkg_purge", "apt_autoremove", "pacman_orphans", "snap_clean"):
-            sz_s = "按包清理"
-        else:
-            sz_s = "-"
-        all_total += it["size"]
-        if it["risk"] == "safe":
-            safe_total += it["size"]
-        print(
-            f"  {C_CYAN}[{idx:2d}]{C_NC} {tag_colored} {pad_right(it['title'], 44)} "
-            f"{C_BOLD}{sz_s:>10}{C_NC}  ({it['count_desc']})"
-        )
-        if it.get("note"):
-            print(f"       {C_DIM}{it['note']}{C_NC}")
+        try:
+            confirm = input("确认立即清理吗？[y/N]: ").strip().lower()
+        except EOFError:
+            return False
+        if confirm not in ("y", "yes"):
+            print(f"{C_BLUE}已取消，您可以重新选择。{C_NC}")
+            continue
 
-    print("\n-----------------------------------------------")
-    print(
-        f"共发现 {len(items)} 类可清理项，总计预计可释放：{C_BOLD}{fmt_size(all_total)}{C_NC}"
-        f"（其中 [安全] 项约 {C_GREEN}{fmt_size(safe_total)}{C_NC}）"
-    )
-    print(
-        f"{C_DIM}风险等级：[安全] 可放心清理；[留意] 清理后需重下或确认备份；"
-        f"[确认] 代码仓库备份/构建产物，请先核对明细 (d 编号)。{C_NC}"
-    )
+        run_clean_batch(selected, extra_protected, custom_home)
+        return True
 
 
 def main():
     scan_only = False
+    safe_auto = False
+    disk_top = False
     custom_home = ""
+
     args = sys.argv[1:]
     i = 0
     while i < len(args):
-        if args[i] == "--scan":
+        a = args[i]
+        if a == "--scan":
             scan_only = True
-        elif args[i] == "--home" and i + 1 < len(args):
+        elif a == "--safe":
+            safe_auto = True
+        elif a in ("--top", "--disk"):
+            disk_top = True
+        elif a == "--home" and i + 1 < len(args):
             custom_home = args[i + 1]
             i += 1
         i += 1
+
+    if disk_top:
+        show_disk_space_inspector()
+        return 0
 
     is_root = os.geteuid() == 0
     homes = discover_homes(custom_home)
@@ -4070,103 +4464,149 @@ def main():
         print(f"{C_RED}✗ 未找到可扫描的用户目录。{C_NC}", file=sys.stderr)
         return 1
 
+    extra_protected = {os.path.realpath(os.getcwd())}
+    for _, h in homes:
+        extra_protected.add(os.path.realpath(str(h)))
+        for sensitive in (".ssh", ".gnupg", ".pki", ".aws", ".kube"):
+            extra_protected.add(os.path.realpath(str(h / sensitive)))
+
     if not is_root and not custom_home:
-        print(f"{C_YELLOW}⚠ 当前为普通用户权限，仅扫描本用户缓存与仓库备份；使用 sudo fuwuqi clean 可同时清理系统缓存与卸载残留。{C_NC}")
-
-    print(f"{C_BLUE}正在扫描本机垃圾（系统缓存 / 卸载残留 / 开发缓存 / 无用代码仓库备份）…{C_NC}")
-
-    items = []
-    if not custom_home:
-        items.extend(scan_system_caches(is_root))
-        items.extend(scan_uninstall_residuals(is_root, homes))
-    else:
-        items.extend(scan_uninstall_residuals(False, homes))
-    items.extend(scan_dev_and_user_caches(homes, is_root and not custom_home))
-    items.extend(scan_repo_backups_and_artifacts(homes, is_root, custom_home))
-
-    if not items:
-        print(f"{C_GREEN}✓ 未扫描到明显的垃圾缓存、卸载残留或无用代码仓库备份，系统很干净！{C_NC}")
-        return 0
-
-    print_table(items)
+        print(f"{C_YELLOW}⚠ 当前不是 root 权限，仅扫描当前用户缓存；用 sudo fuwuqi clean 可同时清理系统垃圾。{C_NC}")
 
     if scan_only:
+        print(f"{C_BLUE}正在体检本机垃圾，请稍候…{C_NC}")
+        items = run_full_scan(homes, is_root, custom_home)
+        print_report(items, custom_home)
         return 0
 
+    if safe_auto:
+        print(f"{C_BLUE}正在扫描【放心清】安全垃圾…{C_NC}")
+        items = run_full_scan(homes, is_root, custom_home)
+        safe_items = [x for x in items if x["tier"] == "safe"]
+        if not safe_items:
+            print(f"{C_GREEN}✓ 未发现可安全清理的垃圾，系统很干净！{C_NC}")
+            return 0
+        run_clean_batch(safe_items, extra_protected, custom_home)
+        return 0
+
+    # Interactive beginner-friendly loop
+    need_scan = True
+    items = []
     while True:
+        if need_scan:
+            print(f"\n{C_BLUE}正在体检本机垃圾，请稍候…{C_NC}")
+            items = run_full_scan(homes, is_root, custom_home)
+            need_scan = False
+
+        print_report(items, custom_home)
+        safe_items = [x for x in items if x["tier"] == "safe"]
+        safe_total = sum(x["size"] for x in safe_items)
+
         print("")
-        print("操作说明：输入编号（如 1 2、1-4），s 全选[安全]项，a 全选全部，d <编号> 查看明细，0 或回车取消")
+        if safe_items:
+            print("请选择操作：")
+            print(f"  {C_GREEN}1. 一键清理全部【放心清】安全垃圾（推荐小白，约释放 {fmt_size(safe_total)}）{C_NC}")
+            print("  2. 自己挑选要清理的项目（可先看具体文件再决定）")
+            print("  3. 看看硬盘被谁占满了（Top 10 大目录/大文件，只看不删）")
+            print("  4. 重新扫描")
+            print("  0. 返回主菜单")
+            prompt = "请输入数字 [0-4]: "
+            mode = "full"
+        elif items:
+            print(f"{C_DIM}当前没有【放心清】安全垃圾，仅剩 {len(items)} 项【需确认】进阶大项。{C_NC}")
+            print("请选择操作：")
+            print("  1. 自己挑选要清理的进阶项目（可先看具体文件再决定）")
+            print("  2. 看看硬盘被谁占满了（Top 10 大目录/大文件，只看不删）")
+            print("  3. 重新扫描")
+            print("  0. 返回主菜单")
+            prompt = "请输入数字 [0-3]: "
+            mode = "confirm_only"
+        else:
+            print("请选择操作：")
+            print("  1. 看看硬盘被谁占满了（Top 10 大目录/大文件，只看不删）")
+            print("  2. 重新扫描")
+            print("  0. 返回主菜单")
+            prompt = "请输入数字 [0-2]: "
+            mode = "clean_empty"
+
         try:
-            raw = input("请选择要清理的项目: ")
+            choice = input(prompt).strip()
         except EOFError:
-            print("已取消。")
             return 0
 
-        kind, payload = parse_selection(raw, items)
-        if kind == "cancel":
-            print(f"{C_BLUE}未执行清理，已返回。{C_NC}")
+        if choice in ("0", "", "q", "Q"):
             return 0
-        if kind == "error":
-            print(f"{C_RED}✗ {payload}{C_NC}")
-            continue
-        if kind == "detail":
-            show_detail(items[payload[0] - 1])
-            continue
 
-        selected = [items[i - 1] for i in payload]
-        sel_size = sum(x["size"] for x in selected)
-        has_confirm = any(x["risk"] == "confirm" for x in selected)
-
-        print("")
-        print(f"{C_BOLD}即将清理以下 {len(selected)} 项（预计释放 {fmt_size(sel_size)}）：{C_NC}")
-        for it in selected:
-            tag_colored, _ = RISK_LABELS[it["risk"]]
-            sz_s = fmt_size(it["size"]) if it["size"] > 0 else it["count_desc"]
-            print(f"  - {tag_colored} {it['title']}（{sz_s}）")
-
-        if has_confirm:
-            print(f"{C_RED}⚠ 所选项目包含 [确认] 级别的代码仓库备份/归档/构建产物，删除后不可恢复，请务必确认！{C_NC}")
-
-        try:
-            confirm = input("确认立即执行清理？[y/N]: ").strip().lower()
-        except EOFError:
-            print("已取消。")
-            return 0
-        if confirm not in ("y", "yes"):
-            print(f"{C_BLUE}已取消本次清理，可重新选择或按回车退出。{C_NC}")
-            continue
-
-        free_before = get_disk_free_bytes("/")
-        print("")
-        total_freed = 0
-        all_errors = []
-        for it in selected:
-            freed, errs = execute_clean_item(it)
-            total_freed += freed
-            all_errors.extend(errs)
-            sz_note = f"释放约 {fmt_size(freed)}" if freed > 0 else "已执行"
-            if errs:
-                print(f"{C_YELLOW}⚠ {it['title']}：{sz_note}（有 {len(errs)} 项跳过/出错）{C_NC}")
+        if mode == "full":
+            if choice == "1":
+                print("")
+                print(f"{C_BOLD}即将一键清理以下 {len(safe_items)} 项【放心清】安全垃圾（约释放 {fmt_size(safe_total)}）：{C_NC}")
+                for it in safe_items:
+                    sz_s = fmt_size(it["size"]) if it["size"] > 0 else it["count_desc"]
+                    print(f"  - {it['title']}（{sz_s}）")
+                try:
+                    ans = input("确认立即清理？[Y/n]: ").strip().lower()
+                except EOFError:
+                    return 0
+                if ans in ("", "y", "yes"):
+                    run_clean_batch(safe_items, extra_protected, custom_home)
+                    try:
+                        input("\n按回车刷新体检报告…")
+                    except EOFError:
+                        return 0
+                    need_scan = True
+                else:
+                    print(f"{C_BLUE}已取消。{C_NC}")
+            elif choice == "2":
+                did_clean = interactive_pick_flow(items, extra_protected, custom_home)
+                if did_clean:
+                    try:
+                        input("\n按回车刷新体检报告…")
+                    except EOFError:
+                        return 0
+                    need_scan = True
+            elif choice == "3":
+                show_disk_space_inspector()
+                try:
+                    input("\n按回车返回…")
+                except EOFError:
+                    return 0
+            elif choice == "4":
+                need_scan = True
             else:
-                print(f"{C_GREEN}✓ {it['title']}：{sz_note}{C_NC}")
+                print(f"{C_RED}✗ 请输入 0~4 的数字{C_NC}")
 
-        free_after = get_disk_free_bytes("/")
-        delta_disk = max(0, free_after - free_before)
-        has_pkg_or_docker = any(
-            it["kind"] in ("dpkg_purge", "apt_autoremove", "pacman_orphans", "snap_clean", "docker_prune")
-            for it in selected
-        )
-        shown_freed = max(total_freed, delta_disk) if (has_pkg_or_docker and not custom_home) else total_freed
+        elif mode == "confirm_only":
+            if choice == "1":
+                did_clean = interactive_pick_flow(items, extra_protected, custom_home)
+                if did_clean:
+                    try:
+                        input("\n按回车刷新体检报告…")
+                    except EOFError:
+                        return 0
+                    need_scan = True
+            elif choice == "2":
+                show_disk_space_inspector()
+                try:
+                    input("\n按回车返回…")
+                except EOFError:
+                    return 0
+            elif choice == "3":
+                need_scan = True
+            else:
+                print(f"{C_RED}✗ 请输入 0~3 的数字{C_NC}")
 
-        print("")
-        print(f"{C_GREEN}{C_BOLD}✓ 本机垃圾清理完成：共释放约 {fmt_size(shown_freed)}。{C_NC}")
-        if not custom_home and free_after > 0:
-            print(f"当前根分区可用空间：{fmt_size(free_before)} -> {C_BOLD}{fmt_size(free_after)}{C_NC}")
-        if all_errors:
-            print(f"{C_YELLOW}以下 {len(all_errors)} 项未能完成（可能被占用或无权限）：{C_NC}")
-            for e in all_errors[:10]:
-                print(f"  - {e}")
-        return 0
+        else:  # clean_empty
+            if choice == "1":
+                show_disk_space_inspector()
+                try:
+                    input("\n按回车返回…")
+                except EOFError:
+                    return 0
+            elif choice == "2":
+                need_scan = True
+            else:
+                print(f"{C_RED}✗ 请输入 0~2 的数字{C_NC}")
 
 
 if __name__ == "__main__":
@@ -4180,7 +4620,7 @@ PY_CLEAN_SYSTEM_JUNK
     return "$rc"
 }
 
-# ==================== 6. 管理本机 IPv6 出口 ====================
+# ==================== 6. 管理本机 IPv4 / IPv6 出口 ====================
 IPV6_HELPER="/usr/local/sbin/fuwuqi-ipv6-egress.sh"
 IPV6_SERVICE="/etc/systemd/system/fuwuqi-ipv6-egress.service"
 IPV6_OPENRC_START="/etc/local.d/fuwuqi-ipv6-egress.start"
@@ -4467,257 +4907,7 @@ ipv6_ssh_is_v6() {
     esac
 }
 
-show_ipv6_status() {
-    local global_addrs="" default_routes="" sys_all="" sys_def=""
-    local fw="" gai="" v6_ip="" v4_ip="" persist="否"
-
-    echo ""
-    echo "========== 本机 IPv6 出口状态 =========="
-
-    if command -v ip >/dev/null 2>&1; then
-        global_addrs="$(ip -6 -o addr show scope global 2>/dev/null | awk '{print $2": "$4}' | paste -sd ', ' - || true)"
-        default_routes="$(ip -6 route show default 2>/dev/null | head -n 2 | paste -sd '; ' - || true)"
-    fi
-    echo "公网 IPv6 地址 ：${global_addrs:-无}"
-    echo "IPv6 默认路由  ：${default_routes:-无}"
-
-    sys_all="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo '?')"
-    sys_def="$(cat /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || echo '?')"
-    if [ "$sys_all" = "1" ] || [ "$sys_def" = "1" ]; then
-        printf '内核 IPv6 开关 ：%b已禁用（all=%s, default=%s）%b\n' "$C_YELLOW" "$sys_all" "$sys_def" "$C_NC"
-    else
-        printf '内核 IPv6 开关 ：%b已开启（all=%s, default=%s）%b\n' "$C_GREEN" "$sys_all" "$sys_def" "$C_NC"
-    fi
-
-    fw="$(ipv6_fw_status)"
-    if [ -f "$IPV6_SERVICE" ] || [ -f "$IPV6_OPENRC_START" ]; then
-        persist="是（开机自动生效）"
-    fi
-    case "$fw" in
-        nft)       printf '出口拦截规则   ：%b已禁止 IPv6 出口（nftables 独立表，持久化：%s）%b\n' "$C_YELLOW" "$persist" "$C_NC" ;;
-        ip6tables) printf '出口拦截规则   ：%b已禁止 IPv6 出口（ip6tables 独立链，持久化：%s）%b\n' "$C_YELLOW" "$persist" "$C_NC" ;;
-        *)         printf '出口拦截规则   ：%b未拦截（允许 IPv6 出站）%b\n' "$C_GREEN" "$C_NC" ;;
-    esac
-
-    gai="$(ipv6_gai_status)"
-    case "$gai" in
-        managed-v4) echo "地址优先级     ：IPv4 优先（由工具箱写入 /etc/gai.conf）" ;;
-        manual-v4)  echo "地址优先级     ：IPv4 优先（系统原有 /etc/gai.conf 配置）" ;;
-        *)          echo "地址优先级     ：默认（双栈域名默认 IPv6 优先）" ;;
-    esac
-
-    echo -n "IPv6 出口实测  ："
-    v6_ip="$(ipv6_probe_ip 6 || true)"
-    if [ -n "$v6_ip" ]; then
-        printf '%b✓ 可通（出口 IPv6：%s）%b\n' "$C_GREEN" "$v6_ip" "$C_NC"
-    else
-        printf '%b✗ 已禁止或不可达%b\n' "$C_YELLOW" "$C_NC"
-    fi
-
-    echo -n "IPv4 出口实测  ："
-    v4_ip="$(ipv6_probe_ip 4 || true)"
-    if [ -n "$v4_ip" ]; then
-        printf '%b✓ 可通（出口 IPv4：%s）%b\n' "$C_GREEN" "$v4_ip" "$C_NC"
-    else
-        printf '%b✗ 不可达%b\n' "$C_RED" "$C_NC"
-    fi
-    echo "========================================"
-}
-
-ipv6_egress_disable() {
-    local backend="" persist="" v6_check="" v4_check="" v4_fw=""
-
-    v4_fw="$(ipv4_fw_status 2>/dev/null || echo 'none')"
-    if [ "$v4_fw" != "none" ]; then
-        say_warn "注意：当前工具箱已禁止本机 IPv4 出口（${v4_fw}）！继续禁止 IPv6 出口将导致本机无任何外网出口。"
-        if [ -t 0 ] || [ "${FUWUQI_ALLOW_NONTTY:-0}" = "1" ]; then
-            local ans_rc=0
-            ask_yes "确认仍要同时禁止 IPv6 出口吗？[y/N]: " 0
-            ans_rc=$?
-            if [ "$ans_rc" -ne 0 ]; then
-                say_info "已取消。如需改走 IPv4 出口，请先执行 fuwuqi ipv4 on。"
-                return 1
-            fi
-        fi
-    fi
-
-    say_info "正在禁止本机 IPv6 出口（保留 ::1 回环、保留已建立入站连接含 IPv6 SSH、保留网卡 NDP）…"
-    write_ipv6_egress_helper || { say_err "写入规则脚本失败：${IPV6_HELPER}"; return 1; }
-
-    backend="$("$IPV6_HELPER" apply 2>/dev/null || true)"
-    if [ -n "$backend" ]; then
-        persist="$(ipv6_install_persistence)"
-        ipv6_gai_set_v4first || say_warn "未能更新 /etc/gai.conf（防火墙出口拦截仍已生效）"
-        say_ok "已通过 ${backend} 禁止本机 IPv6 出口，并已设置 IPv4 优先（/etc/gai.conf）。"
-        case "$persist" in
-            systemd) echo "  - 开机持久化：已启用 systemd 服务（fuwuqi-ipv6-egress.service）" ;;
-            openrc)  echo "  - 开机持久化：已写入 OpenRC 启动脚本（${IPV6_OPENRC_START}）" ;;
-            *)       say_warn "当前环境无 systemd/OpenRC，本次规则重启后需重新执行。" ;;
-        esac
-        echo "  - 规则特点：主动拒绝新出站 IPv6（curl / apt / git / CLI 毫秒级回退 IPv4，不卡超时），不踢 IPv6 SSH，不丢网卡 IPv6 地址。"
-    else
-        say_warn "当前系统无法使用 nftables / ip6tables，尝试通过 sysctl 关闭非回环 IPv6…"
-        ipv6_sysctl_disable || return 1
-    fi
-
-    v6_check="$(ipv6_probe_ip 6 || true)"
-    v4_check="$(ipv6_probe_ip 4 || true)"
-    if [ -z "$v6_check" ]; then
-        say_ok "实测验证：IPv6 出口已阻断。"
-    else
-        say_warn "实测仍检测到 IPv6 出口（${v6_check}），可能经由本机代理环境变量转发，请检查 http_proxy/https_proxy。"
-    fi
-    if [ -n "$v4_check" ]; then
-        say_ok "实测验证：IPv4 出口正常（${v4_check}）。"
-    else
-        say_warn "实测 IPv4 出口不可达！若这是一台纯 IPv6 机器，请立即执行 fuwuqi ipv6 on 恢复。"
-    fi
-}
-
-ipv6_egress_enable() {
-    local f="" other_disable="" iface_file="" v6_check=""
-
-    say_info "正在开启并恢复本机 IPv6 出口…"
-    ipv6_fw_clear_all
-    ipv6_gai_clear_managed
-
-    if [ -f "$IPV6_SYSCTL_FILE" ]; then
-        rm -f "$IPV6_SYSCTL_FILE"
-    fi
-
-    if [ -w /proc/sys/net/ipv6/conf/all/disable_ipv6 ]; then
-        printf '0' >/proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || true
-    fi
-    if [ -w /proc/sys/net/ipv6/conf/default/disable_ipv6 ]; then
-        printf '0' >/proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || true
-    fi
-    for iface_file in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
-        [ -w "$iface_file" ] || continue
-        printf '0' >"$iface_file" 2>/dev/null || true
-    done
-
-    # 检查是否存在其他残留 sysctl 配置禁用了 IPv6
-    for f in /etc/sysctl.conf /etc/sysctl.d/*.conf; do
-        [ -f "$f" ] || continue
-        if grep -Eq '^[[:space:]]*net\.ipv6\.conf\.(all|default)\.disable_ipv6[[:space:]]*=[[:space:]]*1' "$f"; then
-            other_disable="${other_disable:+${other_disable}, }${f}"
-        fi
-    done
-
-    say_ok "已移除工具箱的全部 IPv6 出口拦截规则、sysctl 禁用与 IPv4 优先标记。"
-    if [ -n "$other_disable" ]; then
-        say_warn "注意：以下系统原有配置文件里仍写着 disable_ipv6 = 1，重启后可能再次关闭 IPv6：${other_disable}"
-    fi
-
-    v6_check="$(ipv6_probe_ip 6 || true)"
-    if [ -n "$v6_check" ]; then
-        say_ok "实测验证：IPv6 出口已恢复畅通（出口 IPv6：${v6_check}）。"
-    else
-        say_warn "当前尚未检测到公网 IPv6 出口（若此前用 sysctl 关闭过网卡 IPv6，可能需要几秒等待路由广播或重启网络服务；若本机本身无 IPv6 路由属正常）。"
-    fi
-}
-
-ipv6_set_v4first_only() {
-    say_info "正在配置双栈 IPv4 优先（保留 IPv6 出口可用）…"
-    ipv6_egress_enable >/dev/null 2>&1 || true
-    ipv6_gai_set_v4first || { say_err "写入 /etc/gai.conf 失败"; return 1; }
-    say_ok "已开启 IPv4 优先（/etc/gai.conf），同时保持 IPv6 出口放行（纯 IPv6 目标仍可直连）。"
-}
-
-ipv6_sysctl_disable() {
-    local ans_rc=0
-    if ipv6_ssh_is_v6; then
-        say_warn "检测到你当前正通过 IPv6 SSH 登录（${SSH_CONNECTION:-${SSH_CLIENT}}）！"
-        say_warn "使用 sysctl 关闭系统 IPv6 会立即断开当前 SSH 连接；建议改选第 1 项（防火墙安全拦截出口，不会断 SSH）。"
-        ask_yes "确认仍要通过 sysctl 彻底关闭系统 IPv6 吗？[y/N]: " 0
-        ans_rc=$?
-        if [ "$ans_rc" -ne 0 ]; then
-            say_info "已取消。"
-            return 1
-        fi
-    fi
-
-    mkdir -p /etc/sysctl.d || return 1
-    cat >"$IPV6_SYSCTL_FILE" <<'EOF'
-# Managed by Box Toolbox (fuwuqi ipv6)
-net.ipv6.conf.all.disable_ipv6 = 1
-net.ipv6.conf.default.disable_ipv6 = 1
-net.ipv6.conf.lo.disable_ipv6 = 0
-EOF
-    if command -v sysctl >/dev/null 2>&1; then
-        sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
-        sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
-        sysctl -w net.ipv6.conf.lo.disable_ipv6=0 >/dev/null 2>&1 || true
-    else
-        printf '1' >/proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || true
-        printf '1' >/proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || true
-        printf '0' >/proc/sys/net/ipv6/conf/lo/disable_ipv6 2>/dev/null || true
-    fi
-    ipv6_gai_set_v4first || true
-    say_ok "已通过 sysctl 禁用系统非回环 IPv6（已持久化至 ${IPV6_SYSCTL_FILE}，保留 lo ::1）。"
-}
-
-manage_ipv6_egress() {
-    local sub="${1:-}" c=""
-
-    case "$sub" in
-        status)
-            show_ipv6_status
-            return 0
-            ;;
-        off|disable|block)
-            need_root
-            ipv6_egress_disable
-            return $?
-            ;;
-        on|enable|allow)
-            need_root
-            ipv6_egress_enable
-            return $?
-            ;;
-        v4first|prefer-v4)
-            need_root
-            ipv6_set_v4first_only
-            return $?
-            ;;
-        "")
-            ;;
-        *)
-            say_err "未知子参数：${sub}（可用：fuwuqi ipv6 [status|on|off|v4first]）"
-            return 1
-            ;;
-    esac
-
-    if [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
-        say_err "交互管理 IPv6 出口需要终端输入；命令行可直接执行：fuwuqi ipv6 status / on / off / v4first"
-        return 1
-    fi
-
-    need_root
-    while true; do
-        show_ipv6_status
-        echo ""
-        echo " 1. 禁止本机 IPv6 出口（推荐：安全拦截所有出站 IPv6，不踢 IPv6 SSH，保留 ::1，重启持久）"
-        echo " 2. 开启本机 IPv6 出口（移除所有拦截规则与 sysctl 禁用，恢复正常 IPv6 出站）"
-        echo " 3. 仅设置 IPv4 优先（保留 IPv6 出口可用，双栈域名优先走 IPv4）"
-        echo " 4. 彻底关闭系统 IPv6（sysctl 禁用网卡 IPv6，保留 lo）"
-        echo " 5. 刷新检测状态"
-        echo " 0. 返回"
-        read -rp "请选择 [0-5]: " c || return 0
-        c="$(printf '%s' "$c" | tr -d '[:space:]')"
-        case "$c" in
-            1) ipv6_egress_disable || true; pause || return 0 ;;
-            2) ipv6_egress_enable || true; pause || return 0 ;;
-            3) ipv6_set_v4first_only || true; pause || return 0 ;;
-            4) ipv6_sysctl_disable || true; pause || return 0 ;;
-            5) ;;
-            0|"") return 0 ;;
-            *) say_err "请输入 0~5 的数字" ;;
-        esac
-    done
-}
-
-# ==================== 7. 管理本机 IPv4 出口 ====================
+# --- IPv4 出口规则与持久化 ---
 IPV4_HELPER="/usr/local/sbin/fuwuqi-ipv4-egress.sh"
 IPV4_SERVICE="/etc/systemd/system/fuwuqi-ipv4-egress.service"
 IPV4_OPENRC_START="/etc/local.d/fuwuqi-ipv4-egress.start"
@@ -4941,37 +5131,39 @@ EOF
     printf '%s\n' "runtime-only"
 }
 
-show_ipv4_status() {
-    local v4_addrs="" default_routes="" fw="" gai="" v4_ip="" v6_ip="" persist="否"
+show_ip_egress_status() {
+    local v4_addrs="" v4_routes="" v6_addrs="" v6_routes=""
+    local sys_all="" sys_def="" fw4="" fw6="" gai="" v4_ip="" v6_ip=""
+    local p4="否" p6="否" summary=""
 
     echo ""
-    echo "========== 本机 IPv4 出口状态 =========="
+    echo "========== 本机 IPv4 / IPv6 出口状态 =========="
 
     if command -v ip >/dev/null 2>&1; then
-        v4_addrs="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $2": "$4}' | paste -sd ', ' - || true)"
-        default_routes="$(ip -4 route show default 2>/dev/null | head -n 2 | paste -sd '; ' - || true)"
+        v4_addrs="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $2": "$4}' | paste -sd ',' - | sed 's/,/, /g' || true)"
+        v4_routes="$(ip -4 route show default 2>/dev/null | head -n 2 | paste -sd ';' - | sed 's/;/; /g' || true)"
+        v6_addrs="$(ip -6 -o addr show scope global 2>/dev/null | awk '{print $2": "$4}' | paste -sd ',' - | sed 's/,/, /g' || true)"
+        v6_routes="$(ip -6 route show default 2>/dev/null | head -n 2 | paste -sd ';' - | sed 's/;/; /g' || true)"
     fi
-    echo "本机 IPv4 地址 ：${v4_addrs:-无}"
-    echo "IPv4 默认路由  ：${default_routes:-无}"
 
-    fw="$(ipv4_fw_status)"
-    if [ -f "$IPV4_SERVICE" ] || [ -f "$IPV4_OPENRC_START" ]; then
-        persist="是（开机自动生效）"
-    fi
-    case "$fw" in
-        nft)      printf '出口拦截规则   ：%b已禁止 IPv4 出口（nftables 独立表，持久化：%s）%b\n' "$C_YELLOW" "$persist" "$C_NC" ;;
-        iptables) printf '出口拦截规则   ：%b已禁止 IPv4 出口（iptables 独立链，持久化：%s）%b\n' "$C_YELLOW" "$persist" "$C_NC" ;;
-        *)        printf '出口拦截规则   ：%b未拦截（允许 IPv4 出站）%b\n' "$C_GREEN" "$C_NC" ;;
-    esac
-
+    fw4="$(ipv4_fw_status)"
+    fw6="$(ipv6_fw_status)"
     gai="$(ipv6_gai_status)"
-    case "$gai" in
-        managed-v4) echo "地址优先级     ：IPv4 优先（由工具箱写入 /etc/gai.conf）" ;;
-        manual-v4)  echo "地址优先级     ：IPv4 优先（系统原有 /etc/gai.conf 配置）" ;;
-        *)          echo "地址优先级     ：默认（双栈域名默认 IPv6 优先）" ;;
-    esac
+    sys_all="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo '?')"
+    sys_def="$(cat /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || echo '?')"
+    [ -f "$IPV4_SERVICE" ] || [ -f "$IPV4_OPENRC_START" ] && p4="是（开机自动生效）"
+    [ -f "$IPV6_SERVICE" ] || [ -f "$IPV6_OPENRC_START" ] && p6="是（开机自动生效）"
 
-    echo -n "IPv4 出口实测  ："
+    echo ""
+    echo "[IPv4 出口]"
+    echo "  本机地址     ：${v4_addrs:-无}"
+    echo "  默认路由     ：${v4_routes:-无}"
+    case "$fw4" in
+        nft)      printf '  拦截规则     ：%b已禁止 IPv4 出站（nftables，持久化：%s）%b\n' "$C_YELLOW" "$p4" "$C_NC" ;;
+        iptables) printf '  拦截规则     ：%b已禁止 IPv4 出站（iptables，持久化：%s）%b\n' "$C_YELLOW" "$p4" "$C_NC" ;;
+        *)        printf '  拦截规则     ：%b未拦截（允许 IPv4 出站）%b\n' "$C_GREEN" "$C_NC" ;;
+    esac
+    echo -n "  出口实测     ："
     v4_ip="$(ipv6_probe_ip 4 || true)"
     if [ -n "$v4_ip" ]; then
         printf '%b✓ 可通（出口 IPv4：%s）%b\n' "$C_GREEN" "$v4_ip" "$C_NC"
@@ -4979,29 +5171,255 @@ show_ipv4_status() {
         printf '%b✗ 已禁止或不可达%b\n' "$C_YELLOW" "$C_NC"
     fi
 
-    echo -n "IPv6 出口实测  ："
+    echo ""
+    echo "[IPv6 出口]"
+    echo "  公网地址     ：${v6_addrs:-无}"
+    echo "  默认路由     ：${v6_routes:-无}"
+    if [ "$sys_all" = "1" ] || [ "$sys_def" = "1" ]; then
+        printf '  内核开关     ：%b已禁用（all=%s, default=%s）%b\n' "$C_YELLOW" "$sys_all" "$sys_def" "$C_NC"
+    else
+        printf '  内核开关     ：%b已开启（all=%s, default=%s）%b\n' "$C_GREEN" "$sys_all" "$sys_def" "$C_NC"
+    fi
+    case "$fw6" in
+        nft)       printf '  拦截规则     ：%b已禁止 IPv6 出站（nftables，持久化：%s）%b\n' "$C_YELLOW" "$p6" "$C_NC" ;;
+        ip6tables) printf '  拦截规则     ：%b已禁止 IPv6 出站（ip6tables，持久化：%s）%b\n' "$C_YELLOW" "$p6" "$C_NC" ;;
+        *)         printf '  拦截规则     ：%b未拦截（允许 IPv6 出站）%b\n' "$C_GREEN" "$C_NC" ;;
+    esac
+    echo -n "  出口实测     ："
     v6_ip="$(ipv6_probe_ip 6 || true)"
     if [ -n "$v6_ip" ]; then
         printf '%b✓ 可通（出口 IPv6：%s）%b\n' "$C_GREEN" "$v6_ip" "$C_NC"
     else
-        printf '%b✗ 不可达%b\n' "$C_RED" "$C_NC"
+        printf '%b✗ 已禁止或不可达%b\n' "$C_YELLOW" "$C_NC"
     fi
-    echo "========================================"
+
+    echo ""
+    echo "[双栈优先级]"
+    case "$gai" in
+        managed-v4) echo "  地址优先级   ：IPv4 优先（由工具箱写入 /etc/gai.conf）" ;;
+        manual-v4)  echo "  地址优先级   ：IPv4 优先（系统原有 /etc/gai.conf 配置）" ;;
+        *)          echo "  地址优先级   ：默认（双栈域名默认 IPv6 优先）" ;;
+    esac
+
+    if [ "$fw4" != "none" ] && { [ "$fw6" != "none" ] || [ "$sys_all" = "1" ] || [ "$sys_def" = "1" ]; }; then
+        summary="${C_RED}⚠ IPv4 与 IPv6 均已禁止（本机无外网出口）${C_NC}"
+    elif [ "$fw6" != "none" ] || [ "$sys_all" = "1" ] || [ "$sys_def" = "1" ]; then
+        summary="${C_YELLOW}仅走 IPv4 出口（IPv6 出站已关闭）${C_NC}"
+    elif [ "$fw4" != "none" ]; then
+        summary="${C_YELLOW}仅走 IPv6 出口（IPv4 出站已关闭）${C_NC}"
+    elif [ "$gai" = "managed-v4" ] || [ "$gai" = "manual-v4" ]; then
+        summary="${C_GREEN}双栈可用（IPv4 优先，纯 IPv6 仍可直连）${C_NC}"
+    else
+        summary="${C_GREEN}双栈正常（IPv4 & IPv6 均放行，默认 IPv6 优先）${C_NC}"
+    fi
+    printf '  当前模式     ：%b\n' "$summary"
+    echo "==============================================="
+}
+
+ipv6_restore_sysctl_silent() {
+    local iface_file=""
+    if [ -f "$IPV6_SYSCTL_FILE" ]; then
+        rm -f "$IPV6_SYSCTL_FILE"
+    fi
+    if [ -w /proc/sys/net/ipv6/conf/all/disable_ipv6 ]; then
+        printf '0' >/proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || true
+    fi
+    if [ -w /proc/sys/net/ipv6/conf/default/disable_ipv6 ]; then
+        printf '0' >/proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || true
+    fi
+    for iface_file in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+        [ -w "$iface_file" ] || continue
+        printf '0' >"$iface_file" 2>/dev/null || true
+    done
+}
+
+ipv6_egress_enable() {
+    local quiet="${1:-0}" f="" other_disable="" v6_check=""
+
+    [ "$quiet" -eq 0 ] && say_info "正在开启并恢复本机 IPv6 出口…"
+    ipv6_fw_clear_all
+    ipv6_gai_clear_managed
+    ipv6_restore_sysctl_silent
+
+    [ "$quiet" -eq 1 ] && return 0
+
+    for f in /etc/sysctl.conf /etc/sysctl.d/*.conf; do
+        [ -f "$f" ] || continue
+        if grep -Eq '^[[:space:]]*net\.ipv6\.conf\.(all|default)\.disable_ipv6[[:space:]]*=[[:space:]]*1' "$f"; then
+            other_disable="${other_disable:+${other_disable}, }${f}"
+        fi
+    done
+
+    say_ok "已移除工具箱的全部 IPv6 出口拦截规则、sysctl 禁用与 IPv4 优先标记。"
+    if [ -n "$other_disable" ]; then
+        say_warn "注意：以下系统原有配置文件里仍写着 disable_ipv6 = 1，重启后可能再次关闭 IPv6：${other_disable}"
+    fi
+
+    v6_check="$(ipv6_probe_ip 6 || true)"
+    if [ -n "$v6_check" ]; then
+        say_ok "实测验证：IPv6 出口已恢复畅通（出口 IPv6：${v6_check}）。"
+    else
+        say_warn "当前尚未检测到公网 IPv6 出口（若此前用 sysctl 关闭过网卡 IPv6，可能需要几秒等待路由广播；若本机本身无 IPv6 路由属正常）。"
+    fi
+}
+
+ipv4_egress_enable() {
+    local quiet="${1:-0}" v4_check=""
+
+    [ "$quiet" -eq 0 ] && say_info "正在开启并恢复本机 IPv4 出口…"
+    ipv4_fw_clear_all
+    [ "$quiet" -eq 1 ] && return 0
+
+    say_ok "已移除工具箱的全部 IPv4 出口拦截规则与持久化服务。"
+    v4_check="$(ipv6_probe_ip 4 || true)"
+    if [ -n "$v4_check" ]; then
+        say_ok "实测验证：IPv4 出口已恢复畅通（出口 IPv4：${v4_check}）。"
+    else
+        say_warn "当前未检测到公网 IPv4 出口（若本机本身为纯 IPv6 机器属正常）。"
+    fi
+}
+
+ipv6_sysctl_disable() {
+    local ans_rc=0
+    if ipv6_ssh_is_v6; then
+        say_warn "检测到你当前正通过 IPv6 SSH 登录（${SSH_CONNECTION:-${SSH_CLIENT}}）！"
+        say_warn "使用 sysctl 关闭系统 IPv6 会立即断开当前 SSH 连接；建议改选第 1 项（防火墙安全拦截出口，不会断 SSH）。"
+        ask_yes "确认仍要通过 sysctl 彻底关闭系统 IPv6 吗？[y/N]: " 0
+        ans_rc=$?
+        if [ "$ans_rc" -ne 0 ]; then
+            say_info "已取消。"
+            return 1
+        fi
+    fi
+
+    mkdir -p /etc/sysctl.d || return 1
+    cat >"$IPV6_SYSCTL_FILE" <<'EOF'
+# Managed by Box Toolbox (fuwuqi ipv6)
+net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv6.conf.lo.disable_ipv6 = 0
+EOF
+    if command -v sysctl >/dev/null 2>&1; then
+        sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
+        sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
+        sysctl -w net.ipv6.conf.lo.disable_ipv6=0 >/dev/null 2>&1 || true
+    else
+        printf '1' >/proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || true
+        printf '1' >/proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || true
+        printf '0' >/proc/sys/net/ipv6/conf/lo/disable_ipv6 2>/dev/null || true
+    fi
+    ipv6_gai_set_v4first || true
+    say_ok "已通过 sysctl 禁用系统非回环 IPv6（已持久化至 ${IPV6_SYSCTL_FILE}，保留 lo ::1）。"
+}
+
+ipv6_egress_disable() {
+    local force="${1:-0}" interactive="${2:-0}"
+    local backend="" persist="" v6_check="" v4_check="" v4_fw="" v4_pre="" ans_rc=0
+
+    v4_fw="$(ipv4_fw_status 2>/dev/null || echo 'none')"
+    if [ "$v4_fw" != "none" ]; then
+        if [ "$interactive" -eq 1 ]; then
+            say_warn "检测到工具箱当前已禁止 IPv4 出口（${v4_fw}）。"
+            ask_yes "是否顺便自动开启 IPv4 出口，切换为【仅走 IPv4】？[Y/n]: " 1
+            ans_rc=$?
+            if [ "$ans_rc" -eq 0 ]; then
+                ipv4_egress_enable 1
+                say_ok "已先恢复 IPv4 出口放行。"
+            else
+                ask_yes "确认要同时禁止 IPv4 和 IPv6（本机将完全无外网出口）吗？[y/N]: " 0
+                ans_rc=$?
+                if [ "$ans_rc" -ne 0 ]; then
+                    say_info "已取消。"
+                    return 1
+                fi
+            fi
+        elif [ "$force" -ne 1 ]; then
+            say_err "当前已禁止 IPv4 出口（${v4_fw}），为防止断网已中止；如需切换为仅 IPv4 请执行 fuwuqi ip v4-only，或加 --force 强制执行。"
+            return 1
+        fi
+    fi
+
+    v4_pre="$(ipv6_probe_ip 4 || true)"
+    if [ "$force" -ne 1 ] && [ -z "$v4_pre" ]; then
+        say_warn "实测本机当前 IPv4 出口不可达！如果现在禁止 IPv6 出口，本机可能无法访问外网（已连上的 SSH 不会断）。"
+        if [ "$interactive" -eq 1 ]; then
+            ask_yes "确认仍要禁止本机 IPv6 出口吗？[y/N]: " 0
+            ans_rc=$?
+            if [ "$ans_rc" -ne 0 ]; then
+                say_info "已取消。"
+                return 1
+            fi
+        else
+            say_err "为防止纯 IPv6 机器断网已中止；如确认要强制禁止，请执行：fuwuqi ipv6 off --force"
+            return 1
+        fi
+    fi
+
+    say_info "正在禁止本机 IPv6 出口（保留 ::1 回环、保留已建立入站连接含 IPv6 SSH、保留网卡 NDP）…"
+    write_ipv6_egress_helper || { say_err "写入规则脚本失败：${IPV6_HELPER}"; return 1; }
+
+    backend="$("$IPV6_HELPER" apply 2>/dev/null || true)"
+    if [ -n "$backend" ]; then
+        persist="$(ipv6_install_persistence)"
+        ipv6_gai_set_v4first || say_warn "未能更新 /etc/gai.conf（防火墙出口拦截仍已生效）"
+        say_ok "已通过 ${backend} 禁止本机 IPv6 出口，并已设置 IPv4 优先（/etc/gai.conf）。"
+        case "$persist" in
+            systemd) echo "  - 开机持久化：已启用 systemd 服务（fuwuqi-ipv6-egress.service）" ;;
+            openrc)  echo "  - 开机持久化：已写入 OpenRC 启动脚本（${IPV6_OPENRC_START}）" ;;
+            *)       say_warn "当前环境无 systemd/OpenRC，本次规则重启后需重新执行。" ;;
+        esac
+        echo "  - 规则特点：主动拒绝新出站 IPv6（curl / apt / git / CLI 毫秒级回退 IPv4，不卡超时），不踢 IPv6 SSH，不丢网卡 IPv6 地址。"
+    else
+        say_warn "当前系统无法使用 nftables / ip6tables，尝试通过 sysctl 关闭非回环 IPv6…"
+        ipv6_sysctl_disable || return 1
+    fi
+
+    v6_check="$(ipv6_probe_ip 6 || true)"
+    v4_check="$(ipv6_probe_ip 4 || true)"
+    if [ -z "$v6_check" ]; then
+        say_ok "实测验证：IPv6 出口已阻断。"
+    else
+        say_warn "实测仍检测到 IPv6 出口（${v6_check}），可能经由本机代理环境变量转发，请检查 http_proxy/https_proxy。"
+    fi
+    if [ -n "$v4_check" ]; then
+        say_ok "实测验证：IPv4 出口正常（${v4_check}）。"
+    else
+        say_warn "实测 IPv4 出口不可达！若这是一台纯 IPv6 机器，请立即执行 fuwuqi ipv6 on 恢复。"
+    fi
 }
 
 ipv4_egress_disable() {
     local force="${1:-0}" interactive="${2:-0}"
-    local v6_fw="" v6_pre="" backend="" persist="" v4_check="" v6_check="" ans_rc=0
+    local v6_fw="" sys_all="" sys_def="" v6_pre="" backend="" persist="" v4_check="" v6_check="" ans_rc=0
 
     v6_fw="$(ipv6_fw_status)"
-    v6_pre="$(ipv6_probe_ip 6 || true)"
-    if [ "$force" -ne 1 ] && { [ "$v6_fw" != "none" ] || [ -z "$v6_pre" ]; }; then
-        if [ "$v6_fw" != "none" ]; then
-            say_warn "检测到本机 IPv6 出口当前已被工具箱禁止（${v6_fw}）！"
-            say_warn "如果现在再禁止 IPv4 出口，本机将完全没有外网出口（请先运行 fuwuqi ipv6 on 恢复 IPv6）。"
-        else
-            say_warn "实测本机当前 IPv6 出口不可达！如果现在禁止 IPv4 出口，本机将无法访问任何外网（已连上的 SSH 不会断）。"
+    sys_all="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo '0')"
+    sys_def="$(cat /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || echo '0')"
+    if [ "$v6_fw" != "none" ] || [ "$sys_all" = "1" ] || [ "$sys_def" = "1" ]; then
+        if [ "$interactive" -eq 1 ]; then
+            say_warn "检测到本机 IPv6 出口当前处于禁止状态。"
+            ask_yes "是否顺便自动开启 IPv6 出口，切换为【仅走 IPv6】？[Y/n]: " 1
+            ans_rc=$?
+            if [ "$ans_rc" -eq 0 ]; then
+                ipv6_egress_enable 1
+                say_ok "已先恢复 IPv6 出口放行。"
+            else
+                ask_yes "确认要同时禁止 IPv4 和 IPv6（本机将完全无外网出口）吗？[y/N]: " 0
+                ans_rc=$?
+                if [ "$ans_rc" -ne 0 ]; then
+                    say_info "已取消。"
+                    return 1
+                fi
+            fi
+        elif [ "$force" -ne 1 ]; then
+            say_err "当前已禁止 IPv6 出口，为防止断网已中止；如需切换为仅 IPv6 请执行 fuwuqi ip v6-only，或加 --force 强制执行。"
+            return 1
         fi
+    fi
+
+    v6_pre="$(ipv6_probe_ip 6 || true)"
+    if [ "$force" -ne 1 ] && [ -z "$v6_pre" ]; then
+        say_warn "实测本机当前 IPv6 出口不可达！如果现在禁止 IPv4 出口，本机将无法访问任何外网（已连上的 SSH 不会断）。"
         if [ "$interactive" -eq 1 ]; then
             ask_yes "确认仍要禁止本机 IPv4 出口吗？[y/N]: " 0
             ans_rc=$?
@@ -5026,7 +5444,6 @@ ipv4_egress_disable() {
     fi
 
     persist="$(ipv4_install_persistence)"
-    # 若此前工具箱写过 IPv4 优先，自动移除，让双栈域名直接优先走 IPv6
     ipv6_gai_clear_managed || true
 
     say_ok "已通过 ${backend} 禁止本机 IPv4 出口。"
@@ -5051,73 +5468,137 @@ ipv4_egress_disable() {
     fi
 }
 
-ipv4_egress_enable() {
-    local v4_check=""
-    say_info "正在开启并恢复本机 IPv4 出口…"
-    ipv4_fw_clear_all
-    say_ok "已移除工具箱的全部 IPv4 出口拦截规则与持久化服务。"
+ipv6_set_v4first_only() {
+    say_info "正在配置双栈 IPv4 优先（保留 IPv4 与 IPv6 出口均可用）…"
+    ipv4_egress_enable 1
+    ipv6_egress_enable 1
+    ipv6_gai_set_v4first || { say_err "写入 /etc/gai.conf 失败"; return 1; }
+    say_ok "已开启 IPv4 优先（/etc/gai.conf），同时保持 IPv4 与 IPv6 出口放行（纯 IPv6 目标仍可直连）。"
+}
+
+ip_egress_reset_all() {
+    local v4_check="" v6_check=""
+    say_info "正在一键恢复本机 IPv4 与 IPv6 出口（移除所有拦截规则、sysctl 禁用与优先级覆盖）…"
+    ipv4_egress_enable 1
+    ipv6_egress_enable 1
+    say_ok "已清除工具箱的全部 IPv4 / IPv6 出口限制。"
 
     v4_check="$(ipv6_probe_ip 4 || true)"
+    v6_check="$(ipv6_probe_ip 6 || true)"
     if [ -n "$v4_check" ]; then
-        say_ok "实测验证：IPv4 出口已恢复畅通（出口 IPv4：${v4_check}）。"
+        say_ok "实测验证：IPv4 出口正常（${v4_check}）。"
     else
-        say_warn "当前未检测到公网 IPv4 出口（若本机本身为纯 IPv6 机器属正常）。"
+        say_warn "当前未检测到公网 IPv4 出口（纯 IPv6 机器属正常）。"
+    fi
+    if [ -n "$v6_check" ]; then
+        say_ok "实测验证：IPv6 出口正常（${v6_check}）。"
+    else
+        say_warn "当前未检测到公网 IPv6 出口（纯 IPv4 机器属正常）。"
     fi
 }
 
-manage_ipv4_egress() {
+manage_ip_egress() {
     local sub="${1:-}" opt="${2:-}" force=0 c=""
     [ "$opt" = "--force" ] || [ "$opt" = "-f" ] && force=1
 
     case "$sub" in
         status)
-            show_ipv4_status
+            show_ip_egress_status
             return 0
             ;;
-        off|disable|block)
+        v4-only|ipv4-only)
             need_root
+            ipv4_egress_enable 1
+            ipv6_egress_disable "$force" 0
+            return $?
+            ;;
+        v6-only|ipv6-only)
+            need_root
+            ipv6_egress_enable 1
             ipv4_egress_disable "$force" 0
             return $?
             ;;
-        on|enable|allow)
+        v4first|prefer-v4)
             need_root
-            ipv4_egress_enable
+            ipv6_set_v4first_only
+            return $?
+            ;;
+        reset|all-on|restore)
+            need_root
+            ip_egress_reset_all
             return $?
             ;;
         "")
             ;;
         *)
-            say_err "未知子参数：${sub}（可用：fuwuqi ipv4 [status|on|off]）"
+            say_err "未知子参数：${sub}（可用：fuwuqi ip [status|v4-only|v6-only|v4first|reset]）"
             return 1
             ;;
     esac
 
     if [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
-        say_err "交互管理 IPv4 出口需要终端输入；命令行可直接执行：fuwuqi ipv4 status / on / off"
+        say_err "交互管理 IPv4 / IPv6 出口需要终端输入；命令行可执行：fuwuqi ip status / v4-only / v6-only / v4first / reset"
         return 1
     fi
 
     need_root
     while true; do
-        show_ipv4_status
+        show_ip_egress_status
         echo ""
-        echo " 1. 禁止本机 IPv4 出口（安全拦截所有出站 IPv4，保留 SSH / 回环 / DHCP / DNS / 隧道，重启持久）"
-        echo " 2. 开启本机 IPv4 出口（移除所有拦截规则，恢复正常 IPv4 出站）"
-        echo " 3. 刷新检测状态"
-        echo " 0. 返回"
-        read -rp "请选择 [0-3]: " c || return 0
+        echo " 1. 禁止 IPv6 出口（只走 IPv4，推荐：不踢 SSH，自动设为 IPv4 优先，重启持久）"
+        echo " 2. 开启 IPv6 出口（恢复 IPv6 出站，移除 IPv6 拦截与 sysctl 禁用）"
+        echo " 3. 禁止 IPv4 出口（只走 IPv6，不踢 SSH，保留 DNS / DHCP / 隧道，重启持久）"
+        echo " 4. 开启 IPv4 出口（恢复 IPv4 出站，移除 IPv4 拦截）"
+        echo " 5. 仅设 IPv4 优先（双栈都通，双栈域名优先走 IPv4）"
+        echo " 6. 一键全部恢复（同时放行 IPv4 与 IPv6，恢复默认优先级）"
+        echo " 7. 彻底关闭系统 IPv6（sysctl 禁用网卡 IPv6，保留 ::1）"
+        echo " 8. 刷新检测状态"
+        echo " 0. 返回主菜单"
+        read -rp "请选择 [0-8]: " c || return 0
         c="$(printf '%s' "$c" | tr -d '[:space:]')"
         case "$c" in
-            1) ipv4_egress_disable 0 1 || true; pause || return 0 ;;
-            2) ipv4_egress_enable || true; pause || return 0 ;;
-            3) ;;
+            1) ipv6_egress_disable 0 1 || true; pause || return 0 ;;
+            2) ipv6_egress_enable 0 || true; pause || return 0 ;;
+            3) ipv4_egress_disable 0 1 || true; pause || return 0 ;;
+            4) ipv4_egress_enable 0 || true; pause || return 0 ;;
+            5) ipv6_set_v4first_only || true; pause || return 0 ;;
+            6) ip_egress_reset_all || true; pause || return 0 ;;
+            7) ipv6_sysctl_disable || true; pause || return 0 ;;
+            8) ;;
             0|"") return 0 ;;
-            *) say_err "请输入 0~3 的数字" ;;
+            *) say_err "请输入 0~8 的数字" ;;
         esac
     done
 }
 
-# ==================== 8. 防止服务器 IP 送中 ====================
+# 向后兼容命令行入口：fuwuqi ipv6 [status|on|off|v4first]
+manage_ipv6_egress() {
+    local sub="${1:-}" opt="${2:-}" force=0
+    [ "$opt" = "--force" ] || [ "$opt" = "-f" ] && force=1
+    case "$sub" in
+        status)            show_ip_egress_status; return 0 ;;
+        off|disable|block) need_root; ipv6_egress_disable "$force" 0; return $? ;;
+        on|enable|allow)   need_root; ipv6_egress_enable 0; return $? ;;
+        v4first|prefer-v4) need_root; ipv6_set_v4first_only; return $? ;;
+        "")                manage_ip_egress; return $? ;;
+        *)                 say_err "未知子参数：${sub}（可用：fuwuqi ipv6 [status|on|off|v4first]）"; return 1 ;;
+    esac
+}
+
+# 向后兼容命令行入口：fuwuqi ipv4 [status|on|off]
+manage_ipv4_egress() {
+    local sub="${1:-}" opt="${2:-}" force=0
+    [ "$opt" = "--force" ] || [ "$opt" = "-f" ] && force=1
+    case "$sub" in
+        status)            show_ip_egress_status; return 0 ;;
+        off|disable|block) need_root; ipv4_egress_disable "$force" 0; return $? ;;
+        on|enable|allow)   need_root; ipv4_egress_enable 0; return $? ;;
+        "")                manage_ip_egress; return $? ;;
+        *)                 say_err "未知子参数：${sub}（可用：fuwuqi ipv4 [status|on|off]）"; return 1 ;;
+    esac
+}
+
+# ==================== 7. 防止服务器 IP 送中 ====================
 ANTILOC_HOSTS_FILE="${ANTILOC_HOSTS_FILE:-/etc/hosts}"
 ANTILOC_MODE_FILE="${ANTILOC_MODE_FILE:-/etc/fuwuqi-antiloc.mode}"
 ANTILOC_HELPER="/usr/local/sbin/fuwuqi-antiloc.sh"
@@ -5782,7 +6263,7 @@ manage_anti_loc() {
     done
 }
 
-# ==================== 9. 重装系统 / 恢复出厂状态 ====================
+# ==================== 8. 重装系统 / 恢复出厂状态 ====================
 REINSTALL_STATE_DIR="${REINSTALL_STATE_DIR:-/var/lib/fuwuqi}"
 REINSTALL_ENGINE="${REINSTALL_STATE_DIR}/reinstall.sh"
 REINSTALL_PENDING_FILE="${REINSTALL_STATE_DIR}/reinstall-pending"
@@ -7100,27 +7581,25 @@ show_menu() {
         echo " 2. 设置登录密码（只有密钥、没有密码时）"
         echo " 3. 配置反重力 CLI（始终批准 / 立即发送 / 实时额度栏）"
         echo " 4. 清理本机 CLI 聊天记录（Claude / 反重力 / Grok / Codex 等）"
-        echo " 5. 清理本机垃圾（缓存 / 卸载残留 / 无用代码仓库备份等）"
-        echo " 6. 管理本机 IPv6 出口（开启 / 禁止 IPv6 出站 / IPv4 优先）"
-        echo " 7. 管理本机 IPv4 出口（开启 / 禁止 IPv4 出站）"
-        echo " 8. 防止服务器 IP 送中（一键阻断谷歌定位上报域名）"
-        echo " 9. 重装系统 / 恢复出厂状态（一键真重装 / 容器原地软重置）"
+        echo " 5. 清理本机垃圾（一键安全清理 / 自选清理 / 硬盘占用排查）"
+        echo " 6. 管理本机 IPv4 / IPv6 出口（开启 / 禁止出站 / 优先级切换）"
+        echo " 7. 防止服务器 IP 送中（一键阻断谷歌定位上报域名）"
+        echo " 8. 重装系统 / 恢复出厂状态（一键真重装 / 容器原地软重置）"
         echo " 0. 退出"
         echo "=================================="
-        read -rp "请选择 [0-9]: " c || { say_info "输入已结束，退出菜单"; return 0; }
+        read -rp "请选择 [0-8]: " c || { say_info "输入已结束，退出菜单"; return 0; }
         c="$(printf '%s' "$c" | tr -d '[:space:]')"
         case "$c" in
             1) check_server; pause || return 0 ;;
             2) set_login_password || true; pause || return 0 ;;
             3) configure_agy_cli || true; pause || return 0 ;;
             4) clean_cli_chats || true; pause || return 0 ;;
-            5) clean_system_junk || true; pause || return 0 ;;
-            6) manage_ipv6_egress || true ;;
-            7) manage_ipv4_egress || true ;;
-            8) manage_anti_loc || true ;;
-            9) manage_reinstall_system || true ;;
+            5) clean_system_junk || true ;;
+            6) manage_ip_egress || true ;;
+            7) manage_anti_loc || true ;;
+            8) manage_reinstall_system || true ;;
             0) say_info "再见"; exit 0 ;;
-            *) say_err "请输入 0~9 的数字" ;;
+            *) say_err "请输入 0~8 的数字" ;;
         esac
     done
 }
@@ -7161,6 +7640,12 @@ main() {
             install_shortcut || true
             clean_system_junk "$@"
             ;;
+        ip|egress)
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
+            install_shortcut || true
+            manage_ip_egress "$@"
+            ;;
         ipv6)
             shift || true
             self_update_if_installed "auto" "$action" "$@"
@@ -7197,7 +7682,7 @@ main() {
             show_menu
             ;;
         *)
-            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / ipv6 / ipv4 / antiloc / reinstall / update）"
+            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / update）"
             exit 1
             ;;
     esac
