@@ -12,6 +12,7 @@
 #   6. 管理本机 IPv4 / IPv6 出口（开启 / 禁止出站 / 优先级切换 / 一键恢复）
 #   7. 防止服务器 IP 送中（一键阻断谷歌定位上报域名，支持开机自动保持）
 #   8. 重装系统 / 恢复出厂状态（一键网络真重装 / LXC 容器原地深度软重置）
+#   9. 格式化 U 盘 / 移动存储（彻底抹盘重建单分区，适配安卓电视盒子等）
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -7571,6 +7572,428 @@ manage_reinstall_system() {
     done
 }
 
+# ==================== 9. 格式化 U 盘 / 移动存储 ====================
+usb_root_disk_darwin() {
+    local root_whole=""
+    root_whole="$(diskutil info / 2>/dev/null | awk -F: '/Part of Whole/{gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}')"
+    printf '%s' "$root_whole"
+}
+
+usb_list_devices_darwin() {
+    local root_whole="" line="" dev="" info="" media="" proto="" size="" removable="" ro=""
+    local part_summary=""
+    root_whole="$(usb_root_disk_darwin)"
+    USB_DEVS=()
+    USB_DESCS=()
+    USB_PARTS=()
+
+    while IFS= read -r line; do
+        case "$line" in
+            /dev/disk*physical*)
+                dev="${line%% *}"
+                dev="${dev#/dev/}"
+                [ -n "$dev" ] || continue
+                [ "$dev" = "$root_whole" ] && continue
+                info="$(diskutil info "/dev/${dev}" 2>/dev/null)" || continue
+                printf '%s\n' "$info" | grep -q "Whole:.*Yes" || continue
+                media="$(printf '%s\n' "$info" | awk -F: '/Device \/ Media Name/{gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}')"
+                proto="$(printf '%s\n' "$info" | awk -F: '/Protocol/{gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}')"
+                size="$(printf '%s\n' "$info" | awk -F: '/Disk Size/{gsub(/^[ \t]+|[ \t]+$/, "", $2); sub(/ \(.*/, "", $2); print $2; exit}')"
+                removable="$(printf '%s\n' "$info" | awk -F: '/Removable Media/{gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}')"
+                ro="$(printf '%s\n' "$info" | awk -F: '/Media Read-Only/{gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}')"
+                [ -n "$media" ] || media="外部存储"
+                [ -n "$proto" ] || proto="External"
+                [ -n "$size" ] || size="未知大小"
+
+                part_summary="$(diskutil list "/dev/${dev}" 2>/dev/null | awk '
+                    /^[[:space:]]*[0-9]+:/ {
+                        sub(/^[[:space:]]*[0-9]+:[[:space:]]*/, "");
+                        gsub(/[[:space:]]{2,}/, " ");
+                        if (out != "") out = out " | ";
+                        out = out $0;
+                    }
+                    /free space/ {
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "");
+                        gsub(/[[:space:]]{2,}/, " ");
+                        if (out != "") out = out " | ";
+                        out = out $0;
+                    }
+                    END { print out }
+                ')"
+                [ -n "$part_summary" ] || part_summary="无分区信息"
+
+                USB_DEVS+=("$dev")
+                USB_DESCS+=("/dev/${dev}  |  ${size}  |  ${media} (${proto}${removable:+, ${removable}}${ro:+ | 只读: ${ro}})")
+                USB_PARTS+=("$part_summary")
+                ;;
+        esac
+    done < <(diskutil list external 2>/dev/null || true)
+}
+
+usb_list_devices_linux() {
+    local line="" NAME="" SIZE="" MODEL="" TRAN="" RM="" TYPE="" RO="" HOTPLUG=""
+    local mounts="" bad="" part_summary=""
+    USB_DEVS=()
+    USB_DESCS=()
+    USB_PARTS=()
+
+    command -v lsblk >/dev/null 2>&1 || return 1
+
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        NAME="" SIZE="" MODEL="" TRAN="" RM="" TYPE="" RO="" HOTPLUG=""
+        eval "$line" 2>/dev/null || continue
+        [ "${TYPE:-}" = "disk" ] || continue
+        if [ "${TRAN:-}" != "usb" ] && [ "${RM:-0}" != "1" ] && [ "${HOTPLUG:-0}" != "1" ]; then
+            continue
+        fi
+        # 严格排除包含系统关键挂载点的磁盘
+        bad=0
+        mounts="$(lsblk -ln -o MOUNTPOINT "/dev/${NAME}" 2>/dev/null || true)"
+        while IFS= read -r mp; do
+            case "$mp" in
+                /|/boot|/boot/*|/home|/usr|/var|/etc|"[SWAP]")
+                    bad=1
+                    break
+                    ;;
+            esac
+        done <<< "$mounts"
+        [ "$bad" -eq 0 ] || continue
+
+        [ -n "${MODEL:-}" ] || MODEL="外部存储"
+        [ -n "${TRAN:-}" ] || TRAN="USB"
+        part_summary="$(lsblk -ln -o NAME,FSTYPE,LABEL,SIZE,MOUNTPOINT "/dev/${NAME}" 2>/dev/null | tail -n +2 | awk '{
+            gsub(/[[:space:]]+/, " ");
+            if (out != "") out = out " | ";
+            out = out $0;
+        } END { print out }')"
+        [ -n "$part_summary" ] || part_summary="无分区或未格式化"
+
+        USB_DEVS+=("$NAME")
+        USB_DESCS+=("/dev/${NAME}  |  ${SIZE:-未知}  |  ${MODEL} (${TRAN}$([ "${RO:-0}" = "1" ] && echo ', 只读'))")
+        USB_PARTS+=("$part_summary")
+    done < <(lsblk -dn -P -o NAME,SIZE,MODEL,TRAN,RM,TYPE,RO,HOTPLUG 2>/dev/null || true)
+}
+
+usb_scan_devices() {
+    local os_name=""
+    os_name="$(uname -s 2>/dev/null || echo unknown)"
+    if [ "$os_name" = "Darwin" ]; then
+        usb_list_devices_darwin
+    else
+        usb_list_devices_linux
+    fi
+}
+
+usb_sanitize_label() {
+    local raw="${1:-}" fs="${2:-FAT32}" cleaned=""
+    cleaned="$(printf '%s' "$raw" | tr -cd 'A-Za-z0-9_-')"
+    if [ "$fs" = "FAT32" ]; then
+        cleaned="$(printf '%s' "$cleaned" | tr '[:lower:]' '[:upper:]' | cut -c1-11)"
+    else
+        cleaned="$(printf '%s' "$cleaned" | cut -c1-15)"
+    fi
+    [ -n "$cleaned" ] || cleaned="USB"
+    printf '%s' "$cleaned"
+}
+
+usb_linux_install_pkg() {
+    local pkg="${1:-}"
+    if command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg"
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y "$pkg"
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y "$pkg"
+    elif command -v apk >/dev/null 2>&1; then
+        apk add --no-cache "$pkg"
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -Sy --noconfirm "$pkg"
+    else
+        return 1
+    fi
+}
+
+usb_ensure_linux_tools() {
+    local fs="${1:-FAT32}" need_cmds=() cmd="" pkg=""
+    need_cmds=("lsblk")
+    if ! command -v sfdisk >/dev/null 2>&1 && ! command -v parted >/dev/null 2>&1; then
+        need_cmds+=("parted")
+    fi
+    case "$fs" in
+        FAT32) command -v mkfs.vfat >/dev/null 2>&1 || need_cmds+=("mkfs.vfat") ;;
+        exFAT) command -v mkfs.exfat >/dev/null 2>&1 || command -v mkexfatfs >/dev/null 2>&1 || need_cmds+=("mkfs.exfat") ;;
+        ext4)  command -v mkfs.ext4 >/dev/null 2>&1 || need_cmds+=("mkfs.ext4") ;;
+    esac
+
+    for cmd in "${need_cmds[@]}"; do
+        command -v "$cmd" >/dev/null 2>&1 && continue
+        case "$cmd" in
+            mkfs.vfat)  pkg="dosfstools" ;;
+            mkfs.exfat) pkg="exfatprogs" ;;
+            mkfs.ext4)  pkg="e2fsprogs" ;;
+            parted)     pkg="parted" ;;
+            *)          pkg="$cmd" ;;
+        esac
+        say_warn "缺少命令 ${cmd}，尝试安装 ${pkg} ..."
+        if ! usb_linux_install_pkg "$pkg"; then
+            if [ "$pkg" = "exfatprogs" ]; then
+                usb_linux_install_pkg "exfat-utils" || { say_err "安装 exfat 工具失败，请手动安装后再试"; return 1; }
+            else
+                say_err "自动安装 ${pkg} 失败，请手动安装后再试"
+                return 1
+            fi
+        fi
+    done
+    return 0
+}
+
+usb_format_darwin() {
+    local dev="$1" fs="$2" label="$3" disk_fs=""
+    case "$fs" in
+        FAT32) disk_fs="FAT32" ;;
+        exFAT) disk_fs="ExFAT" ;;
+        *) say_err "macOS 不支持直接格式化为 ${fs}"; return 1 ;;
+    esac
+    say_info "正在彻底抹盘并格式化 /dev/${dev}（${disk_fs} / MBR / 卷标: ${label}）..."
+    if diskutil eraseDisk "$disk_fs" "$label" MBRFormat "/dev/${dev}"; then
+        say_ok "格式化完成！"
+        diskutil list "/dev/${dev}" 2>/dev/null || true
+        if [ -d "/Volumes/${label}" ]; then
+            df -h "/Volumes/${label}" 2>/dev/null || true
+        fi
+        return 0
+    else
+        say_err "格式化失败，请检查 U 盘是否被占用或带有物理写保护开关"
+        return 1
+    fi
+}
+
+usb_format_linux() {
+    local dev="$1" fs="$2" label="$3" part="" p="" part_type="" scheme="dos" parted_fs=""
+    need_root
+    usb_ensure_linux_tools "$fs" || return 1
+
+    say_info "正在卸载 /dev/${dev} 上的已有分区..."
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        umount "/dev/${p}" 2>/dev/null || umount -l "/dev/${p}" 2>/dev/null || true
+    done < <(lsblk -ln -o NAME "/dev/${dev}" 2>/dev/null | tail -n +2)
+
+    if command -v wipefs >/dev/null 2>&1; then
+        wipefs -a "/dev/${dev}" >/dev/null 2>&1 || true
+    fi
+
+    case "$fs" in
+        FAT32) part_type="c"; parted_fs="fat32" ;;
+        exFAT) part_type="7"; parted_fs="ntfs" ;;
+        ext4)  part_type="83"; parted_fs="ext4" ;;
+    esac
+
+    say_info "正在重建 MBR 单分区表..."
+    if command -v sfdisk >/dev/null 2>&1; then
+        printf 'label: %s\n,,%s,\n' "$scheme" "$part_type" | sfdisk --wipe always --wipe-partitions always "/dev/${dev}" >/dev/null
+    elif command -v parted >/dev/null 2>&1; then
+        parted -s "/dev/${dev}" mklabel msdos mkpart primary "$parted_fs" 1MiB 100%
+    else
+        say_err "缺少 sfdisk 或 parted，无法重建分区表"
+        return 1
+    fi
+
+    command -v partprobe >/dev/null 2>&1 && partprobe "/dev/${dev}" 2>/dev/null || true
+    command -v udevadm >/dev/null 2>&1 && udevadm settle 2>/dev/null || true
+    sleep 1
+
+    part="$(lsblk -ln -o NAME "/dev/${dev}" 2>/dev/null | sed -n '2p')"
+    [ -n "$part" ] || {
+        case "$dev" in
+            *[0-9]) part="${dev}p1" ;;
+            *)      part="${dev}1" ;;
+        esac
+    }
+    if [ ! -b "/dev/${part}" ]; then
+        say_err "未找到新创建的分区节点 /dev/${part}"
+        return 1
+    fi
+
+    say_info "正在将 /dev/${part} 格式化为 ${fs}（卷标: ${label}）..."
+    case "$fs" in
+        FAT32)
+            mkfs.vfat -F 32 -n "$label" "/dev/${part}"
+            ;;
+        exFAT)
+            if command -v mkfs.exfat >/dev/null 2>&1; then
+                mkfs.exfat -n "$label" "/dev/${part}"
+            else
+                mkexfatfs -n "$label" "/dev/${part}"
+            fi
+            ;;
+        ext4)
+            mkfs.ext4 -F -L "$label" "/dev/${part}"
+            ;;
+    esac
+
+    say_ok "格式化完成！"
+    lsblk -o NAME,FSTYPE,LABEL,SIZE,MOUNTPOINT "/dev/${dev}" 2>/dev/null || true
+}
+
+usb_pick_device() {
+    local count="${#USB_DEVS[@]}" idx="" i=0
+    if [ "$count" -eq 0 ]; then
+        say_warn "未检测到外部 U 盘或移动存储，请插好后刷新。"
+        return 1
+    fi
+    if [ "$count" -eq 1 ]; then
+        printf '1'
+        return 0
+    fi
+    read -rp "请选择设备编号 [1-${count}，0 取消]: " idx || return 1
+    idx="$(printf '%s' "$idx" | tr -d '[:space:]')"
+    case "$idx" in
+        0|"") return 1 ;;
+    esac
+    if ! printf '%s' "$idx" | grep -qE '^[0-9]+$' || [ "$idx" -lt 1 ] || [ "$idx" -gt "$count" ]; then
+        say_err "请输入 1~${count} 的有效编号"
+        return 1
+    fi
+    printf '%s' "$idx"
+}
+
+usb_run_format_flow() {
+    local os_name="" idx="" dev="" desc="" fs_choice="" fs="" raw_label="" label="" confirm=""
+    os_name="$(uname -s 2>/dev/null || echo unknown)"
+    idx="$(usb_pick_device)" || return 0
+    dev="${USB_DEVS[$((idx - 1))]}"
+    desc="${USB_DESCS[$((idx - 1))]}"
+
+    echo ""
+    say_info "已选设备：${desc}"
+    echo ""
+    echo "请选择目标格式（会彻底抹盘并合并所有分区为单个完整分区）："
+    echo " 1. FAT32（MBR 分区表）—— 安卓电视盒子 / 车载 / 老电视兼容性最高 [推荐]"
+    echo "    · 优点：几乎 100% 设备都能直接识别"
+    echo "    · 注意：单个文件不能超过 4 GB"
+    echo " 2. exFAT（MBR 分区表）—— 适合存放超过 4 GB 的高清电影"
+    echo "    · 优点：支持大文件，Win / Mac / 较新安卓电视盒子（Android 6+）通用"
+    echo "    · 注意：部分老旧安卓电视盒子可能无法识别"
+    if [ "$os_name" != "Darwin" ]; then
+        echo " 3. ext4（MBR 分区表）—— Linux 服务器 / 树莓派专用"
+    fi
+    echo " 0. 取消返回"
+    if [ "$os_name" = "Darwin" ]; then
+        read -rp "请选择 [0-2，默认 1]: " fs_choice || return 0
+    else
+        read -rp "请选择 [0-3，默认 1]: " fs_choice || return 0
+    fi
+    fs_choice="$(printf '%s' "$fs_choice" | tr -d '[:space:]')"
+    case "$fs_choice" in
+        ""|1) fs="FAT32" ;;
+        2)    fs="exFAT" ;;
+        3)
+            if [ "$os_name" != "Darwin" ]; then
+                fs="ext4"
+            else
+                say_err "无效选择"
+                return 0
+            fi
+            ;;
+        0) return 0 ;;
+        *) say_err "无效选择"; return 0 ;;
+    esac
+
+    read -rp "请输入 U 盘卷标名（仅建议英文/数字，直接回车默认 USB）: " raw_label || return 0
+    label="$(usb_sanitize_label "$raw_label" "$fs")"
+
+    echo ""
+    say_warn "==================== 高危操作确认 ===================="
+    echo "  目标设备  : /dev/${dev}"
+    echo "  设备信息  : ${desc}"
+    echo "  分区方案  : MBR（主引导记录，兼容性最高）"
+    echo "  目标格式  : ${fs}"
+    echo "  卷标名称  : ${label}"
+    say_warn "  警告：将彻底清空该设备上所有数据与原有分区，且不可恢复！"
+    say_warn "======================================================"
+    read -rp "请输入设备标识「${dev}」确认格式化（直接回车或输入其他内容取消）: " confirm || return 0
+    confirm="$(printf '%s' "$confirm" | tr -d '[:space:]')"
+    if [ "$confirm" != "$dev" ]; then
+        say_info "输入不匹配，已取消格式化。"
+        return 0
+    fi
+
+    echo ""
+    if [ "$os_name" = "Darwin" ]; then
+        usb_format_darwin "$dev" "$fs" "$label"
+    else
+        usb_format_linux "$dev" "$fs" "$label"
+    fi
+    if [ "$fs" = "FAT32" ]; then
+        echo ""
+        say_info "提示：FAT32 单文件最大支持 4 GB；拷贝完成后，拔出前请先安全推出 U 盘。"
+    fi
+}
+
+usb_run_eject_flow() {
+    local os_name="" idx="" dev="" p=""
+    os_name="$(uname -s 2>/dev/null || echo unknown)"
+    idx="$(usb_pick_device)" || return 0
+    dev="${USB_DEVS[$((idx - 1))]}"
+
+    if [ "$os_name" = "Darwin" ]; then
+        if diskutil eject "/dev/${dev}"; then
+            say_ok "/dev/${dev} 已安全推出，现在可以拔出 U 盘"
+        else
+            say_err "推出失败，请确认没有程序正在占用该 U 盘"
+        fi
+    else
+        need_root
+        while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            umount "/dev/${p}" 2>/dev/null || true
+        done < <(lsblk -ln -o NAME "/dev/${dev}" 2>/dev/null | tail -n +2)
+        sync
+        if command -v eject >/dev/null 2>&1; then
+            eject "/dev/${dev}" 2>/dev/null || true
+        fi
+        say_ok "/dev/${dev} 已卸载同步，现在可以安全拔出"
+    fi
+}
+
+manage_usb_format() {
+    local c="" os_name="" i=0
+    os_name="$(uname -s 2>/dev/null || echo unknown)"
+    while true; do
+        usb_scan_devices || true
+        echo ""
+        echo "========== 格式化 U 盘 / 移动存储 =========="
+        echo " 当前系统：${os_name}   |   已屏蔽系统盘，仅显示外部可移动设备"
+        echo ""
+        if [ "${#USB_DEVS[@]}" -eq 0 ]; then
+            say_warn " 未检测到外部 U 盘或移动存储（如已插入请检查连接或按 3 刷新）"
+        else
+            echo " 检测到的外部设备："
+            for ((i = 0; i < ${#USB_DEVS[@]}; i++)); do
+                printf '  [%d] %s\n' "$((i + 1))" "${USB_DESCS[$i]}"
+                printf '      现有分区：%s\n' "${USB_PARTS[$i]}"
+            done
+        fi
+        echo "--------------------------------------------"
+        echo " 1. 彻底格式化 U 盘（合并所有分区，适配安卓电视盒子等）"
+        echo " 2. 安全推出 U 盘（拷贝完成后使用）"
+        echo " 3. 刷新设备列表"
+        echo " 0. 返回"
+        echo "============================================"
+        read -rp "请选择 [0-3]: " c || return 0
+        c="$(printf '%s' "$c" | tr -d '[:space:]')"
+        case "$c" in
+            1) usb_run_format_flow || true; pause || return 0 ;;
+            2) usb_run_eject_flow || true; pause || return 0 ;;
+            3) ;;
+            0|"") return 0 ;;
+            *) say_err "请输入 0~3 的数字" ;;
+        esac
+    done
+}
+
 # ==================== 主菜单 ====================
 show_menu() {
     local c=""
@@ -7585,9 +8008,10 @@ show_menu() {
         echo " 6. 管理本机 IPv4 / IPv6 出口（开启 / 禁止出站 / 优先级切换）"
         echo " 7. 防止服务器 IP 送中（一键阻断谷歌定位上报域名）"
         echo " 8. 重装系统 / 恢复出厂状态（一键真重装 / 容器原地软重置）"
+        echo " 9. 格式化 U 盘 / 移动存储（重建单分区 / 适配安卓电视盒子）"
         echo " 0. 退出"
         echo "=================================="
-        read -rp "请选择 [0-8]: " c || { say_info "输入已结束，退出菜单"; return 0; }
+        read -rp "请选择 [0-9]: " c || { say_info "输入已结束，退出菜单"; return 0; }
         c="$(printf '%s' "$c" | tr -d '[:space:]')"
         case "$c" in
             1) check_server; pause || return 0 ;;
@@ -7598,8 +8022,9 @@ show_menu() {
             6) manage_ip_egress || true ;;
             7) manage_anti_loc || true ;;
             8) manage_reinstall_system || true ;;
+            9) manage_usb_format || true ;;
             0) say_info "再见"; exit 0 ;;
-            *) say_err "请输入 0~8 的数字" ;;
+            *) say_err "请输入 0~9 的数字" ;;
         esac
     done
 }
@@ -7670,6 +8095,12 @@ main() {
             install_shortcut || true
             manage_reinstall_system "$@"
             ;;
+        usb|format-usb|disk)
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
+            install_shortcut || true
+            manage_usb_format "$@"
+            ;;
         ""|menu)
             self_update_if_installed "auto" "$@"
             if [ ! -t 0 ]; then
@@ -7682,7 +8113,7 @@ main() {
             show_menu
             ;;
         *)
-            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / update）"
+            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / usb / update）"
             exit 1
             ;;
     esac
