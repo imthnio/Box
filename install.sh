@@ -3,17 +3,16 @@
 #======================================================================
 # 服务器工具箱
 #----------------------------------------------------------------------
-# 在 Linux 服务器上打开一个中文菜单：
-#   1. 检测这台机器的配置、硬盘和网速
-#   2. 只有密钥、没有密码时，给系统账号设一个登录密码
-#   3. 配置反重力 CLI（始终批准 / 选模型与思考档 / 工作中立即发送 / 底部实时额度栏）
-#   4. 清理本机 CLI 聊天记录（扫描 Claude / 反重力 / Grok / Codex 等，交互选择清理）
-#   5. 清理本机垃圾（一键安全清理 / 自选清理 / 硬盘空间占用排查）
-#   6. 管理本机 IPv4 / IPv6 出口（开启 / 禁止出站 / 优先级切换 / 一键恢复）
-#   7. 防止服务器 IP 送中（一键阻断谷歌定位上报域名，支持开机自动保持）
-#   8. 重装系统 / 恢复出厂状态（一键网络真重装 / LXC 容器原地深度软重置）
-#   9. 格式化 U 盘 / 移动存储（彻底抹盘重建单分区，适配安卓电视盒子等）
-#  10. 清理 AI 客户端全部垃圾与缓存（自动检测反重力 / Codex / Claude 等，含聊天项目）
+# 在服务器上打开一个中文菜单：
+#   1. 检测配置
+#   2. 设置登录密码
+#   3. 配置反重力 CLI
+#   4. 清理 AI 垃圾与聊天
+#   5. 清理系统垃圾
+#   6. IPv4 / IPv6 出口管理
+#   7. 防止 IP 送中
+#   8. 重装系统 / 恢复出厂
+#   9. 格式化 U 盘
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -1368,31 +1367,35 @@ PY_UPDATE_SETTINGS
     return 0
 }
 
-# ==================== 4. 清理本机 CLI 聊天记录 ====================
-clean_cli_chats() {
-    local py_bin="" py_script="" rc=0 scan_only=0
+# ==================== 4. 清理 AI 客户端垃圾与聊天 ====================
+clean_ai_clients() {
+    local py_bin="" py_script="" rc=0 scan_only=0 auto_yes=0
     local arg=""
     for arg in "$@"; do
-        [ "$arg" = "--scan" ] && scan_only=1
+        case "$arg" in
+            --scan) scan_only=1 ;;
+            -y|--yes) auto_yes=1 ;;
+        esac
     done
 
-    if [ "$scan_only" -eq 0 ] && [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
-        say_err "清理 CLI 聊天记录需要交互选择要清理的项目，不能用管道运行。"
+    if [ "$scan_only" -eq 0 ] && [ "$auto_yes" -eq 0 ] && [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
+        say_err "清理 AI 客户端垃圾与缓存需要交互确认；如需非交互直接清理，请传入 --yes（或 --scan 仅扫描）。"
         return 1
     fi
 
     ensure_python3 || return 1
     py_bin="$(command -v python3)"
 
-    py_script="$(mktemp /tmp/fuwuqi_chat_clean.XXXXXX.py)" || {
+    py_script="$(mktemp /tmp/fuwuqi_ai_clean.XXXXXX.py)" || {
         say_err "创建临时脚本失败"
         return 1
     }
     ERR_FILE="$py_script"
 
-    cat >"$py_script" <<'PY_CLEAN_CLI_CHATS'
+    cat >"$py_script" <<'PY_CLEAN_AI_CLIENTS'
 #!/usr/bin/env python3
-"""Scan and selectively clean local AI CLI chat/session histories."""
+"""Detect installed AI clients (Antigravity / Codex / Claude / Cursor / Windsurf / etc.)
+and clean all their junk, caches, logs, crashes, and chat projects/conversations."""
 
 import glob
 import os
@@ -1495,11 +1498,10 @@ def get_running_proc_names() -> set:
                     parts = [p.decode("utf-8", "ignore") for p in raw.split(b"\x00") if p]
                     if not parts:
                         continue
-                    exe = os.path.basename(parts[0])
+                    exe = os.path.basename(parts[0]).lower()
                     if exe:
-                        names.add(exe.lower())
-                    # Node/Python wrapped CLIs (e.g. node /.../claude)
-                    if exe.lower() in ("node", "bun", "deno", "python", "python3", "uv", "npx") and len(parts) > 1:
+                        names.add(exe)
+                    if exe in ("node", "bun", "deno", "python", "python3", "uv", "npx") and len(parts) > 1:
                         for arg in parts[1:4]:
                             if arg.startswith("-"):
                                 continue
@@ -1512,7 +1514,6 @@ def get_running_proc_names() -> set:
             pass
         return names
 
-    # Fallback for macOS / non-procfs
     try:
         out = subprocess.check_output(
             ["ps", "-eo", "pid,comm,args"], stderr=subprocess.DEVNULL, text=True, timeout=3
@@ -1529,6 +1530,9 @@ def get_running_proc_names() -> set:
                 for t in toks[:3]:
                     if not t.startswith("-"):
                         names.add(os.path.basename(t).lower())
+                # Detect macOS .app bundle names in full command path
+                for m in re.finditer(r"/([^/]+)\.app/", cols[2]):
+                    names.add(m.group(1).lower())
     except Exception:
         pass
     return names
@@ -1545,6 +1549,8 @@ def discover_target_homes(custom_home: str = ""):
     seen = set()
 
     def add_home(user: str, path: Path):
+        if user in ("Shared", "Guest"):
+            return
         try:
             real = str(path.resolve())
         except OSError:
@@ -1583,21 +1589,157 @@ def discover_target_homes(custom_home: str = ""):
     return homes
 
 
-# Known AI CLI specifications.
-# Target action types:
-#   ("dir_contents", rel)           -> remove all children inside dir (keep dir)
-#   ("file", rel)                   -> remove exact file or symlink
-#   ("glob", rel_pattern)           -> remove matched files/dirs
-#   ("glob_dir_contents", pattern)  -> remove children of each matched dir
-#   ("json_reset_list", rel)        -> reset non-empty json file to "[]\n"
-#   ("symlink_in", rel, prefix_rel) -> remove symlink if target starts with prefix_rel
-KNOWN_CLIS = [
+def _electron_cache_targets(base_rel: str):
+    return [
+        ("dir_contents", f"{base_rel}/Cache"),
+        ("dir_contents", f"{base_rel}/Code Cache"),
+        ("dir_contents", f"{base_rel}/GPUCache"),
+        ("dir_contents", f"{base_rel}/DawnGraphiteCache"),
+        ("dir_contents", f"{base_rel}/DawnWebGPUCache"),
+        ("dir_contents", f"{base_rel}/Service Worker/CacheStorage"),
+        ("dir_contents", f"{base_rel}/Service Worker/ScriptCache"),
+        ("dir_contents", f"{base_rel}/Crashpad"),
+        ("dir_contents", f"{base_rel}/logs"),
+        ("dir_contents", f"{base_rel}/blob_storage"),
+        ("dir_contents", f"{base_rel}/WebStorage"),
+    ]
+
+
+def _vscode_ide_cache_targets(base_rel: str):
+    return _electron_cache_targets(base_rel) + [
+        ("dir_contents", f"{base_rel}/CachedData"),
+        ("dir_contents", f"{base_rel}/CachedExtensionVSIXs"),
+        ("dir_contents", f"{base_rel}/CachedProfilesData"),
+        ("dir_contents", f"{base_rel}/Backups"),
+    ]
+
+
+def _vscode_ide_chat_targets(base_rel: str):
+    return [
+        ("dir_contents", f"{base_rel}/User/workspaceStorage"),
+        ("dir_contents", f"{base_rel}/User/History"),
+    ]
+
+
+AI_CLIENTS = [
+    {
+        "id": "antigravity",
+        "name": "反重力 (Antigravity 客户端 + CLI)",
+        "detect_apps": ["/Applications/Antigravity.app", "Applications/Antigravity.app"],
+        "detect_dirs": [
+            "Library/Application Support/Antigravity",
+            "Library/Application Support/antigravity",
+            ".config/Antigravity",
+            ".gemini/antigravity",
+            ".gemini/antigravity-cli",
+        ],
+        "detect_bins": ["agy", "antigravity"],
+        "procs": {"antigravity", "agy", "antigravity helper"},
+        "chat_targets": (
+            _vscode_ide_chat_targets("Library/Application Support/Antigravity")
+            + _vscode_ide_chat_targets(".config/Antigravity")
+            + [
+                # Antigravity Desktop / IDE data
+                ("dir_contents", ".gemini/antigravity/conversations"),
+                ("dir_contents", ".gemini/antigravity/brain"),
+                ("dir_contents", ".gemini/antigravity/annotations"),
+                ("dir_contents", ".gemini/antigravity/implicit"),
+                ("dir_contents", ".gemini/antigravity/browser_recordings"),
+                ("dir_contents", ".gemini/antigravity/code_tracker"),
+                ("dir_contents", ".gemini/antigravity/context_state"),
+                ("dir_contents", ".gemini/antigravity/knowledge"),
+                ("dir_contents", ".gemini/antigravity/scratch"),
+                ("file", ".gemini/antigravity/history.jsonl"),
+                ("glob", ".gemini/antigravity/conversation_summaries.db*"),
+                ("file", ".gemini/antigravity/jetbox_summaries_proto.pb"),
+                # Antigravity CLI data
+                ("dir_contents", ".gemini/antigravity-cli/conversations"),
+                ("dir_contents", ".gemini/antigravity-cli/brain"),
+                ("dir_contents", ".gemini/antigravity-cli/annotations"),
+                ("dir_contents", ".gemini/antigravity-cli/implicit"),
+                ("file", ".gemini/antigravity-cli/history.jsonl"),
+                ("glob", ".gemini/antigravity-cli/conversation_summaries.db*"),
+                ("file", ".gemini/antigravity-cli/jetbox_summaries_proto.pb"),
+            ]
+        ),
+        "cache_targets": (
+            _vscode_ide_cache_targets("Library/Application Support/Antigravity")
+            + _vscode_ide_cache_targets(".config/Antigravity")
+            + [
+                ("glob", "Library/Caches/com.google.antigravity*"),
+                ("glob", "Library/Caches/Antigravity*"),
+                ("dir_contents", "Library/Logs/Antigravity"),
+                ("glob", "Library/Saved Application State/com.google.antigravity*.savedState"),
+                ("dir_contents", ".cache/Antigravity"),
+                ("dir_contents", ".cache/antigravity"),
+                ("dir_contents", ".gemini/antigravity/log"),
+                ("dir_contents", ".gemini/antigravity/logs"),
+                ("dir_contents", ".gemini/antigravity/crashes"),
+                ("dir_contents", ".gemini/antigravity/cache"),
+                ("dir_contents", ".gemini/antigravity/tmp"),
+                ("dir_contents", ".gemini/antigravity-cli/log"),
+                ("symlink_in", ".gemini/antigravity-cli/cli.log", "log/"),
+                ("dir_contents", ".gemini/antigravity-cli/crashes"),
+                ("dir_contents", ".gemini/antigravity-cli/cache"),
+                ("dir_contents", ".gemini/antigravity-cli/presence"),
+                ("dir_contents", ".gemini/antigravity-cli/persistent_terminals"),
+                ("dir_contents", ".gemini/antigravity-cli/updater"),
+            ]
+        ),
+        "preserve": "保留登录凭据 / settings.json / 额度状态栏 / MCP 配置 / 内置与自定义技能",
+    },
+    {
+        "id": "codex",
+        "name": "Codex (OpenAI 客户端 + CLI)",
+        "detect_apps": ["/Applications/Codex.app", "Applications/Codex.app"],
+        "detect_dirs": [
+            "Library/Application Support/Codex",
+            ".config/Codex",
+            ".codex",
+        ],
+        "detect_bins": ["codex"],
+        "procs": {"codex", "codex helper"},
+        "chat_targets": [
+            ("dir_contents", ".codex/sessions"),
+            ("dir_contents", ".codex/archived_sessions"),
+            ("dir_contents", ".codex/conversations"),
+            ("file", ".codex/history.jsonl"),
+            ("dir_contents", ".codex/worktrees"),
+        ],
+        "cache_targets": (
+            _electron_cache_targets("Library/Application Support/Codex")
+            + _electron_cache_targets(".config/Codex")
+            + [
+                ("dir_contents", "Library/Application Support/Codex/Session Storage"),
+                ("dir_contents", ".config/Codex/Session Storage"),
+                ("glob", "Library/Caches/com.openai.codex*"),
+                ("glob", "Library/Caches/Codex*"),
+                ("dir_contents", "Library/Logs/Codex"),
+                ("glob", "Library/Saved Application State/com.openai.codex*.savedState"),
+                ("dir_contents", ".cache/Codex"),
+                ("dir_contents", ".cache/codex"),
+                ("dir_contents", ".codex/shell_snapshots"),
+                ("dir_contents", ".codex/log"),
+                ("dir_contents", ".codex/logs"),
+                ("dir_contents", ".codex/tmp"),
+                ("dir_contents", ".codex/cache"),
+                ("dir_contents", ".codex/crashes"),
+            ]
+        ),
+        "preserve": "保留 auth.json / config.toml / AGENTS.md / skills / 登录状态",
+    },
     {
         "id": "claude",
-        "name": "Claude Code (claude)",
-        "base_dirs": [".claude"],
-        "procs": {"claude"},
-        "targets": [
+        "name": "Claude (桌面客户端 + Claude Code CLI)",
+        "detect_apps": ["/Applications/Claude.app", "Applications/Claude.app"],
+        "detect_dirs": [
+            "Library/Application Support/Claude",
+            ".config/Claude",
+            ".claude",
+        ],
+        "detect_bins": ["claude"],
+        "procs": {"claude", "claude helper"},
+        "chat_targets": [
             ("dir_contents", ".claude/projects"),
             ("file", ".claude/history.jsonl"),
             ("dir_contents", ".claude/sessions"),
@@ -1605,750 +1747,769 @@ KNOWN_CLIS = [
             ("dir_contents", ".claude/tasks"),
             ("dir_contents", ".claude/file-history"),
             ("dir_contents", ".claude/session-env"),
-            ("dir_contents", ".claude/shell-snapshots"),
-            ("dir_contents", ".claude/paste-cache"),
-            ("dir_contents", ".claude/debug"),
             ("dir_contents", ".claude/transcripts"),
             ("dir_contents", ".claude/session-memory"),
+            ("dir_contents", "Library/Application Support/Claude/local-agent-mode-sessions"),
+            ("dir_contents", "Library/Application Support/Claude/claude-code-sessions"),
+            ("dir_contents", ".config/Claude/local-agent-mode-sessions"),
+            ("dir_contents", ".config/Claude/claude-code-sessions"),
         ],
-        "session_globs": [".claude/projects/*/*.jsonl", ".claude/sessions/*"],
-        "preserve": "保留 settings.json / 登录凭据 / CLAUDE.md / plugins / skills / hooks",
+        "cache_targets": (
+            _electron_cache_targets("Library/Application Support/Claude")
+            + _electron_cache_targets(".config/Claude")
+            + [
+                ("glob", "Library/Caches/com.anthropic.claudefordesktop*"),
+                ("glob", "Library/Caches/Claude*"),
+                ("dir_contents", "Library/Logs/Claude"),
+                ("glob", "Library/Saved Application State/com.anthropic.claudefordesktop*.savedState"),
+                ("dir_contents", ".cache/Claude"),
+                ("dir_contents", ".cache/claude"),
+                ("dir_contents", ".cache/claude-cli-nodejs"),
+                ("dir_contents", ".claude/shell-snapshots"),
+                ("dir_contents", ".claude/paste-cache"),
+                ("dir_contents", ".claude/debug"),
+                ("dir_contents", ".claude/cache"),
+                ("dir_contents", ".claude/logs"),
+                ("dir_contents", ".claude/statsig"),
+                ("dir_contents", ".claude/telemetry"),
+                ("dir_contents", ".claude/downloads"),
+                ("dir_contents", ".claude/ide"),
+            ]
+        ),
+        "preserve": "保留 claude_desktop_config.json / settings.json / 登录凭据 / CLAUDE.md / plugins / skills / hooks",
     },
     {
-        "id": "antigravity",
-        "name": "反重力 CLI (Antigravity / agy)",
-        "base_dirs": [".gemini/antigravity-cli"],
-        "procs": {"agy", "antigravity"},
-        "targets": [
-            ("dir_contents", ".gemini/antigravity-cli/conversations"),
-            ("dir_contents", ".gemini/antigravity-cli/brain"),
-            ("dir_contents", ".gemini/antigravity-cli/annotations"),
-            ("file", ".gemini/antigravity-cli/history.jsonl"),
-            ("file", ".gemini/antigravity-cli/conversation_summaries.db"),
-            ("file", ".gemini/antigravity-cli/conversation_summaries.db-wal"),
-            ("file", ".gemini/antigravity-cli/conversation_summaries.db-shm"),
-            ("file", ".gemini/antigravity-cli/jetbox_summaries_proto.pb"),
-            ("dir_contents", ".gemini/antigravity-cli/implicit"),
-            ("dir_contents", ".gemini/antigravity-cli/log"),
-            ("symlink_in", ".gemini/antigravity-cli/cli.log", "log/"),
-            ("dir_contents", ".gemini/antigravity-cli/crashes"),
-            ("file", ".gemini/antigravity-cli/cache/conversation_metadata.json"),
-            ("file", ".gemini/antigravity-cli/cache/last_conversations.json"),
+        "id": "cursor",
+        "name": "Cursor (桌面 IDE + CLI)",
+        "detect_apps": ["/Applications/Cursor.app", "Applications/Cursor.app"],
+        "detect_dirs": [
+            "Library/Application Support/Cursor",
+            ".config/Cursor",
+            ".cursor",
         ],
-        "session_globs": [".gemini/antigravity-cli/conversations/*.db", ".gemini/antigravity-cli/conversations/*.pb"],
-        "preserve": "保留 OAuth 登录令牌 / settings.json / 额度状态栏 / builtin 技能",
+        "detect_bins": ["cursor", "cursor-agent"],
+        "procs": {"cursor", "cursor helper", "cursor-agent"},
+        "chat_targets": (
+            _vscode_ide_chat_targets("Library/Application Support/Cursor")
+            + _vscode_ide_chat_targets(".config/Cursor")
+            + [
+                ("dir_contents", ".cursor/chats"),
+                ("dir_contents", ".cursor/agent-transcripts"),
+                ("glob_dir_contents", ".cursor/projects/*/agent-transcripts"),
+                ("glob", ".cursor/cli-history*"),
+            ]
+        ),
+        "cache_targets": (
+            _vscode_ide_cache_targets("Library/Application Support/Cursor")
+            + _vscode_ide_cache_targets(".config/Cursor")
+            + [
+                ("glob", "Library/Caches/com.todesktop.230313mzl4w4u92*"),
+                ("glob", "Library/Caches/Cursor*"),
+                ("dir_contents", "Library/Logs/Cursor"),
+                ("glob", "Library/Saved Application State/com.todesktop.230313mzl4w4u92*.savedState"),
+                ("dir_contents", ".cache/Cursor"),
+                ("dir_contents", ".cache/cursor"),
+                ("dir_contents", ".cursor/logs"),
+                ("dir_contents", ".cursor/cache"),
+            ]
+        ),
+        "preserve": "保留 settings.json / globalStorage 登录状态 / mcp.json / 已装扩展",
+    },
+    {
+        "id": "windsurf",
+        "name": "Windsurf (桌面 IDE)",
+        "detect_apps": ["/Applications/Windsurf.app", "Applications/Windsurf.app"],
+        "detect_dirs": [
+            "Library/Application Support/Windsurf",
+            ".config/Windsurf",
+            ".codeium/windsurf",
+        ],
+        "detect_bins": ["windsurf"],
+        "procs": {"windsurf", "windsurf helper"},
+        "chat_targets": (
+            _vscode_ide_chat_targets("Library/Application Support/Windsurf")
+            + _vscode_ide_chat_targets(".config/Windsurf")
+            + [
+                ("dir_contents", ".codeium/windsurf/cascade"),
+                ("dir_contents", ".codeium/windsurf/implicit"),
+                ("dir_contents", ".codeium/windsurf/code_tracker"),
+            ]
+        ),
+        "cache_targets": (
+            _vscode_ide_cache_targets("Library/Application Support/Windsurf")
+            + _vscode_ide_cache_targets(".config/Windsurf")
+            + [
+                ("glob", "Library/Caches/com.exafunction.windsurf*"),
+                ("glob", "Library/Caches/Windsurf*"),
+                ("dir_contents", "Library/Logs/Windsurf"),
+                ("glob", "Library/Saved Application State/com.exafunction.windsurf*.savedState"),
+                ("dir_contents", ".cache/Windsurf"),
+                ("dir_contents", ".codeium/windsurf/logs"),
+                ("dir_contents", ".codeium/windsurf/cache"),
+            ]
+        ),
+        "preserve": "保留 settings.json / globalStorage 登录状态 / mcp_config.json / 已装扩展",
+    },
+    {
+        "id": "chatgpt",
+        "name": "ChatGPT 桌面客户端",
+        "detect_apps": ["/Applications/ChatGPT.app", "Applications/ChatGPT.app"],
+        "detect_dirs": [
+            "Library/Application Support/com.openai.chat",
+            "Library/Caches/com.openai.chat",
+        ],
+        "detect_bins": [],
+        "procs": {"chatgpt"},
+        "chat_targets": [],
+        "cache_targets": [
+            ("glob", "Library/Caches/com.openai.chat*"),
+            ("glob", "Library/Logs/com.openai.chat*"),
+            ("glob", "Library/Application Support/com.openai.chat/Cache*"),
+            ("glob", "Library/Saved Application State/com.openai.chat*.savedState"),
+        ],
+        "preserve": "保留账号登录与偏好设置",
     },
     {
         "id": "grok",
-        "name": "Grok CLI (grok)",
-        "base_dirs": [".grok"],
+        "name": "Grok CLI / 客户端",
+        "detect_apps": [],
+        "detect_dirs": [".grok"],
+        "detect_bins": ["grok"],
         "procs": {"grok"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".grok/sessions"),
             ("dir_contents", ".grok/process-records"),
-            ("dir_contents", ".grok/memtrace"),
-            ("dir_contents", ".grok/logs"),
             ("file", ".grok/history.jsonl"),
             ("glob", ".grok/chat_history*"),
             ("json_reset_list", ".grok/active_sessions.json"),
         ],
-        "session_globs": [".grok/sessions/*/*"],
+        "cache_targets": [
+            ("dir_contents", ".grok/memtrace"),
+            ("dir_contents", ".grok/logs"),
+            ("dir_contents", ".grok/cache"),
+        ],
         "preserve": "保留 auth.json / config.toml / bin / installed-plugins",
     },
     {
-        "id": "codex",
-        "name": "Codex CLI (OpenAI / codex)",
-        "base_dirs": [".codex"],
-        "procs": {"codex"},
-        "targets": [
-            ("dir_contents", ".codex/sessions"),
-            ("dir_contents", ".codex/archived_sessions"),
-            ("file", ".codex/history.jsonl"),
-            ("dir_contents", ".codex/shell_snapshots"),
-            ("dir_contents", ".codex/log"),
-            ("dir_contents", ".codex/conversations"),
-        ],
-        "session_globs": [".codex/sessions/*/*/*/*.jsonl", ".codex/sessions/*.jsonl", ".codex/archived_sessions/*"],
-        "preserve": "保留 auth.json / config.toml / AGENTS.md / skills",
-    },
-    {
         "id": "gemini",
-        "name": "Gemini CLI (gemini)",
-        "base_dirs": [".gemini"],
+        "name": "Gemini CLI",
+        "detect_apps": [],
+        "detect_dirs": [".gemini/tmp", ".gemini/chats", ".gemini/history"],
+        "detect_bins": ["gemini"],
         "procs": {"gemini"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".gemini/tmp"),
             ("dir_contents", ".gemini/history"),
             ("dir_contents", ".gemini/chats"),
             ("file", ".gemini/history.jsonl"),
         ],
-        "session_globs": [".gemini/tmp/*/chats/*.json", ".gemini/chats/*"],
+        "cache_targets": [
+            ("dir_contents", ".cache/gemini-cli"),
+        ],
         "preserve": "保留 oauth_creds.json / settings.json / GEMINI.md / 反重力目录",
     },
     {
-        "id": "qwen",
-        "name": "Qwen Code (qwen)",
-        "base_dirs": [".qwen"],
-        "procs": {"qwen"},
-        "targets": [
-            ("dir_contents", ".qwen/tmp"),
-            ("dir_contents", ".qwen/projects"),
-            ("dir_contents", ".qwen/history"),
-            ("file", ".qwen/history.jsonl"),
-            ("dir_contents", ".qwen/chats"),
-            ("dir_contents", ".qwen/debug"),
+        "id": "trae",
+        "name": "Trae (桌面 IDE)",
+        "detect_apps": ["/Applications/Trae.app", "Applications/Trae.app"],
+        "detect_dirs": [
+            "Library/Application Support/Trae",
+            ".config/Trae",
         ],
-        "session_globs": [".qwen/tmp/*/chats/*.json", ".qwen/projects/*/*.jsonl"],
-        "preserve": "保留 oauth_creds.json / settings.json / QWEN.md",
+        "detect_bins": ["trae"],
+        "procs": {"trae", "trae helper"},
+        "chat_targets": (
+            _vscode_ide_chat_targets("Library/Application Support/Trae")
+            + _vscode_ide_chat_targets(".config/Trae")
+        ),
+        "cache_targets": (
+            _vscode_ide_cache_targets("Library/Application Support/Trae")
+            + _vscode_ide_cache_targets(".config/Trae")
+            + [
+                ("glob", "Library/Caches/com.trae*"),
+                ("glob", "Library/Caches/Trae*"),
+                ("dir_contents", "Library/Logs/Trae"),
+                ("dir_contents", ".cache/Trae"),
+            ]
+        ),
+        "preserve": "保留 settings.json / globalStorage 登录状态 / 已装扩展",
+    },
+    {
+        "id": "kiro",
+        "name": "Kiro (桌面 IDE + CLI)",
+        "detect_apps": ["/Applications/Kiro.app", "Applications/Kiro.app"],
+        "detect_dirs": [
+            "Library/Application Support/Kiro",
+            ".config/Kiro",
+            ".kiro",
+        ],
+        "detect_bins": ["kiro", "kiro-cli"],
+        "procs": {"kiro", "kiro-cli", "kiro helper"},
+        "chat_targets": (
+            _vscode_ide_chat_targets("Library/Application Support/Kiro")
+            + _vscode_ide_chat_targets(".config/Kiro")
+            + [
+                ("dir_contents", ".kiro/sessions"),
+                ("glob", ".kiro/history*"),
+            ]
+        ),
+        "cache_targets": (
+            _vscode_ide_cache_targets("Library/Application Support/Kiro")
+            + _vscode_ide_cache_targets(".config/Kiro")
+            + [
+                ("glob", "Library/Caches/dev.kiro*"),
+                ("glob", "Library/Caches/Kiro*"),
+                ("dir_contents", "Library/Logs/Kiro"),
+                ("dir_contents", ".cache/Kiro"),
+                ("dir_contents", ".kiro/logs"),
+                ("dir_contents", ".kiro/cache"),
+            ]
+        ),
+        "preserve": "保留 settings / 登录凭据 / 已装扩展",
     },
     {
         "id": "opencode",
-        "name": "OpenCode (opencode)",
-        "base_dirs": [".local/share/opencode", ".opencode"],
+        "name": "OpenCode (客户端 + CLI)",
+        "detect_apps": ["/Applications/OpenCode.app", "Applications/OpenCode.app"],
+        "detect_dirs": [".local/share/opencode", ".opencode"],
+        "detect_bins": ["opencode"],
         "procs": {"opencode"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".local/share/opencode/storage/session"),
             ("dir_contents", ".local/share/opencode/storage/message"),
             ("dir_contents", ".local/share/opencode/storage/part"),
             ("dir_contents", ".local/share/opencode/storage/session_diff"),
             ("dir_contents", ".local/share/opencode/storage/todo"),
-            ("file", ".local/share/opencode/opencode.db"),
-            ("file", ".local/share/opencode/opencode.db-wal"),
-            ("file", ".local/share/opencode/opencode.db-shm"),
-            ("dir_contents", ".local/share/opencode/log"),
-            ("dir_contents", ".local/share/opencode/snapshot"),
+            ("glob", ".local/share/opencode/opencode.db*"),
             ("file", ".local/state/opencode/prompt-history.jsonl"),
             ("dir_contents", ".opencode/sessions"),
             ("glob", ".opencode/history*"),
         ],
-        "session_globs": [".local/share/opencode/storage/session/*/*", ".local/share/opencode/opencode.db"],
+        "cache_targets": [
+            ("dir_contents", ".local/share/opencode/log"),
+            ("dir_contents", ".local/share/opencode/snapshot"),
+            ("dir_contents", ".cache/opencode"),
+            ("dir_contents", ".opencode/cache"),
+        ],
         "preserve": "保留 auth.json 与 ~/.config/opencode 配置",
     },
     {
-        "id": "cursor",
-        "name": "Cursor CLI / Agent (cursor-agent)",
-        "base_dirs": [".cursor"],
-        "procs": {"cursor-agent", "agent"},
-        "targets": [
-            ("dir_contents", ".cursor/chats"),
-            ("dir_contents", ".cursor/agent-transcripts"),
-            ("glob_dir_contents", ".cursor/projects/*/agent-transcripts"),
-            ("glob", ".cursor/cli-history*"),
+        "id": "qwen",
+        "name": "Qwen Code (qwen)",
+        "detect_apps": [],
+        "detect_dirs": [".qwen"],
+        "detect_bins": ["qwen"],
+        "procs": {"qwen"},
+        "chat_targets": [
+            ("dir_contents", ".qwen/tmp"),
+            ("dir_contents", ".qwen/projects"),
+            ("dir_contents", ".qwen/history"),
+            ("file", ".qwen/history.jsonl"),
+            ("dir_contents", ".qwen/chats"),
         ],
-        "session_globs": [".cursor/chats/*", ".cursor/agent-transcripts/*"],
-        "preserve": "保留 cli-config.json / mcp.json / extensions",
+        "cache_targets": [
+            ("dir_contents", ".qwen/debug"),
+            ("dir_contents", ".qwen/cache"),
+        ],
+        "preserve": "保留 oauth_creds.json / settings.json / QWEN.md",
     },
     {
         "id": "aider",
         "name": "Aider (aider)",
-        "base_dirs": [],
+        "detect_apps": [],
+        "detect_dirs": [],
+        "detect_bins": ["aider"],
         "procs": {"aider"},
-        "targets": [
+        "chat_targets": [
             ("file", ".aider.chat.history.md"),
             ("file", ".aider.input.history"),
             ("file", ".aider.llm.history"),
         ],
-        "aider_workspace_scan": True,
-        "session_globs": [],
+        "cache_targets": [
+            ("dir_contents", ".aider.tags.cache.v3"),
+            ("dir_contents", ".aider.tags.cache.v4"),
+        ],
         "preserve": "保留 .aider.conf.yml / .aider.model.settings.yml / API Key",
     },
     {
         "id": "kimi",
         "name": "Kimi CLI (kimi)",
-        "base_dirs": [".kimi"],
+        "detect_apps": [],
+        "detect_dirs": [".kimi"],
+        "detect_bins": ["kimi"],
         "procs": {"kimi"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".kimi/sessions"),
             ("glob", ".kimi/history*"),
-            ("dir_contents", ".kimi/logs"),
         ],
-        "session_globs": [".kimi/sessions/*"],
+        "cache_targets": [
+            ("dir_contents", ".kimi/logs"),
+            ("dir_contents", ".kimi/cache"),
+        ],
         "preserve": "保留 config.toml / 登录凭据",
     },
     {
         "id": "copilot",
-        "name": "GitHub Copilot CLI (copilot)",
-        "base_dirs": [".copilot"],
+        "name": "GitHub Copilot CLI",
+        "detect_apps": [],
+        "detect_dirs": [".copilot"],
+        "detect_bins": ["copilot"],
         "procs": {"copilot"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".copilot/session-state"),
             ("glob", ".copilot/history*"),
-            ("dir_contents", ".copilot/logs"),
         ],
-        "session_globs": [".copilot/session-state/*"],
+        "cache_targets": [
+            ("dir_contents", ".copilot/logs"),
+            ("dir_contents", ".copilot/cache"),
+        ],
         "preserve": "保留 config.json / mcp-config.json",
     },
     {
         "id": "goose",
         "name": "Goose CLI (goose)",
-        "base_dirs": [".local/share/goose"],
+        "detect_apps": [],
+        "detect_dirs": [".local/share/goose"],
+        "detect_bins": ["goose"],
         "procs": {"goose"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".local/share/goose/sessions"),
+        ],
+        "cache_targets": [
             ("dir_contents", ".local/share/goose/logs"),
         ],
-        "session_globs": [".local/share/goose/sessions/*"],
         "preserve": "保留 ~/.config/goose 配置",
     },
     {
         "id": "amp",
         "name": "Amp CLI (amp)",
-        "base_dirs": [".local/share/amp", ".amp"],
+        "detect_apps": [],
+        "detect_dirs": [".local/share/amp", ".amp"],
+        "detect_bins": ["amp"],
         "procs": {"amp"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".local/share/amp/threads"),
             ("dir_contents", ".local/share/amp/file-changes"),
             ("glob", ".local/share/amp/history*"),
             ("dir_contents", ".amp/threads"),
             ("dir_contents", ".amp/sessions"),
         ],
-        "session_globs": [".local/share/amp/threads/*"],
+        "cache_targets": [
+            ("dir_contents", ".local/share/amp/logs"),
+            ("dir_contents", ".amp/logs"),
+        ],
         "preserve": "保留 secrets.json / settings.json",
     },
     {
         "id": "droid",
-        "name": "Factory Droid CLI (droid)",
-        "base_dirs": [".factory"],
+        "name": "Factory Droid CLI",
+        "detect_apps": [],
+        "detect_dirs": [".factory"],
+        "detect_bins": ["droid"],
         "procs": {"droid"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".factory/sessions"),
             ("glob", ".factory/history*"),
+        ],
+        "cache_targets": [
             ("dir_contents", ".factory/logs"),
         ],
-        "session_globs": [".factory/sessions/*"],
         "preserve": "保留 settings.json / 登录信息",
     },
     {
         "id": "cline",
         "name": "Cline CLI (cline)",
-        "base_dirs": [".cline"],
+        "detect_apps": [],
+        "detect_dirs": [".cline"],
+        "detect_bins": ["cline"],
         "procs": {"cline"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".cline/data/tasks"),
             ("dir_contents", ".cline/sessions"),
             ("glob", ".cline/history*"),
         ],
-        "session_globs": [".cline/data/tasks/*", ".cline/sessions/*"],
+        "cache_targets": [
+            ("dir_contents", ".cline/logs"),
+            ("dir_contents", ".cline/cache"),
+        ],
         "preserve": "保留全局配置与凭据",
     },
     {
         "id": "continue",
         "name": "Continue CLI (cn)",
-        "base_dirs": [".continue"],
+        "detect_apps": [],
+        "detect_dirs": [".continue"],
+        "detect_bins": ["cn"],
         "procs": {"cn"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".continue/sessions"),
         ],
-        "session_globs": [".continue/sessions/*"],
+        "cache_targets": [
+            ("dir_contents", ".continue/index"),
+            ("dir_contents", ".continue/logs"),
+        ],
         "preserve": "保留 config.yaml / config.json",
     },
     {
         "id": "pi",
         "name": "Pi CLI (pi)",
-        "base_dirs": [".pi"],
+        "detect_apps": [],
+        "detect_dirs": [".pi"],
+        "detect_bins": ["pi"],
         "procs": {"pi"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".pi/agent/sessions"),
             ("dir_contents", ".pi/sessions"),
         ],
-        "session_globs": [".pi/agent/sessions/*", ".pi/sessions/*"],
+        "cache_targets": [],
         "preserve": "保留 agent/auth.json 与 settings.json",
     },
     {
         "id": "openclaw",
-        "name": "OpenClaw / Clawdbot (openclaw)",
-        "base_dirs": [".openclaw"],
+        "name": "OpenClaw / Clawdbot",
+        "detect_apps": [],
+        "detect_dirs": [".openclaw"],
+        "detect_bins": ["openclaw", "clawdbot"],
         "procs": {"openclaw", "clawdbot"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".openclaw/sessions"),
             ("glob_dir_contents", ".openclaw/agents/*/sessions"),
         ],
-        "session_globs": [".openclaw/sessions/*", ".openclaw/agents/*/sessions/*"],
+        "cache_targets": [
+            ("dir_contents", ".openclaw/logs"),
+            ("dir_contents", ".openclaw/cache"),
+        ],
         "preserve": "保留配置文件与凭据",
     },
     {
         "id": "aichat",
         "name": "AIChat (aichat)",
-        "base_dirs": [".config/aichat"],
+        "detect_apps": [],
+        "detect_dirs": [".config/aichat"],
+        "detect_bins": ["aichat"],
         "procs": {"aichat"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".config/aichat/sessions"),
             ("file", ".config/aichat/messages.md"),
         ],
-        "session_globs": [".config/aichat/sessions/*"],
+        "cache_targets": [],
         "preserve": "保留 config.yaml / roles",
     },
     {
         "id": "sgpt",
         "name": "Shell-GPT (sgpt)",
-        "base_dirs": [".config/shell_gpt"],
+        "detect_apps": [],
+        "detect_dirs": [".config/shell_gpt"],
+        "detect_bins": ["sgpt"],
         "procs": {"sgpt"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".config/shell_gpt/chat_cache"),
         ],
-        "session_globs": [".config/shell_gpt/chat_cache/*"],
+        "cache_targets": [],
         "preserve": "保留 .sgptrc 配置与 API Key",
     },
     {
         "id": "llm",
         "name": "LLM CLI (llm)",
-        "base_dirs": [".config/io.datasette.llm"],
+        "detect_apps": [],
+        "detect_dirs": [".config/io.datasette.llm"],
+        "detect_bins": ["llm"],
         "procs": {"llm"},
-        "targets": [
-            ("file", ".config/io.datasette.llm/logs.db"),
-            ("file", ".config/io.datasette.llm/logs.db-wal"),
-            ("file", ".config/io.datasette.llm/logs.db-shm"),
+        "chat_targets": [
+            ("glob", ".config/io.datasette.llm/logs.db*"),
         ],
-        "session_globs": [".config/io.datasette.llm/logs.db"],
+        "cache_targets": [],
         "preserve": "保留 keys.json / templates / plugins",
     },
     {
         "id": "mods",
         "name": "Mods CLI (mods)",
-        "base_dirs": [".local/share/mods"],
+        "detect_apps": [],
+        "detect_dirs": [".local/share/mods"],
+        "detect_bins": ["mods"],
         "procs": {"mods"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".local/share/mods/conversations"),
         ],
-        "session_globs": [".local/share/mods/conversations/*"],
+        "cache_targets": [],
         "preserve": "保留 ~/.config/mods 配置",
     },
     {
         "id": "augment",
         "name": "Augment CLI (auggie)",
-        "base_dirs": [".augment"],
+        "detect_apps": [],
+        "detect_dirs": [".augment"],
+        "detect_bins": ["auggie"],
         "procs": {"auggie"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".augment/sessions"),
             ("glob", ".augment/history*"),
+        ],
+        "cache_targets": [
             ("dir_contents", ".augment/logs"),
         ],
-        "session_globs": [".augment/sessions/*"],
         "preserve": "保留 settings.json / 登录信息",
-    },
-    {
-        "id": "kiro",
-        "name": "Kiro CLI (kiro)",
-        "base_dirs": [".kiro"],
-        "procs": {"kiro", "kiro-cli"},
-        "targets": [
-            ("dir_contents", ".kiro/sessions"),
-            ("glob", ".kiro/history*"),
-            ("dir_contents", ".kiro/logs"),
-        ],
-        "session_globs": [".kiro/sessions/*"],
-        "preserve": "保留 settings / 登录信息",
     },
     {
         "id": "amazonq",
         "name": "Amazon Q CLI (q)",
-        "base_dirs": [".local/share/amazon-q"],
+        "detect_apps": [],
+        "detect_dirs": [".local/share/amazon-q"],
+        "detect_bins": ["q"],
         "procs": {"q", "qterm"},
-        "targets": [
+        "chat_targets": [
             ("glob", ".local/share/amazon-q/history*"),
             ("dir_contents", ".local/share/amazon-q/conversations"),
+        ],
+        "cache_targets": [
             ("dir_contents", ".local/share/amazon-q/logs"),
         ],
-        "session_globs": [".local/share/amazon-q/conversations/*"],
         "preserve": "保留账号登录与配置",
     },
     {
         "id": "vibe",
-        "name": "Mistral Vibe CLI (vibe)",
-        "base_dirs": [".vibe"],
+        "name": "Mistral Vibe CLI",
+        "detect_apps": [],
+        "detect_dirs": [".vibe"],
+        "detect_bins": ["vibe"],
         "procs": {"vibe"},
-        "targets": [
+        "chat_targets": [
             ("dir_contents", ".vibe/logs/session"),
             ("dir_contents", ".vibe/sessions"),
             ("glob", ".vibe/history*"),
         ],
-        "session_globs": [".vibe/logs/session/*", ".vibe/sessions/*"],
+        "cache_targets": [],
         "preserve": "保留 config.toml / .env",
     },
 ]
 
-AUTO_DISCOVER_SKIP = {
-    ".ssh", ".gnupg", ".cache", ".local", ".config", ".npm", ".yarn", ".pnpm-store",
-    ".cargo", ".rustup", ".nvm", ".pyenv", ".rbenv", ".go", ".m2", ".gradle",
-    ".docker", ".kube", ".aws", ".azure", ".gcloud", ".vim", ".nvim", ".tmux",
-    ".mozilla", ".chrome", ".chromium", ".vscode", ".vscode-server", ".jetbrains",
-    ".oh-my-zsh", ".zinit", ".bash", ".fish", ".pki", ".dbus", ".gvfs", ".snap",
-    ".bun", ".deno", ".composer", ".gem", ".bundle", ".conda", ".miniconda3",
-    ".anaconda3", ".ipython", ".jupyter", ".matplotlib", ".keras", ".torch",
-    ".huggingface", ".ollama", ".mysql", ".psql", ".redis", ".mongodb",
-    "fish", "git", "gh", "htop", "procps", "pulse", "systemd", "dbus", "dconf",
-    "gtk-2.0", "gtk-3.0", "gtk-4.0", "fontconfig", "pip", "uv", "pnpm", "yarn",
-    "Trash", "applications", "icons", "fonts", "mime", "keyrings", "gvfs-metadata",
-    "nano", "less", "mc", "Code", "google-chrome", "chromium", "BraveSoftware",
-    "obsidian", "Slack", "discord", "TelegramDesktop", "antigravity", "antigravity-cli",
-    "go", "virtualenv", "node-gyp", "playwright", "puppeteer", "heroku", "vercel",
-    "netlify", "wrangler", "supabase", "firebase", "terraform", "ansible", "helm",
-    "minikube", "vagrant", "VirtualBox", "nvim", "vim", "tmux", "zsh", "bash",
-    "tmux-resurrect", "ranger", "mc", "btop", "lazygit", "bat", "ripgrep",
-}
 
-AI_CONFIG_MARKERS = {
-    "config.toml", "config.json", "config.yaml", "config.yml",
-    "settings.json", "auth.json", "credentials.json", ".credentials.json",
-    "models_cache.json", "history.jsonl", "mcp.json", "keys.json",
-}
-
-
-def scan_aider_project_files(home: Path):
-    found = []
-    skip_dirs = {
-        ".git", "node_modules", ".cache", ".local", ".config", ".venv", "venv",
-        ".cargo", ".rustup", ".npm", ".nvm", ".pyenv", ".conda", "snap", "go",
-        ".gemini", ".claude", ".grok", ".codex",
-    }
-    target_names = {".aider.chat.history.md", ".aider.input.history", ".aider.llm.history"}
-    stack = [(home, 0)]
-    while stack:
-        cur, depth = stack.pop()
-        if depth > 3:
-            continue
-        try:
-            with os.scandir(cur) as it:
-                for entry in it:
-                    name = entry.name
-                    if depth == 0 and name in target_names:
-                        continue  # Already covered by home-level targets
-                    if name in target_names and not entry.is_dir(follow_symlinks=False):
-                        found.append(Path(entry.path))
-                    elif entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
-                        if name in skip_dirs or (depth > 0 and name.startswith(".")):
-                            continue
-                        if depth < 3:
-                            stack.append((Path(entry.path), depth + 1))
-        except OSError:
-            pass
-    return found
-
-
-def resolve_spec_actions(home: Path, spec: dict):
-    """Return list of concrete action dicts: {op, path, size, files, display_rel}."""
+def _resolve_targets(home: Path, specs, category: str, seen_paths: set):
     actions = []
-    seen_paths = set()
-
-    def add_action(op: str, path: Path, size: int, files: int):
-        rp = str(path)
-        if rp in seen_paths or (size == 0 and files == 0):
-            return
-        seen_paths.add(rp)
-        try:
-            rel = str(path.relative_to(home))
-        except ValueError:
-            rel = str(path)
-        actions.append({
-            "op": op,
-            "path": path,
-            "size": size,
-            "files": files,
-            "rel": rel,
-        })
-
-    for tgt in spec.get("targets", []):
-        op = tgt[0]
+    for spec in specs:
+        op = spec[0]
+        rel = spec[1]
         if op == "dir_contents":
-            p = home / tgt[1]
+            p = home / rel
+            key = f"dc:{p}"
+            if key in seen_paths:
+                continue
             if p.is_dir() and not p.is_symlink():
-                sz, cnt = path_size_and_files(p)
-                if cnt > 0:
-                    add_action("dir_contents", p, sz, cnt)
+                try:
+                    entries = list(os.scandir(p))
+                except OSError:
+                    entries = []
+                if entries:
+                    sz, cnt = path_size_and_files(p)
+                    seen_paths.add(key)
+                    actions.append({
+                        "op": "dir_contents",
+                        "path": p,
+                        "rel": rel,
+                        "category": category,
+                        "size": sz,
+                        "files": cnt,
+                    })
         elif op == "file":
-            p = home / tgt[1]
-            if p.exists() or p.is_symlink():
+            p = home / rel
+            key = f"rm:{p}"
+            if key in seen_paths:
+                continue
+            if p.is_symlink() or p.exists():
                 sz, cnt = path_size_and_files(p)
-                add_action("file", p, sz, cnt)
+                seen_paths.add(key)
+                actions.append({
+                    "op": "file",
+                    "path": p,
+                    "rel": rel,
+                    "category": category,
+                    "size": sz,
+                    "files": cnt,
+                })
         elif op == "glob":
-            for m in sorted(glob.glob(str(home / tgt[1]))):
-                p = Path(m)
-                if p.exists() or p.is_symlink():
+            pattern = str(home / rel)
+            for match in sorted(glob.glob(pattern)):
+                p = Path(match)
+                key = f"rm:{p}"
+                if key in seen_paths:
+                    continue
+                if p.is_symlink() or p.exists():
                     sz, cnt = path_size_and_files(p)
-                    if cnt > 0:
-                        add_action("remove", p, sz, cnt)
+                    if cnt > 0 or p.is_symlink():
+                        try:
+                            mrel = str(p.relative_to(home))
+                        except ValueError:
+                            mrel = str(p)
+                        seen_paths.add(key)
+                        actions.append({
+                            "op": "remove",
+                            "path": p,
+                            "rel": mrel,
+                            "category": category,
+                            "size": sz,
+                            "files": cnt,
+                        })
         elif op == "glob_dir_contents":
-            for m in sorted(glob.glob(str(home / tgt[1]))):
-                p = Path(m)
+            pattern = str(home / rel)
+            for match in sorted(glob.glob(pattern)):
+                p = Path(match)
+                key = f"dc:{p}"
+                if key in seen_paths:
+                    continue
                 if p.is_dir() and not p.is_symlink():
-                    sz, cnt = path_size_and_files(p)
-                    if cnt > 0:
-                        add_action("dir_contents", p, sz, cnt)
+                    try:
+                        entries = list(os.scandir(p))
+                    except OSError:
+                        entries = []
+                    if entries:
+                        sz, cnt = path_size_and_files(p)
+                        try:
+                            mrel = str(p.relative_to(home))
+                        except ValueError:
+                            mrel = str(p)
+                        seen_paths.add(key)
+                        actions.append({
+                            "op": "dir_contents",
+                            "path": p,
+                            "rel": mrel,
+                            "category": category,
+                            "size": sz,
+                            "files": cnt,
+                        })
         elif op == "json_reset_list":
-            p = home / tgt[1]
+            p = home / rel
+            key = f"jr:{p}"
+            if key in seen_paths:
+                continue
             if p.is_file() and not p.is_symlink():
                 try:
-                    raw = p.read_text(encoding="utf-8", errors="ignore").strip()
-                    if raw and raw not in ("[]", "{}"):
-                        sz = os.lstat(p).st_size
-                        add_action("json_reset_list", p, sz, 1)
+                    content = p.read_text(encoding="utf-8", errors="ignore").strip()
                 except OSError:
-                    pass
+                    content = ""
+                if content and content != "[]":
+                    sz, _ = path_size_and_files(p)
+                    seen_paths.add(key)
+                    actions.append({
+                        "op": "json_reset_list",
+                        "path": p,
+                        "rel": rel,
+                        "category": category,
+                        "size": max(0, sz - 3),
+                        "files": 1,
+                    })
         elif op == "symlink_in":
-            p = home / tgt[1]
-            prefix = tgt[2]
+            prefix_rel = spec[2]
+            p = home / rel
+            key = f"rm:{p}"
+            if key in seen_paths:
+                continue
             if p.is_symlink():
                 try:
-                    target_str = os.readlink(p)
-                    if target_str.startswith(prefix) or f"/{prefix}" in target_str:
-                        add_action("file", p, 0, 1)
+                    target = os.readlink(p)
                 except OSError:
-                    pass
-
-    if spec.get("aider_workspace_scan"):
-        for fp in scan_aider_project_files(home):
-            sz, cnt = path_size_and_files(fp)
-            if cnt > 0:
-                add_action("file", fp, sz, cnt)
-
-    # Also check /tmp/chat_cache for Shell-GPT if owned by this user
-    if spec["id"] == "sgpt":
-        tmp_cache = Path("/tmp/chat_cache")
-        if tmp_cache.is_dir() and not tmp_cache.is_symlink():
-            try:
-                home_uid = os.lstat(home).st_uid
-                if os.lstat(tmp_cache).st_uid == home_uid:
-                    sz, cnt = path_size_and_files(tmp_cache)
-                    if cnt > 0:
-                        add_action("dir_contents", tmp_cache, sz, cnt)
-            except OSError:
-                pass
-
+                    target = ""
+                if target.startswith(prefix_rel):
+                    seen_paths.add(key)
+                    actions.append({
+                        "op": "file",
+                        "path": p,
+                        "rel": rel,
+                        "category": category,
+                        "size": 0,
+                        "files": 1,
+                    })
     return actions
 
 
-def count_sessions(home: Path, spec: dict) -> int:
-    seen = set()
-    for pat in spec.get("session_globs", []):
-        for m in glob.glob(str(home / pat)):
-            p = Path(m)
-            if p.name.endswith(("-wal", "-shm")):
-                continue
-            seen.add(m)
-    return len(seen)
+def _is_client_installed(spec: dict, home: Path, check_global: bool) -> bool:
+    for rel in spec.get("detect_dirs", []):
+        if (home / rel).exists():
+            return True
+    for app in spec.get("detect_apps", []):
+        p = Path(app) if app.startswith("/") else (home / app)
+        if p.exists():
+            if not app.startswith("/") or check_global:
+                return True
+    if check_global:
+        for b in spec.get("detect_bins", []):
+            if shutil.which(b):
+                return True
+    return False
 
 
-def auto_discover_unknown_clis(home: Path, known_roots: set):
-    discovered = []
-    scan_bases = [
-        (home, True),
-        (home / ".config", False),
-        (home / ".local" / "share", False),
-    ]
-    for base, only_dot in scan_bases:
-        if not base.is_dir() or base.is_symlink():
-            continue
-        try:
-            entries = list(os.scandir(base))
-        except OSError:
-            continue
-        for entry in entries:
-            if not entry.is_dir(follow_symlinks=False) or entry.is_symlink():
-                continue
-            name = entry.name
-            if only_dot and not name.startswith("."):
-                continue
-            if name in AUTO_DISCOVER_SKIP:
-                continue
-            cand = Path(entry.path)
-            try:
-                real = str(cand.resolve())
-            except OSError:
-                continue
-            if real in known_roots:
-                continue
-            # Also skip if it's an ancestor of a known root (e.g. .gemini)
-            if any(kr.startswith(real + os.sep) for kr in known_roots):
-                continue
-
-            try:
-                child_names = {c.name for c in os.scandir(cand)}
-            except OSError:
-                continue
-
-            has_ai_marker = bool(child_names & AI_CONFIG_MARKERS)
-            actions = []
-            for cname in sorted(child_names):
-                cpath = cand / cname
-                low = cname.lower()
-                if low in ("conversations", "chats", "transcripts") and cpath.is_dir() and not cpath.is_symlink():
-                    sz, cnt = path_size_and_files(cpath)
-                    if cnt > 0:
-                        actions.append({
-                            "op": "dir_contents",
-                            "path": cpath,
-                            "size": sz,
-                            "files": cnt,
-                            "rel": str(cpath.relative_to(home)),
-                        })
-                elif low == "sessions" and cpath.is_dir() and not cpath.is_symlink():
-                    # Require AI marker or jsonl files inside sessions to avoid tmux/vim false positives
-                    has_jsonl = any(glob.glob(str(cpath / "*.jsonl"))) or any(glob.glob(str(cpath / "*" / "*.jsonl")))
-                    if has_ai_marker or has_jsonl:
-                        sz, cnt = path_size_and_files(cpath)
-                        if cnt > 0:
-                            actions.append({
-                                "op": "dir_contents",
-                                "path": cpath,
-                                "size": sz,
-                                "files": cnt,
-                                "rel": str(cpath.relative_to(home)),
-                            })
-                elif (low.startswith("chat_history") or low.startswith("chat-history")) and cpath.is_file() and not cpath.is_symlink():
-                    sz, cnt = path_size_and_files(cpath)
-                    if cnt > 0:
-                        actions.append({
-                            "op": "file",
-                            "path": cpath,
-                            "size": sz,
-                            "files": cnt,
-                            "rel": str(cpath.relative_to(home)),
-                        })
-
-            if actions:
-                clean_label = name.lstrip(".")
-                discovered.append({
-                    "id": f"auto_{clean_label}",
-                    "name": f"[自动发现] {clean_label}",
-                    "procs": {clean_label.lower()},
-                    "actions": actions,
-                    "sessions": 0,
-                    "preserve": "仅清理发现的会话/聊天目录，保留该目录下其他配置文件",
-                })
-    return discovered
-
-
-def scan_all_clis(homes):
+def scan_all_ai_clients(homes, custom_home: str = ""):
     running_procs = get_running_proc_names()
     items = []
-    for user, home in homes:
-        known_roots = set()
-        for spec in KNOWN_CLIS:
-            for bd in spec.get("base_dirs", []):
-                p = home / bd
-                if p.exists():
-                    try:
-                        known_roots.add(str(p.resolve()))
-                    except OSError:
-                        pass
-            actions = resolve_spec_actions(home, spec)
-            if not actions:
+    clean_installed = []
+
+    for idx_h, (user, home) in enumerate(homes):
+        check_global = (not custom_home) and (len(homes) == 1 or idx_h == 0)
+        for spec in AI_CLIENTS:
+            seen_paths = set()
+            chat_acts = _resolve_targets(home, spec.get("chat_targets", []), "chat", seen_paths)
+            cache_acts = _resolve_targets(home, spec.get("cache_targets", []), "cache", seen_paths)
+            actions = chat_acts + cache_acts
+            installed = bool(actions) or _is_client_installed(spec, home, check_global)
+            if not installed:
                 continue
-            total_size = sum(a["size"] for a in actions)
-            total_files = sum(a["files"] for a in actions)
-            if total_files == 0:
-                continue
-            sessions = count_sessions(home, spec)
+
             is_running = bool(spec.get("procs", set()) & running_procs)
+            if not actions:
+                clean_installed.append({
+                    "id": spec["id"],
+                    "name": spec["name"],
+                    "user": user,
+                    "running": is_running,
+                })
+                continue
+
+            chat_size = sum(a["size"] for a in chat_acts)
+            cache_size = sum(a["size"] for a in cache_acts)
+            total_size = chat_size + cache_size
+            total_files = sum(a["files"] for a in actions)
             items.append({
                 "id": spec["id"],
                 "name": spec["name"],
                 "user": user,
                 "home": home,
-                "actions": actions,
+                "running": is_running,
+                "chat_size": chat_size,
+                "cache_size": cache_size,
                 "size": total_size,
                 "files": total_files,
-                "sessions": sessions,
-                "running": is_running,
+                "actions": actions,
                 "preserve": spec["preserve"],
             })
 
-        for auto_item in auto_discover_unknown_clis(home, known_roots):
-            total_size = sum(a["size"] for a in auto_item["actions"])
-            total_files = sum(a["files"] for a in auto_item["actions"])
-            is_running = bool(auto_item["procs"] & running_procs)
-            items.append({
-                "id": auto_item["id"],
-                "name": auto_item["name"],
-                "user": user,
-                "home": home,
-                "actions": auto_item["actions"],
-                "size": total_size,
-                "files": total_files,
-                "sessions": 0,
-                "running": is_running,
-                "preserve": auto_item["preserve"],
-            })
-
     items.sort(key=lambda x: x["size"], reverse=True)
-    return items
+    return items, clean_installed
 
 
-def parse_selection(raw: str, max_n: int):
-    raw = raw.strip().lower()
-    if not raw or raw in ("0", "q", "quit", "exit"):
-        return ("cancel", [])
-    if raw in ("a", "all"):
-        return ("select", list(range(1, max_n + 1)))
-    if raw.startswith("d ") or raw.startswith("detail "):
-        parts = raw.split(None, 1)
-        if len(parts) == 2 and parts[1].strip().isdigit():
-            idx = int(parts[1].strip())
-            if 1 <= idx <= max_n:
-                return ("detail", [idx])
-        return ("error", "查看明细请输入：d <编号>（例如 d 1）")
-
-    chosen = []
-    seen = set()
-    tokens = re.split(r"[\s,，]+", raw)
-    for tok in tokens:
-        if not tok:
-            continue
-        if "-" in tok:
-            m = re.match(r"^(\d+)-(\d+)$", tok)
-            if not m:
-                return ("error", f"无法识别的区间：{tok}")
-            a, b = int(m.group(1)), int(m.group(2))
-            if a < 1 or b > max_n or a > b:
-                return ("error", f"编号超出范围：{tok}（有效范围 1-{max_n}）")
-            for i in range(a, b + 1):
-                if i not in seen:
-                    seen.add(i)
-                    chosen.append(i)
-        elif tok.isdigit():
-            i = int(tok)
-            if i < 1 or i > max_n:
-                return ("error", f"编号超出范围：{i}（有效范围 1-{max_n}）")
-            if i not in seen:
-                seen.add(i)
-                chosen.append(i)
-        else:
-            return ("error", f"无法识别的输入：{tok}")
-    if not chosen:
-        return ("cancel", [])
-    return ("select", chosen)
-
-
-def show_detail(item: dict):
-    print("")
-    print(f"{C_BOLD}--- 明细：{item['name']}（用户：{item['user']}）---{C_NC}")
-    print(f"说明：{item['preserve']}")
-    rows = []
-    for act in item["actions"]:
-        p = act["path"]
-        if act["op"] == "dir_contents" and p.is_dir():
-            try:
-                for child in os.scandir(p):
-                    cp = Path(child.path)
-                    sz, cnt = path_size_and_files(cp)
-                    rows.append((sz, str(cp), f"目录 ({cnt} 个文件)" if child.is_dir(follow_symlinks=False) else "文件"))
-            except OSError:
-                rows.append((act["size"], str(p), "目录"))
-        else:
-            tag = "重置为 []" if act["op"] == "json_reset_list" else "文件"
-            rows.append((act["size"], str(p), tag))
-    rows.sort(key=lambda r: r[0], reverse=True)
-    for sz, pstr, kind in rows[:40]:
-        print(f"  {fmt_size(sz):>10}  [{kind}]  {pstr}")
-    if len(rows) > 40:
-        print(f"  … 其余 {len(rows) - 40} 项已省略（共 {len(rows)} 项）")
-    print("")
-
-
-def safe_delete_path(path: Path) -> bool:
-    real_check = str(path)
-    if real_check in ("/", "/root", "/home", "/etc", "/var", "/usr", "/tmp", "/var/tmp"):
+def safe_delete_path(path: Path, home: Path) -> bool:
+    forbidden = {
+        "/", "/root", "/home", "/Users", "/etc", "/var", "/usr", "/tmp",
+        "/var/tmp", "/System", "/Applications", "/Library",
+        str(home),
+        str(home / "Library"),
+        str(home / "Library/Application Support"),
+        str(home / "Library/Caches"),
+        str(home / "Library/Logs"),
+        str(home / ".config"),
+        str(home / ".cache"),
+        str(home / ".local"),
+        str(home / ".local/share"),
+    }
+    pstr = str(path)
+    if pstr in forbidden:
         return False
+    try:
+        home_real = str(home.resolve())
+        parent_real = str(path.parent.resolve())
+        if parent_real != home_real and not parent_real.startswith(home_real + os.sep):
+            return False
+    except OSError:
+        return False
+
     try:
         if path.is_symlink() or not path.is_dir():
             os.unlink(path)
@@ -2365,6 +2526,7 @@ def execute_clean_item(item: dict):
     freed = 0
     removed_files = 0
     errors = []
+    home = item["home"]
 
     for act in item["actions"]:
         op = act["op"]
@@ -2380,14 +2542,14 @@ def execute_clean_item(item: dict):
             for entry in entries:
                 cp = Path(entry.path)
                 sz, cnt = path_size_and_files(cp)
-                if safe_delete_path(cp):
+                if safe_delete_path(cp, home):
                     freed += sz
                     removed_files += cnt
                 else:
                     errors.append(f"删除失败: {cp}")
         elif op in ("file", "remove"):
             sz, cnt = path_size_and_files(p)
-            if safe_delete_path(p):
+            if safe_delete_path(p, home):
                 freed += sz
                 removed_files += cnt
             else:
@@ -2410,36 +2572,129 @@ def execute_clean_item(item: dict):
     return freed, removed_files, errors
 
 
-def print_table(items, multi_user: bool):
+def show_detail(item: dict):
     print("")
-    print(f"{C_BOLD}========== 本机 CLI 聊天记录扫描结果 =========={C_NC}")
+    print(f"{C_BOLD}--- 明细：{item['name']}（用户：{item['user']}）---{C_NC}")
+    print(f"安全保留：{item['preserve']}")
+    rows = []
+    for act in item["actions"]:
+        cat_label = "聊天项目" if act["category"] == "chat" else "缓存垃圾"
+        rows.append((act["size"], cat_label, act["files"], str(act["path"])))
+    rows.sort(key=lambda r: r[0], reverse=True)
+    for sz, cat_label, fcnt, pstr in rows[:50]:
+        print(f"  {fmt_size(sz):>10}  [{cat_label}] ({fcnt} 文件)  {pstr}")
+    if len(rows) > 50:
+        print(f"  … 其余 {len(rows) - 50} 处已省略（共 {len(rows)} 处）")
+    print("")
+
+
+def print_report(items, clean_installed, multi_user: bool):
+    print("")
+    print(f"{C_BOLD}========== 本机 AI 客户端垃圾与缓存扫描结果 =========={C_NC}")
     total_size = sum(x["size"] for x in items)
+    total_chat = sum(x["chat_size"] for x in items)
+    total_cache = sum(x["cache_size"] for x in items)
+
     for idx, item in enumerate(items, 1):
-        user_tag = f" ({item['user']})" if multi_user else ""
-        run_tag = f" {C_YELLOW}[运行中]{C_NC}" if item["running"] else ""
-        sess_part = f"{item['sessions']} 个会话, " if item["sessions"] > 0 else ""
-        title = f"{item['name']}{user_tag}"
+        utag = f" ({item['user']})" if multi_user else ""
+        rtag = f" {C_YELLOW}[运行中]{C_NC}" if item["running"] else ""
+        title = f"{item['name']}{utag}"
         print(
-            f"  {C_CYAN}[{idx:2d}]{C_NC} {pad_right(title, 38)} "
+            f"  {C_CYAN}[{idx:2d}]{C_NC} {pad_right(title, 40)} "
             f"{C_BOLD}{fmt_size(item['size']):>10}{C_NC}  "
-            f"({sess_part}{item['files']} 个文件){run_tag}"
+            f"({item['files']} 个文件){rtag}"
         )
-        rels = [a["rel"] for a in item["actions"]]
-        preview = ", ".join(rels[:4]) + (f" 等共 {len(rels)} 处" if len(rels) > 4 else "")
-        print(f"       {C_DIM}清理目标: {preview}{C_NC}")
-    print("-----------------------------------------------")
-    print(f"共检测到 {len(items)} 个 CLI 存在聊天记录，预计可释放：{C_BOLD}{fmt_size(total_size)}{C_NC}")
-    print(f"{C_DIM}安全说明：仅清理聊天/会话记录与会话日志，自动保留登录凭据、API Key、配置与插件。{C_NC}")
+        print(
+            f"       {C_DIM}聊天项目: {fmt_size(item['chat_size'])}  |  "
+            f"缓存与垃圾: {fmt_size(item['cache_size'])}  |  共 {len(item['actions'])} 处目录/文件{C_NC}"
+        )
+    if clean_installed:
+        names = ", ".join(
+            f"{c['name']}" + (f" ({c['user']})" if multi_user else "")
+            for c in clean_installed
+        )
+        print(f"  {C_DIM}已安装但当前已干净：{names}{C_NC}")
+
+    print("------------------------------------------------------")
+    print(
+        f"共检测到 {len(items)} 个可清理的 AI 客户端，预计可释放："
+        f"{C_BOLD}{fmt_size(total_size)}{C_NC} "
+        f"（聊天项目 {fmt_size(total_chat)} + 缓存垃圾 {fmt_size(total_cache)}）"
+    )
+    print(f"{C_DIM}安全说明：将清理全部缓存、日志、崩溃转储与聊天项目/会话记录，自动保留登录凭据、API Key、配置文件与插件/技能。{C_NC}")
+
+
+def run_clean(selected, multi_user: bool):
+    print("")
+    total_freed = 0
+    total_files = 0
+    all_errors = []
+    for it in selected:
+        freed, fcnt, errs = execute_clean_item(it)
+        total_freed += freed
+        total_files += fcnt
+        all_errors.extend(errs)
+        utag = f" ({it['user']})" if multi_user else ""
+        if errs:
+            print(
+                f"{C_YELLOW}⚠ {it['name']}{utag}：释放 {fmt_size(freed)}"
+                f"（{fcnt} 个文件），有 {len(errs)} 项跳过/失败{C_NC}"
+            )
+        else:
+            print(
+                f"{C_GREEN}✓ {it['name']}{utag}：已清理 {fcnt} 个文件，"
+                f"释放 {fmt_size(freed)}{C_NC}"
+            )
+
+    print("")
+    print(
+        f"{C_GREEN}{C_BOLD}✓ AI 客户端垃圾与缓存清理完成：共清理 {total_files} 个文件，"
+        f"释放 {fmt_size(total_freed)}。{C_NC}"
+    )
+    if all_errors:
+        print(f"{C_YELLOW}以下 {len(all_errors)} 项未能删除（可能正在被运行中的客户端占用或无权限）：{C_NC}")
+        for e in all_errors[:10]:
+            print(f"  - {e}")
+
+
+def parse_indices(tokens, max_n: int):
+    chosen = []
+    seen = set()
+    for tok in tokens:
+        if not tok:
+            continue
+        m = re.fullmatch(r"(\d+)-(\d+)", tok)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            if a < 1 or b > max_n or a > b:
+                return None, f"编号超出范围：{tok}（有效范围 1-{max_n}）"
+            for i in range(a, b + 1):
+                if i not in seen:
+                    seen.add(i)
+                    chosen.append(i)
+        elif tok.isdigit():
+            i = int(tok)
+            if i < 1 or i > max_n:
+                return None, f"编号超出范围：{i}（有效范围 1-{max_n}）"
+            if i not in seen:
+                seen.add(i)
+                chosen.append(i)
+        else:
+            return None, f"无法识别的编号：{tok}"
+    return chosen, ""
 
 
 def main():
     scan_only = False
+    auto_yes = False
     custom_home = ""
     args = sys.argv[1:]
     i = 0
     while i < len(args):
         if args[i] == "--scan":
             scan_only = True
+        elif args[i] in ("-y", "--yes"):
+            auto_yes = True
         elif args[i] == "--home" and i + 1 < len(args):
             custom_home = args[i + 1]
             i += 1
@@ -2451,90 +2706,78 @@ def main():
         return 1
 
     scope_desc = ", ".join(f"{u}({h})" for u, h in homes)
-    print(f"{C_BLUE}正在扫描本机 CLI 聊天记录…（范围：{scope_desc}）{C_NC}")
-    items = scan_all_clis(homes)
+    print(f"{C_BLUE}正在扫描本机已安装的 AI 客户端（反重力 / Codex / Claude 等）…（范围：{scope_desc}）{C_NC}")
+    items, clean_installed = scan_all_ai_clients(homes, custom_home)
 
     if not items:
-        print(f"{C_GREEN}✓ 未检测到任何可清理的 CLI 聊天记录，非常干净！{C_NC}")
+        if clean_installed:
+            names = "、".join(c["name"] for c in clean_installed)
+            print(f"{C_GREEN}✓ 已检测到以下 AI 客户端：{names}，目前全部很干净，无需清理！{C_NC}")
+        else:
+            print(f"{C_GREEN}✓ 本机未检测到已安装的反重力 / Codex / Claude 等 AI 客户端。{C_NC}")
         return 0
 
     multi_user = len({x["user"] for x in items}) > 1
-    print_table(items, multi_user)
+    print_report(items, clean_installed, multi_user)
 
     if scan_only:
         return 0
 
+    running_names = [it["name"] for it in items if it["running"]]
+    if running_names:
+        print(
+            f"{C_YELLOW}⚠ 检测到正在运行的客户端：{', '.join(running_names)}。"
+            f"建议先关闭客户端再清理，以免当前会话异常或个别占用文件无法删除。{C_NC}"
+        )
+
+    if auto_yes:
+        run_clean(items, multi_user)
+        return 0
+
     while True:
         print("")
-        print("操作说明：输入编号选择清理（支持多选，如 1、1 3、1,2、1-3），输入 a 全选，d <编号> 查看明细，0 或回车取消")
+        print("操作说明：直接回车或输入 y 一键清理全部；输入 d <编号> 查看明细；输入 s <编号...> 仅清理指定项；输入 n 或 0 取消")
         try:
-            raw = input("请选择要清理的 CLI 聊天记录: ")
+            raw = input("是否立即清理以上全部 AI 客户端的垃圾、缓存与聊天项目？[Y/n]: ").strip()
         except EOFError:
             print("已取消。")
             return 0
 
-        kind, payload = parse_selection(raw, len(items))
-        if kind == "cancel":
+        low = raw.lower()
+        if low in ("n", "no", "0", "q", "quit"):
             print(f"{C_BLUE}未执行清理，已返回。{C_NC}")
             return 0
-        if kind == "error":
-            print(f"{C_RED}✗ {payload}{C_NC}")
-            continue
-        if kind == "detail":
-            show_detail(items[payload[0] - 1])
-            continue
-
-        selected = [items[i - 1] for i in payload]
-        sel_size = sum(x["size"] for x in selected)
-        print("")
-        print(f"{C_BOLD}即将清理以下 {len(selected)} 项 CLI 聊天记录（预计释放 {fmt_size(sel_size)}）：{C_NC}")
-        running_selected = []
-        for it in selected:
-            utag = f" ({it['user']})" if multi_user else ""
-            print(f"  - {it['name']}{utag}：{fmt_size(it['size'])}（{it['preserve']}）")
-            if it["running"]:
-                running_selected.append(it["name"])
-        if running_selected:
-            print(
-                f"{C_YELLOW}⚠ 检测到正在运行的 CLI：{', '.join(running_selected)}。"
-                f"清理运行中 CLI 的记录可能导致当前会话异常，建议先退出该 CLI。{C_NC}"
-            )
-        try:
-            confirm = input("确认立即清理以上所选聊天记录？[y/N]: ").strip().lower()
-        except EOFError:
-            print("已取消。")
+        if low in ("", "y", "yes", "a", "all"):
+            run_clean(items, multi_user)
             return 0
-        if confirm not in ("y", "yes"):
-            print(f"{C_BLUE}已取消本次清理，可重新选择或按回车退出。{C_NC}")
+        if low.startswith("d"):
+            m = re.fullmatch(r"d\s*(\d+)", low)
+            if not m:
+                print(f"{C_RED}✗ 查看明细请用：d <编号>（例如 d 1）{C_NC}")
+                continue
+            idx = int(m.group(1))
+            if idx < 1 or idx > len(items):
+                print(f"{C_RED}✗ 编号超出范围（1-{len(items)}）{C_NC}")
+                continue
+            show_detail(items[idx - 1])
             continue
+        if low.startswith("s"):
+            rest = raw[1:].strip()
+            toks = [t for t in re.split(r"[\s,，]+", rest) if t]
+            chosen, err = parse_indices(toks, len(items))
+            if err or not chosen:
+                print(f"{C_RED}✗ {err or '请在 s 后面输入要清理的编号，例如 s 1 2'}{C_NC}")
+                continue
+            selected = [items[idx - 1] for idx in chosen]
+            run_clean(selected, multi_user)
+            return 0
 
-        print("")
-        total_freed = 0
-        total_files = 0
-        all_errors = []
-        for it in selected:
-            freed, fcnt, errs = execute_clean_item(it)
-            total_freed += freed
-            total_files += fcnt
-            all_errors.extend(errs)
-            utag = f" ({it['user']})" if multi_user else ""
-            if errs:
-                print(f"{C_YELLOW}⚠ {it['name']}{utag}：释放 {fmt_size(freed)}（{fcnt} 个文件），有 {len(errs)} 项跳过/失败{C_NC}")
-            else:
-                print(f"{C_GREEN}✓ {it['name']}{utag}：已清理 {fcnt} 个文件，释放 {fmt_size(freed)}{C_NC}")
-
-        print("")
-        print(f"{C_GREEN}{C_BOLD}✓ CLI 聊天记录清理完成：共清理 {total_files} 个文件，释放 {fmt_size(total_freed)}。{C_NC}")
-        if all_errors:
-            print(f"{C_YELLOW}以下 {len(all_errors)} 项未能删除（可能被占用或无权限）：{C_NC}")
-            for e in all_errors[:10]:
-                print(f"  - {e}")
-        return 0
+        print(f"{C_RED}✗ 无法识别的输入：{raw}（回车/y 清理全部，d <编号> 看明细，s <编号> 自选，0/n 取消）{C_NC}")
 
 
 if __name__ == "__main__":
     sys.exit(main())
-PY_CLEAN_CLI_CHATS
+PY_CLEAN_AI_CLIENTS
 
     "$py_bin" "$py_script" "$@"
     rc=$?
@@ -7995,1190 +8238,37 @@ manage_usb_format() {
     done
 }
 
-# ==================== 10. 清理 AI 客户端全部垃圾与缓存 ====================
-clean_ai_clients() {
-    local py_bin="" py_script="" rc=0 scan_only=0 auto_yes=0
-    local arg=""
-    for arg in "$@"; do
-        case "$arg" in
-            --scan) scan_only=1 ;;
-            -y|--yes) auto_yes=1 ;;
-        esac
-    done
-
-    if [ "$scan_only" -eq 0 ] && [ "$auto_yes" -eq 0 ] && [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
-        say_err "清理 AI 客户端垃圾与缓存需要交互确认；如需非交互直接清理，请传入 --yes（或 --scan 仅扫描）。"
-        return 1
-    fi
-
-    ensure_python3 || return 1
-    py_bin="$(command -v python3)"
-
-    py_script="$(mktemp /tmp/fuwuqi_ai_clean.XXXXXX.py)" || {
-        say_err "创建临时脚本失败"
-        return 1
-    }
-    ERR_FILE="$py_script"
-
-    cat >"$py_script" <<'PY_CLEAN_AI_CLIENTS'
-#!/usr/bin/env python3
-"""Detect installed AI clients (Antigravity / Codex / Claude / Cursor / Windsurf / etc.)
-and clean all their junk, caches, logs, crashes, and chat projects/conversations."""
-
-import glob
-import os
-import pwd
-import re
-import shutil
-import subprocess
-import sys
-import unicodedata
-from pathlib import Path
-
-C_RED = "\033[0;31m"
-C_GREEN = "\033[0;32m"
-C_YELLOW = "\033[1;33m"
-C_BLUE = "\033[0;34m"
-C_CYAN = "\033[0;36m"
-C_BOLD = "\033[1m"
-C_DIM = "\033[2m"
-C_NC = "\033[0m"
-
-if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
-    C_RED = C_GREEN = C_YELLOW = C_BLUE = C_CYAN = C_BOLD = C_DIM = C_NC = ""
-
-
-def fmt_size(num: int) -> str:
-    n = float(max(0, num))
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024.0 or unit == "TB":
-            if unit == "B":
-                return f"{int(n)} B"
-            return f"{n:.1f} {unit}"
-        n /= 1024.0
-    return f"{n:.1f} TB"
-
-
-def display_width(text: str) -> int:
-    clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
-    w = 0
-    for ch in clean:
-        if unicodedata.combining(ch):
-            continue
-        w += 2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1
-    return w
-
-
-def pad_right(text: str, width: int) -> str:
-    pad = max(0, width - display_width(text))
-    return text + (" " * pad)
-
-
-def path_size_and_files(path: Path):
-    """Return (total_bytes, file_count) without following symlinks."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return 0, 0
-    if not os.path.isdir(path) or os.path.islink(path):
-        return st.st_size, 1
-    total = 0
-    count = 0
-    stack = [str(path)]
-    while stack:
-        cur = stack.pop()
-        try:
-            with os.scandir(cur) as it:
-                for entry in it:
-                    try:
-                        if entry.is_symlink():
-                            total += entry.stat(follow_symlinks=False).st_size
-                            count += 1
-                        elif entry.is_dir(follow_symlinks=False):
-                            stack.append(entry.path)
-                        else:
-                            total += entry.stat(follow_symlinks=False).st_size
-                            count += 1
-                    except OSError:
-                        pass
-        except OSError:
-            pass
-    return total, count
-
-
-def get_running_proc_names() -> set:
-    names = set()
-    my_pid = os.getpid()
-    parent_pid = os.getppid()
-    proc_root = Path("/proc")
-    if proc_root.is_dir():
-        try:
-            for entry in os.scandir(proc_root):
-                if not entry.name.isdigit():
-                    continue
-                pid = int(entry.name)
-                if pid in (my_pid, parent_pid):
-                    continue
-                try:
-                    raw = Path(entry.path, "cmdline").read_bytes()
-                    if not raw:
-                        continue
-                    parts = [p.decode("utf-8", "ignore") for p in raw.split(b"\x00") if p]
-                    if not parts:
-                        continue
-                    exe = os.path.basename(parts[0]).lower()
-                    if exe:
-                        names.add(exe)
-                    if exe in ("node", "bun", "deno", "python", "python3", "uv", "npx") and len(parts) > 1:
-                        for arg in parts[1:4]:
-                            if arg.startswith("-"):
-                                continue
-                            b = os.path.basename(arg).lower()
-                            if b:
-                                names.add(b)
-                except OSError:
-                    pass
-        except OSError:
-            pass
-        return names
-
-    try:
-        out = subprocess.check_output(
-            ["ps", "-eo", "pid,comm,args"], stderr=subprocess.DEVNULL, text=True, timeout=3
-        )
-        for line in out.splitlines()[1:]:
-            cols = line.strip().split(None, 2)
-            if len(cols) < 2 or not cols[0].isdigit():
-                continue
-            if int(cols[0]) in (my_pid, parent_pid):
-                continue
-            names.add(os.path.basename(cols[1]).lower())
-            if len(cols) > 2:
-                toks = cols[2].split()
-                for t in toks[:3]:
-                    if not t.startswith("-"):
-                        names.add(os.path.basename(t).lower())
-                # Detect macOS .app bundle names in full command path
-                for m in re.finditer(r"/([^/]+)\.app/", cols[2]):
-                    names.add(m.group(1).lower())
-    except Exception:
-        pass
-    return names
-
-
-def discover_target_homes(custom_home: str = ""):
-    if custom_home:
-        p = Path(custom_home).expanduser().resolve()
-        if not p.is_dir():
-            return []
-        return [(p.name or "custom", p)]
-
-    homes = []
-    seen = set()
-
-    def add_home(user: str, path: Path):
-        if user in ("Shared", "Guest"):
-            return
-        try:
-            real = str(path.resolve())
-        except OSError:
-            return
-        if real in seen or not path.is_dir():
-            return
-        seen.add(real)
-        homes.append((user, path))
-
-    if os.geteuid() == 0:
-        add_home("root", Path("/root"))
-        try:
-            for pw in pwd.getpwall():
-                hd = Path(pw.pw_dir)
-                if not hd.is_dir():
-                    continue
-                if hd.parent in (Path("/home"), Path("/Users")):
-                    add_home(pw.pw_name, hd)
-        except Exception:
-            pass
-        for base in (Path("/home"), Path("/Users")):
-            if base.is_dir():
-                try:
-                    for entry in os.scandir(base):
-                        if entry.is_dir(follow_symlinks=False):
-                            add_home(entry.name, Path(entry.path))
-                except OSError:
-                    pass
-    else:
-        try:
-            uname = pwd.getpwuid(os.geteuid()).pw_name
-        except Exception:
-            uname = os.environ.get("USER") or "user"
-        add_home(uname, Path.home())
-
-    return homes
-
-
-def _electron_cache_targets(base_rel: str):
-    return [
-        ("dir_contents", f"{base_rel}/Cache"),
-        ("dir_contents", f"{base_rel}/Code Cache"),
-        ("dir_contents", f"{base_rel}/GPUCache"),
-        ("dir_contents", f"{base_rel}/DawnGraphiteCache"),
-        ("dir_contents", f"{base_rel}/DawnWebGPUCache"),
-        ("dir_contents", f"{base_rel}/Service Worker/CacheStorage"),
-        ("dir_contents", f"{base_rel}/Service Worker/ScriptCache"),
-        ("dir_contents", f"{base_rel}/Crashpad"),
-        ("dir_contents", f"{base_rel}/logs"),
-        ("dir_contents", f"{base_rel}/blob_storage"),
-        ("dir_contents", f"{base_rel}/WebStorage"),
-    ]
-
-
-def _vscode_ide_cache_targets(base_rel: str):
-    return _electron_cache_targets(base_rel) + [
-        ("dir_contents", f"{base_rel}/CachedData"),
-        ("dir_contents", f"{base_rel}/CachedExtensionVSIXs"),
-        ("dir_contents", f"{base_rel}/CachedProfilesData"),
-        ("dir_contents", f"{base_rel}/Backups"),
-    ]
-
-
-def _vscode_ide_chat_targets(base_rel: str):
-    return [
-        ("dir_contents", f"{base_rel}/User/workspaceStorage"),
-        ("dir_contents", f"{base_rel}/User/History"),
-    ]
-
-
-AI_CLIENTS = [
-    {
-        "id": "antigravity",
-        "name": "反重力 (Antigravity 客户端 + CLI)",
-        "detect_apps": ["/Applications/Antigravity.app", "Applications/Antigravity.app"],
-        "detect_dirs": [
-            "Library/Application Support/Antigravity",
-            "Library/Application Support/antigravity",
-            ".config/Antigravity",
-            ".gemini/antigravity",
-            ".gemini/antigravity-cli",
-        ],
-        "detect_bins": ["agy", "antigravity"],
-        "procs": {"antigravity", "agy", "antigravity helper"},
-        "chat_targets": (
-            _vscode_ide_chat_targets("Library/Application Support/Antigravity")
-            + _vscode_ide_chat_targets(".config/Antigravity")
-            + [
-                # Antigravity Desktop / IDE data
-                ("dir_contents", ".gemini/antigravity/conversations"),
-                ("dir_contents", ".gemini/antigravity/brain"),
-                ("dir_contents", ".gemini/antigravity/annotations"),
-                ("dir_contents", ".gemini/antigravity/implicit"),
-                ("dir_contents", ".gemini/antigravity/browser_recordings"),
-                ("dir_contents", ".gemini/antigravity/code_tracker"),
-                ("dir_contents", ".gemini/antigravity/context_state"),
-                ("dir_contents", ".gemini/antigravity/knowledge"),
-                ("dir_contents", ".gemini/antigravity/scratch"),
-                ("file", ".gemini/antigravity/history.jsonl"),
-                ("glob", ".gemini/antigravity/conversation_summaries.db*"),
-                ("file", ".gemini/antigravity/jetbox_summaries_proto.pb"),
-                # Antigravity CLI data
-                ("dir_contents", ".gemini/antigravity-cli/conversations"),
-                ("dir_contents", ".gemini/antigravity-cli/brain"),
-                ("dir_contents", ".gemini/antigravity-cli/annotations"),
-                ("dir_contents", ".gemini/antigravity-cli/implicit"),
-                ("file", ".gemini/antigravity-cli/history.jsonl"),
-                ("glob", ".gemini/antigravity-cli/conversation_summaries.db*"),
-                ("file", ".gemini/antigravity-cli/jetbox_summaries_proto.pb"),
-            ]
-        ),
-        "cache_targets": (
-            _vscode_ide_cache_targets("Library/Application Support/Antigravity")
-            + _vscode_ide_cache_targets(".config/Antigravity")
-            + [
-                ("glob", "Library/Caches/com.google.antigravity*"),
-                ("glob", "Library/Caches/Antigravity*"),
-                ("dir_contents", "Library/Logs/Antigravity"),
-                ("glob", "Library/Saved Application State/com.google.antigravity*.savedState"),
-                ("dir_contents", ".cache/Antigravity"),
-                ("dir_contents", ".cache/antigravity"),
-                ("dir_contents", ".gemini/antigravity/log"),
-                ("dir_contents", ".gemini/antigravity/logs"),
-                ("dir_contents", ".gemini/antigravity/crashes"),
-                ("dir_contents", ".gemini/antigravity/cache"),
-                ("dir_contents", ".gemini/antigravity/tmp"),
-                ("dir_contents", ".gemini/antigravity-cli/log"),
-                ("symlink_in", ".gemini/antigravity-cli/cli.log", "log/"),
-                ("dir_contents", ".gemini/antigravity-cli/crashes"),
-                ("dir_contents", ".gemini/antigravity-cli/cache"),
-                ("dir_contents", ".gemini/antigravity-cli/presence"),
-                ("dir_contents", ".gemini/antigravity-cli/persistent_terminals"),
-                ("dir_contents", ".gemini/antigravity-cli/updater"),
-            ]
-        ),
-        "preserve": "保留登录凭据 / settings.json / 额度状态栏 / MCP 配置 / 内置与自定义技能",
-    },
-    {
-        "id": "codex",
-        "name": "Codex (OpenAI 客户端 + CLI)",
-        "detect_apps": ["/Applications/Codex.app", "Applications/Codex.app"],
-        "detect_dirs": [
-            "Library/Application Support/Codex",
-            ".config/Codex",
-            ".codex",
-        ],
-        "detect_bins": ["codex"],
-        "procs": {"codex", "codex helper"},
-        "chat_targets": [
-            ("dir_contents", ".codex/sessions"),
-            ("dir_contents", ".codex/archived_sessions"),
-            ("dir_contents", ".codex/conversations"),
-            ("file", ".codex/history.jsonl"),
-            ("dir_contents", ".codex/worktrees"),
-        ],
-        "cache_targets": (
-            _electron_cache_targets("Library/Application Support/Codex")
-            + _electron_cache_targets(".config/Codex")
-            + [
-                ("dir_contents", "Library/Application Support/Codex/Session Storage"),
-                ("dir_contents", ".config/Codex/Session Storage"),
-                ("glob", "Library/Caches/com.openai.codex*"),
-                ("glob", "Library/Caches/Codex*"),
-                ("dir_contents", "Library/Logs/Codex"),
-                ("glob", "Library/Saved Application State/com.openai.codex*.savedState"),
-                ("dir_contents", ".cache/Codex"),
-                ("dir_contents", ".cache/codex"),
-                ("dir_contents", ".codex/shell_snapshots"),
-                ("dir_contents", ".codex/log"),
-                ("dir_contents", ".codex/logs"),
-                ("dir_contents", ".codex/tmp"),
-                ("dir_contents", ".codex/cache"),
-                ("dir_contents", ".codex/crashes"),
-            ]
-        ),
-        "preserve": "保留 auth.json / config.toml / AGENTS.md / skills / 登录状态",
-    },
-    {
-        "id": "claude",
-        "name": "Claude (桌面客户端 + Claude Code CLI)",
-        "detect_apps": ["/Applications/Claude.app", "Applications/Claude.app"],
-        "detect_dirs": [
-            "Library/Application Support/Claude",
-            ".config/Claude",
-            ".claude",
-        ],
-        "detect_bins": ["claude"],
-        "procs": {"claude", "claude helper"},
-        "chat_targets": [
-            ("dir_contents", ".claude/projects"),
-            ("file", ".claude/history.jsonl"),
-            ("dir_contents", ".claude/sessions"),
-            ("dir_contents", ".claude/todos"),
-            ("dir_contents", ".claude/tasks"),
-            ("dir_contents", ".claude/file-history"),
-            ("dir_contents", ".claude/session-env"),
-            ("dir_contents", ".claude/transcripts"),
-            ("dir_contents", ".claude/session-memory"),
-            ("dir_contents", "Library/Application Support/Claude/local-agent-mode-sessions"),
-            ("dir_contents", "Library/Application Support/Claude/claude-code-sessions"),
-            ("dir_contents", ".config/Claude/local-agent-mode-sessions"),
-            ("dir_contents", ".config/Claude/claude-code-sessions"),
-        ],
-        "cache_targets": (
-            _electron_cache_targets("Library/Application Support/Claude")
-            + _electron_cache_targets(".config/Claude")
-            + [
-                ("glob", "Library/Caches/com.anthropic.claudefordesktop*"),
-                ("glob", "Library/Caches/Claude*"),
-                ("dir_contents", "Library/Logs/Claude"),
-                ("glob", "Library/Saved Application State/com.anthropic.claudefordesktop*.savedState"),
-                ("dir_contents", ".cache/Claude"),
-                ("dir_contents", ".cache/claude"),
-                ("dir_contents", ".cache/claude-cli-nodejs"),
-                ("dir_contents", ".claude/shell-snapshots"),
-                ("dir_contents", ".claude/paste-cache"),
-                ("dir_contents", ".claude/debug"),
-                ("dir_contents", ".claude/cache"),
-                ("dir_contents", ".claude/logs"),
-                ("dir_contents", ".claude/statsig"),
-                ("dir_contents", ".claude/telemetry"),
-                ("dir_contents", ".claude/downloads"),
-                ("dir_contents", ".claude/ide"),
-            ]
-        ),
-        "preserve": "保留 claude_desktop_config.json / settings.json / 登录凭据 / CLAUDE.md / plugins / skills / hooks",
-    },
-    {
-        "id": "cursor",
-        "name": "Cursor (桌面 IDE + CLI)",
-        "detect_apps": ["/Applications/Cursor.app", "Applications/Cursor.app"],
-        "detect_dirs": [
-            "Library/Application Support/Cursor",
-            ".config/Cursor",
-            ".cursor",
-        ],
-        "detect_bins": ["cursor", "cursor-agent"],
-        "procs": {"cursor", "cursor helper", "cursor-agent"},
-        "chat_targets": (
-            _vscode_ide_chat_targets("Library/Application Support/Cursor")
-            + _vscode_ide_chat_targets(".config/Cursor")
-            + [
-                ("dir_contents", ".cursor/chats"),
-                ("dir_contents", ".cursor/agent-transcripts"),
-                ("glob_dir_contents", ".cursor/projects/*/agent-transcripts"),
-                ("glob", ".cursor/cli-history*"),
-            ]
-        ),
-        "cache_targets": (
-            _vscode_ide_cache_targets("Library/Application Support/Cursor")
-            + _vscode_ide_cache_targets(".config/Cursor")
-            + [
-                ("glob", "Library/Caches/com.todesktop.230313mzl4w4u92*"),
-                ("glob", "Library/Caches/Cursor*"),
-                ("dir_contents", "Library/Logs/Cursor"),
-                ("glob", "Library/Saved Application State/com.todesktop.230313mzl4w4u92*.savedState"),
-                ("dir_contents", ".cache/Cursor"),
-                ("dir_contents", ".cache/cursor"),
-                ("dir_contents", ".cursor/logs"),
-                ("dir_contents", ".cursor/cache"),
-            ]
-        ),
-        "preserve": "保留 settings.json / globalStorage 登录状态 / mcp.json / 已装扩展",
-    },
-    {
-        "id": "windsurf",
-        "name": "Windsurf (桌面 IDE)",
-        "detect_apps": ["/Applications/Windsurf.app", "Applications/Windsurf.app"],
-        "detect_dirs": [
-            "Library/Application Support/Windsurf",
-            ".config/Windsurf",
-            ".codeium/windsurf",
-        ],
-        "detect_bins": ["windsurf"],
-        "procs": {"windsurf", "windsurf helper"},
-        "chat_targets": (
-            _vscode_ide_chat_targets("Library/Application Support/Windsurf")
-            + _vscode_ide_chat_targets(".config/Windsurf")
-            + [
-                ("dir_contents", ".codeium/windsurf/cascade"),
-                ("dir_contents", ".codeium/windsurf/implicit"),
-                ("dir_contents", ".codeium/windsurf/code_tracker"),
-            ]
-        ),
-        "cache_targets": (
-            _vscode_ide_cache_targets("Library/Application Support/Windsurf")
-            + _vscode_ide_cache_targets(".config/Windsurf")
-            + [
-                ("glob", "Library/Caches/com.exafunction.windsurf*"),
-                ("glob", "Library/Caches/Windsurf*"),
-                ("dir_contents", "Library/Logs/Windsurf"),
-                ("glob", "Library/Saved Application State/com.exafunction.windsurf*.savedState"),
-                ("dir_contents", ".cache/Windsurf"),
-                ("dir_contents", ".codeium/windsurf/logs"),
-                ("dir_contents", ".codeium/windsurf/cache"),
-            ]
-        ),
-        "preserve": "保留 settings.json / globalStorage 登录状态 / mcp_config.json / 已装扩展",
-    },
-    {
-        "id": "chatgpt",
-        "name": "ChatGPT 桌面客户端",
-        "detect_apps": ["/Applications/ChatGPT.app", "Applications/ChatGPT.app"],
-        "detect_dirs": [
-            "Library/Application Support/com.openai.chat",
-            "Library/Caches/com.openai.chat",
-        ],
-        "detect_bins": [],
-        "procs": {"chatgpt"},
-        "chat_targets": [],
-        "cache_targets": [
-            ("glob", "Library/Caches/com.openai.chat*"),
-            ("glob", "Library/Logs/com.openai.chat*"),
-            ("glob", "Library/Application Support/com.openai.chat/Cache*"),
-            ("glob", "Library/Saved Application State/com.openai.chat*.savedState"),
-        ],
-        "preserve": "保留账号登录与偏好设置",
-    },
-    {
-        "id": "grok",
-        "name": "Grok CLI / 客户端",
-        "detect_apps": [],
-        "detect_dirs": [".grok"],
-        "detect_bins": ["grok"],
-        "procs": {"grok"},
-        "chat_targets": [
-            ("dir_contents", ".grok/sessions"),
-            ("dir_contents", ".grok/process-records"),
-            ("file", ".grok/history.jsonl"),
-            ("glob", ".grok/chat_history*"),
-            ("json_reset_list", ".grok/active_sessions.json"),
-        ],
-        "cache_targets": [
-            ("dir_contents", ".grok/memtrace"),
-            ("dir_contents", ".grok/logs"),
-            ("dir_contents", ".grok/cache"),
-        ],
-        "preserve": "保留 auth.json / config.toml / bin / installed-plugins",
-    },
-    {
-        "id": "gemini",
-        "name": "Gemini CLI",
-        "detect_apps": [],
-        "detect_dirs": [".gemini/tmp", ".gemini/chats", ".gemini/history"],
-        "detect_bins": ["gemini"],
-        "procs": {"gemini"},
-        "chat_targets": [
-            ("dir_contents", ".gemini/tmp"),
-            ("dir_contents", ".gemini/history"),
-            ("dir_contents", ".gemini/chats"),
-            ("file", ".gemini/history.jsonl"),
-        ],
-        "cache_targets": [
-            ("dir_contents", ".cache/gemini-cli"),
-        ],
-        "preserve": "保留 oauth_creds.json / settings.json / GEMINI.md / 反重力目录",
-    },
-    {
-        "id": "trae",
-        "name": "Trae (桌面 IDE)",
-        "detect_apps": ["/Applications/Trae.app", "Applications/Trae.app"],
-        "detect_dirs": [
-            "Library/Application Support/Trae",
-            ".config/Trae",
-        ],
-        "detect_bins": ["trae"],
-        "procs": {"trae", "trae helper"},
-        "chat_targets": (
-            _vscode_ide_chat_targets("Library/Application Support/Trae")
-            + _vscode_ide_chat_targets(".config/Trae")
-        ),
-        "cache_targets": (
-            _vscode_ide_cache_targets("Library/Application Support/Trae")
-            + _vscode_ide_cache_targets(".config/Trae")
-            + [
-                ("glob", "Library/Caches/com.trae*"),
-                ("glob", "Library/Caches/Trae*"),
-                ("dir_contents", "Library/Logs/Trae"),
-                ("dir_contents", ".cache/Trae"),
-            ]
-        ),
-        "preserve": "保留 settings.json / globalStorage 登录状态 / 已装扩展",
-    },
-    {
-        "id": "kiro",
-        "name": "Kiro (桌面 IDE + CLI)",
-        "detect_apps": ["/Applications/Kiro.app", "Applications/Kiro.app"],
-        "detect_dirs": [
-            "Library/Application Support/Kiro",
-            ".config/Kiro",
-            ".kiro",
-        ],
-        "detect_bins": ["kiro", "kiro-cli"],
-        "procs": {"kiro", "kiro-cli", "kiro helper"},
-        "chat_targets": (
-            _vscode_ide_chat_targets("Library/Application Support/Kiro")
-            + _vscode_ide_chat_targets(".config/Kiro")
-            + [
-                ("dir_contents", ".kiro/sessions"),
-                ("glob", ".kiro/history*"),
-            ]
-        ),
-        "cache_targets": (
-            _vscode_ide_cache_targets("Library/Application Support/Kiro")
-            + _vscode_ide_cache_targets(".config/Kiro")
-            + [
-                ("glob", "Library/Caches/dev.kiro*"),
-                ("glob", "Library/Caches/Kiro*"),
-                ("dir_contents", "Library/Logs/Kiro"),
-                ("dir_contents", ".cache/Kiro"),
-                ("dir_contents", ".kiro/logs"),
-                ("dir_contents", ".kiro/cache"),
-            ]
-        ),
-        "preserve": "保留 settings / 登录凭据 / 已装扩展",
-    },
-    {
-        "id": "opencode",
-        "name": "OpenCode (客户端 + CLI)",
-        "detect_apps": ["/Applications/OpenCode.app", "Applications/OpenCode.app"],
-        "detect_dirs": [".local/share/opencode", ".opencode"],
-        "detect_bins": ["opencode"],
-        "procs": {"opencode"},
-        "chat_targets": [
-            ("dir_contents", ".local/share/opencode/storage/session"),
-            ("dir_contents", ".local/share/opencode/storage/message"),
-            ("dir_contents", ".local/share/opencode/storage/part"),
-            ("dir_contents", ".local/share/opencode/storage/session_diff"),
-            ("dir_contents", ".local/share/opencode/storage/todo"),
-            ("glob", ".local/share/opencode/opencode.db*"),
-            ("file", ".local/state/opencode/prompt-history.jsonl"),
-            ("dir_contents", ".opencode/sessions"),
-            ("glob", ".opencode/history*"),
-        ],
-        "cache_targets": [
-            ("dir_contents", ".local/share/opencode/log"),
-            ("dir_contents", ".local/share/opencode/snapshot"),
-            ("dir_contents", ".cache/opencode"),
-            ("dir_contents", ".opencode/cache"),
-        ],
-        "preserve": "保留 auth.json 与 ~/.config/opencode 配置",
-    },
-    {
-        "id": "qwen",
-        "name": "Qwen Code (qwen)",
-        "detect_apps": [],
-        "detect_dirs": [".qwen"],
-        "detect_bins": ["qwen"],
-        "procs": {"qwen"},
-        "chat_targets": [
-            ("dir_contents", ".qwen/tmp"),
-            ("dir_contents", ".qwen/projects"),
-            ("dir_contents", ".qwen/history"),
-            ("file", ".qwen/history.jsonl"),
-            ("dir_contents", ".qwen/chats"),
-        ],
-        "cache_targets": [
-            ("dir_contents", ".qwen/debug"),
-            ("dir_contents", ".qwen/cache"),
-        ],
-        "preserve": "保留 oauth_creds.json / settings.json / QWEN.md",
-    },
-]
-
-
-def _resolve_targets(home: Path, specs, category: str, seen_paths: set):
-    actions = []
-    for spec in specs:
-        op = spec[0]
-        rel = spec[1]
-        if op == "dir_contents":
-            p = home / rel
-            key = f"dc:{p}"
-            if key in seen_paths:
-                continue
-            if p.is_dir() and not p.is_symlink():
-                try:
-                    entries = list(os.scandir(p))
-                except OSError:
-                    entries = []
-                if entries:
-                    sz, cnt = path_size_and_files(p)
-                    seen_paths.add(key)
-                    actions.append({
-                        "op": "dir_contents",
-                        "path": p,
-                        "rel": rel,
-                        "category": category,
-                        "size": sz,
-                        "files": cnt,
-                    })
-        elif op == "file":
-            p = home / rel
-            key = f"rm:{p}"
-            if key in seen_paths:
-                continue
-            if p.is_symlink() or p.exists():
-                sz, cnt = path_size_and_files(p)
-                seen_paths.add(key)
-                actions.append({
-                    "op": "file",
-                    "path": p,
-                    "rel": rel,
-                    "category": category,
-                    "size": sz,
-                    "files": cnt,
-                })
-        elif op == "glob":
-            pattern = str(home / rel)
-            for match in sorted(glob.glob(pattern)):
-                p = Path(match)
-                key = f"rm:{p}"
-                if key in seen_paths:
-                    continue
-                if p.is_symlink() or p.exists():
-                    sz, cnt = path_size_and_files(p)
-                    if cnt > 0 or p.is_symlink():
-                        try:
-                            mrel = str(p.relative_to(home))
-                        except ValueError:
-                            mrel = str(p)
-                        seen_paths.add(key)
-                        actions.append({
-                            "op": "remove",
-                            "path": p,
-                            "rel": mrel,
-                            "category": category,
-                            "size": sz,
-                            "files": cnt,
-                        })
-        elif op == "glob_dir_contents":
-            pattern = str(home / rel)
-            for match in sorted(glob.glob(pattern)):
-                p = Path(match)
-                key = f"dc:{p}"
-                if key in seen_paths:
-                    continue
-                if p.is_dir() and not p.is_symlink():
-                    try:
-                        entries = list(os.scandir(p))
-                    except OSError:
-                        entries = []
-                    if entries:
-                        sz, cnt = path_size_and_files(p)
-                        try:
-                            mrel = str(p.relative_to(home))
-                        except ValueError:
-                            mrel = str(p)
-                        seen_paths.add(key)
-                        actions.append({
-                            "op": "dir_contents",
-                            "path": p,
-                            "rel": mrel,
-                            "category": category,
-                            "size": sz,
-                            "files": cnt,
-                        })
-        elif op == "json_reset_list":
-            p = home / rel
-            key = f"jr:{p}"
-            if key in seen_paths:
-                continue
-            if p.is_file() and not p.is_symlink():
-                try:
-                    content = p.read_text(encoding="utf-8", errors="ignore").strip()
-                except OSError:
-                    content = ""
-                if content and content != "[]":
-                    sz, _ = path_size_and_files(p)
-                    seen_paths.add(key)
-                    actions.append({
-                        "op": "json_reset_list",
-                        "path": p,
-                        "rel": rel,
-                        "category": category,
-                        "size": max(0, sz - 3),
-                        "files": 1,
-                    })
-        elif op == "symlink_in":
-            prefix_rel = spec[2]
-            p = home / rel
-            key = f"rm:{p}"
-            if key in seen_paths:
-                continue
-            if p.is_symlink():
-                try:
-                    target = os.readlink(p)
-                except OSError:
-                    target = ""
-                if target.startswith(prefix_rel):
-                    seen_paths.add(key)
-                    actions.append({
-                        "op": "file",
-                        "path": p,
-                        "rel": rel,
-                        "category": category,
-                        "size": 0,
-                        "files": 1,
-                    })
-    return actions
-
-
-def _is_client_installed(spec: dict, home: Path, check_global: bool) -> bool:
-    for rel in spec.get("detect_dirs", []):
-        if (home / rel).exists():
-            return True
-    for app in spec.get("detect_apps", []):
-        p = Path(app) if app.startswith("/") else (home / app)
-        if p.exists():
-            if not app.startswith("/") or check_global:
-                return True
-    if check_global:
-        for b in spec.get("detect_bins", []):
-            if shutil.which(b):
-                return True
-    return False
-
-
-def scan_all_ai_clients(homes, custom_home: str = ""):
-    running_procs = get_running_proc_names()
-    items = []
-    clean_installed = []
-
-    for idx_h, (user, home) in enumerate(homes):
-        check_global = (not custom_home) and (len(homes) == 1 or idx_h == 0)
-        for spec in AI_CLIENTS:
-            seen_paths = set()
-            chat_acts = _resolve_targets(home, spec.get("chat_targets", []), "chat", seen_paths)
-            cache_acts = _resolve_targets(home, spec.get("cache_targets", []), "cache", seen_paths)
-            actions = chat_acts + cache_acts
-            installed = bool(actions) or _is_client_installed(spec, home, check_global)
-            if not installed:
-                continue
-
-            is_running = bool(spec.get("procs", set()) & running_procs)
-            if not actions:
-                clean_installed.append({
-                    "id": spec["id"],
-                    "name": spec["name"],
-                    "user": user,
-                    "running": is_running,
-                })
-                continue
-
-            chat_size = sum(a["size"] for a in chat_acts)
-            cache_size = sum(a["size"] for a in cache_acts)
-            total_size = chat_size + cache_size
-            total_files = sum(a["files"] for a in actions)
-            items.append({
-                "id": spec["id"],
-                "name": spec["name"],
-                "user": user,
-                "home": home,
-                "running": is_running,
-                "chat_size": chat_size,
-                "cache_size": cache_size,
-                "size": total_size,
-                "files": total_files,
-                "actions": actions,
-                "preserve": spec["preserve"],
-            })
-
-    items.sort(key=lambda x: x["size"], reverse=True)
-    return items, clean_installed
-
-
-def safe_delete_path(path: Path, home: Path) -> bool:
-    forbidden = {
-        "/", "/root", "/home", "/Users", "/etc", "/var", "/usr", "/tmp",
-        "/var/tmp", "/System", "/Applications", "/Library",
-        str(home),
-        str(home / "Library"),
-        str(home / "Library/Application Support"),
-        str(home / "Library/Caches"),
-        str(home / "Library/Logs"),
-        str(home / ".config"),
-        str(home / ".cache"),
-        str(home / ".local"),
-        str(home / ".local/share"),
-    }
-    pstr = str(path)
-    if pstr in forbidden:
-        return False
-    try:
-        home_real = str(home.resolve())
-        parent_real = str(path.parent.resolve())
-        if parent_real != home_real and not parent_real.startswith(home_real + os.sep):
-            return False
-    except OSError:
-        return False
-
-    try:
-        if path.is_symlink() or not path.is_dir():
-            os.unlink(path)
-        else:
-            shutil.rmtree(path)
-        return True
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-
-
-def execute_clean_item(item: dict):
-    freed = 0
-    removed_files = 0
-    errors = []
-    home = item["home"]
-
-    for act in item["actions"]:
-        op = act["op"]
-        p = act["path"]
-        if op == "dir_contents":
-            if not p.is_dir() or p.is_symlink():
-                continue
-            try:
-                entries = list(os.scandir(p))
-            except OSError as e:
-                errors.append(f"{p}: {e}")
-                continue
-            for entry in entries:
-                cp = Path(entry.path)
-                sz, cnt = path_size_and_files(cp)
-                if safe_delete_path(cp, home):
-                    freed += sz
-                    removed_files += cnt
-                else:
-                    errors.append(f"删除失败: {cp}")
-        elif op in ("file", "remove"):
-            sz, cnt = path_size_and_files(p)
-            if safe_delete_path(p, home):
-                freed += sz
-                removed_files += cnt
-            else:
-                errors.append(f"删除失败: {p}")
-        elif op == "json_reset_list":
-            if p.is_file() and not p.is_symlink():
-                try:
-                    st = os.lstat(p)
-                    old_sz = st.st_size
-                    p.write_text("[]\n", encoding="utf-8")
-                    try:
-                        os.chown(p, st.st_uid, st.st_gid)
-                    except OSError:
-                        pass
-                    freed += max(0, old_sz - 3)
-                    removed_files += 1
-                except OSError as e:
-                    errors.append(f"重置失败 {p}: {e}")
-
-    return freed, removed_files, errors
-
-
-def show_detail(item: dict):
-    print("")
-    print(f"{C_BOLD}--- 明细：{item['name']}（用户：{item['user']}）---{C_NC}")
-    print(f"安全保留：{item['preserve']}")
-    rows = []
-    for act in item["actions"]:
-        cat_label = "聊天项目" if act["category"] == "chat" else "缓存垃圾"
-        rows.append((act["size"], cat_label, act["files"], str(act["path"])))
-    rows.sort(key=lambda r: r[0], reverse=True)
-    for sz, cat_label, fcnt, pstr in rows[:50]:
-        print(f"  {fmt_size(sz):>10}  [{cat_label}] ({fcnt} 文件)  {pstr}")
-    if len(rows) > 50:
-        print(f"  … 其余 {len(rows) - 50} 处已省略（共 {len(rows)} 处）")
-    print("")
-
-
-def print_report(items, clean_installed, multi_user: bool):
-    print("")
-    print(f"{C_BOLD}========== 本机 AI 客户端垃圾与缓存扫描结果 =========={C_NC}")
-    total_size = sum(x["size"] for x in items)
-    total_chat = sum(x["chat_size"] for x in items)
-    total_cache = sum(x["cache_size"] for x in items)
-
-    for idx, item in enumerate(items, 1):
-        utag = f" ({item['user']})" if multi_user else ""
-        rtag = f" {C_YELLOW}[运行中]{C_NC}" if item["running"] else ""
-        title = f"{item['name']}{utag}"
-        print(
-            f"  {C_CYAN}[{idx:2d}]{C_NC} {pad_right(title, 40)} "
-            f"{C_BOLD}{fmt_size(item['size']):>10}{C_NC}  "
-            f"({item['files']} 个文件){rtag}"
-        )
-        print(
-            f"       {C_DIM}聊天项目: {fmt_size(item['chat_size'])}  |  "
-            f"缓存与垃圾: {fmt_size(item['cache_size'])}  |  共 {len(item['actions'])} 处目录/文件{C_NC}"
-        )
-    if clean_installed:
-        names = ", ".join(
-            f"{c['name']}" + (f" ({c['user']})" if multi_user else "")
-            for c in clean_installed
-        )
-        print(f"  {C_DIM}已安装但当前已干净：{names}{C_NC}")
-
-    print("------------------------------------------------------")
-    print(
-        f"共检测到 {len(items)} 个可清理的 AI 客户端，预计可释放："
-        f"{C_BOLD}{fmt_size(total_size)}{C_NC} "
-        f"（聊天项目 {fmt_size(total_chat)} + 缓存垃圾 {fmt_size(total_cache)}）"
-    )
-    print(f"{C_DIM}安全说明：将清理全部缓存、日志、崩溃转储与聊天项目/会话记录，自动保留登录凭据、API Key、配置文件与插件/技能。{C_NC}")
-
-
-def run_clean(selected, multi_user: bool):
-    print("")
-    total_freed = 0
-    total_files = 0
-    all_errors = []
-    for it in selected:
-        freed, fcnt, errs = execute_clean_item(it)
-        total_freed += freed
-        total_files += fcnt
-        all_errors.extend(errs)
-        utag = f" ({it['user']})" if multi_user else ""
-        if errs:
-            print(
-                f"{C_YELLOW}⚠ {it['name']}{utag}：释放 {fmt_size(freed)}"
-                f"（{fcnt} 个文件），有 {len(errs)} 项跳过/失败{C_NC}"
-            )
-        else:
-            print(
-                f"{C_GREEN}✓ {it['name']}{utag}：已清理 {fcnt} 个文件，"
-                f"释放 {fmt_size(freed)}{C_NC}"
-            )
-
-    print("")
-    print(
-        f"{C_GREEN}{C_BOLD}✓ AI 客户端垃圾与缓存清理完成：共清理 {total_files} 个文件，"
-        f"释放 {fmt_size(total_freed)}。{C_NC}"
-    )
-    if all_errors:
-        print(f"{C_YELLOW}以下 {len(all_errors)} 项未能删除（可能正在被运行中的客户端占用或无权限）：{C_NC}")
-        for e in all_errors[:10]:
-            print(f"  - {e}")
-
-
-def parse_indices(tokens, max_n: int):
-    chosen = []
-    seen = set()
-    for tok in tokens:
-        if not tok:
-            continue
-        m = re.fullmatch(r"(\d+)-(\d+)", tok)
-        if m:
-            a, b = int(m.group(1)), int(m.group(2))
-            if a < 1 or b > max_n or a > b:
-                return None, f"编号超出范围：{tok}（有效范围 1-{max_n}）"
-            for i in range(a, b + 1):
-                if i not in seen:
-                    seen.add(i)
-                    chosen.append(i)
-        elif tok.isdigit():
-            i = int(tok)
-            if i < 1 or i > max_n:
-                return None, f"编号超出范围：{i}（有效范围 1-{max_n}）"
-            if i not in seen:
-                seen.add(i)
-                chosen.append(i)
-        else:
-            return None, f"无法识别的编号：{tok}"
-    return chosen, ""
-
-
-def main():
-    scan_only = False
-    auto_yes = False
-    custom_home = ""
-    args = sys.argv[1:]
-    i = 0
-    while i < len(args):
-        if args[i] == "--scan":
-            scan_only = True
-        elif args[i] in ("-y", "--yes"):
-            auto_yes = True
-        elif args[i] == "--home" and i + 1 < len(args):
-            custom_home = args[i + 1]
-            i += 1
-        i += 1
-
-    homes = discover_target_homes(custom_home)
-    if not homes:
-        print(f"{C_RED}✗ 未找到可扫描的用户目录。{C_NC}", file=sys.stderr)
-        return 1
-
-    scope_desc = ", ".join(f"{u}({h})" for u, h in homes)
-    print(f"{C_BLUE}正在扫描本机已安装的 AI 客户端（反重力 / Codex / Claude 等）…（范围：{scope_desc}）{C_NC}")
-    items, clean_installed = scan_all_ai_clients(homes, custom_home)
-
-    if not items:
-        if clean_installed:
-            names = "、".join(c["name"] for c in clean_installed)
-            print(f"{C_GREEN}✓ 已检测到以下 AI 客户端：{names}，目前全部很干净，无需清理！{C_NC}")
-        else:
-            print(f"{C_GREEN}✓ 本机未检测到已安装的反重力 / Codex / Claude 等 AI 客户端。{C_NC}")
-        return 0
-
-    multi_user = len({x["user"] for x in items}) > 1
-    print_report(items, clean_installed, multi_user)
-
-    if scan_only:
-        return 0
-
-    running_names = [it["name"] for it in items if it["running"]]
-    if running_names:
-        print(
-            f"{C_YELLOW}⚠ 检测到正在运行的客户端：{', '.join(running_names)}。"
-            f"建议先关闭客户端再清理，以免当前会话异常或个别占用文件无法删除。{C_NC}"
-        )
-
-    if auto_yes:
-        run_clean(items, multi_user)
-        return 0
-
-    while True:
-        print("")
-        print("操作说明：直接回车或输入 y 一键清理全部；输入 d <编号> 查看明细；输入 s <编号...> 仅清理指定项；输入 n 或 0 取消")
-        try:
-            raw = input("是否立即清理以上全部 AI 客户端的垃圾、缓存与聊天项目？[Y/n]: ").strip()
-        except EOFError:
-            print("已取消。")
-            return 0
-
-        low = raw.lower()
-        if low in ("n", "no", "0", "q", "quit"):
-            print(f"{C_BLUE}未执行清理，已返回。{C_NC}")
-            return 0
-        if low in ("", "y", "yes", "a", "all"):
-            run_clean(items, multi_user)
-            return 0
-        if low.startswith("d"):
-            m = re.fullmatch(r"d\s*(\d+)", low)
-            if not m:
-                print(f"{C_RED}✗ 查看明细请用：d <编号>（例如 d 1）{C_NC}")
-                continue
-            idx = int(m.group(1))
-            if idx < 1 or idx > len(items):
-                print(f"{C_RED}✗ 编号超出范围（1-{len(items)}）{C_NC}")
-                continue
-            show_detail(items[idx - 1])
-            continue
-        if low.startswith("s"):
-            rest = raw[1:].strip()
-            toks = [t for t in re.split(r"[\s,，]+", rest) if t]
-            chosen, err = parse_indices(toks, len(items))
-            if err or not chosen:
-                print(f"{C_RED}✗ {err or '请在 s 后面输入要清理的编号，例如 s 1 2'}{C_NC}")
-                continue
-            selected = [items[idx - 1] for idx in chosen]
-            run_clean(selected, multi_user)
-            return 0
-
-        print(f"{C_RED}✗ 无法识别的输入：{raw}（回车/y 清理全部，d <编号> 看明细，s <编号> 自选，0/n 取消）{C_NC}")
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-PY_CLEAN_AI_CLIENTS
-
-    "$py_bin" "$py_script" "$@"
-    rc=$?
-    rm -f "$py_script"
-    ERR_FILE=""
-    return "$rc"
-}
-
 # ==================== 主菜单 ====================
 show_menu() {
     local c=""
     while true; do
         echo ""
         echo "========== 服务器工具箱 =========="
-        echo " 1. 检测服务器配置"
-        echo " 2. 设置登录密码（只有密钥、没有密码时）"
-        echo " 3. 配置反重力 CLI（始终批准 / 立即发送 / 实时额度栏）"
-        echo " 4. 清理本机 CLI 聊天记录（Claude / 反重力 / Grok / Codex 等）"
-        echo " 5. 清理本机垃圾（一键安全清理 / 自选清理 / 硬盘占用排查）"
-        echo " 6. 管理本机 IPv4 / IPv6 出口（开启 / 禁止出站 / 优先级切换）"
-        echo " 7. 防止服务器 IP 送中（一键阻断谷歌定位上报域名）"
-        echo " 8. 重装系统 / 恢复出厂状态（一键真重装 / 容器原地软重置）"
-        echo " 9. 格式化 U 盘 / 移动存储（重建单分区 / 适配安卓电视盒子）"
-        echo "10. 清理 AI 客户端全部垃圾与缓存（反重力 / Codex / Claude 等，含聊天项目）"
+        echo " 1. 检测配置"
+        echo " 2. 设置登录密码"
+        echo " 3. 配置反重力 CLI"
+        echo " 4. 清理 AI 垃圾与聊天"
+        echo " 5. 清理系统垃圾"
+        echo " 6. IPv4 / IPv6 出口管理"
+        echo " 7. 防止 IP 送中"
+        echo " 8. 重装系统 / 恢复出厂"
+        echo " 9. 格式化 U 盘"
         echo " 0. 退出"
         echo "=================================="
-        read -rp "请选择 [0-10]: " c || { say_info "输入已结束，退出菜单"; return 0; }
+        read -rp "请选择 [0-9]: " c || { say_info "输入已结束，退出菜单"; return 0; }
         c="$(printf '%s' "$c" | tr -d '[:space:]')"
         case "$c" in
             1) check_server; pause || return 0 ;;
             2) set_login_password || true; pause || return 0 ;;
             3) configure_agy_cli || true; pause || return 0 ;;
-            4) clean_cli_chats || true; pause || return 0 ;;
+            4) clean_ai_clients || true; pause || return 0 ;;
             5) clean_system_junk || true ;;
             6) manage_ip_egress || true ;;
             7) manage_anti_loc || true ;;
             8) manage_reinstall_system || true ;;
             9) manage_usb_format || true ;;
-            10) clean_ai_clients || true; pause || return 0 ;;
             0) say_info "再见"; exit 0 ;;
-            *) say_err "请输入 0~10 的数字" ;;
+            *) say_err "请输入 0~9 的数字" ;;
         esac
     done
 }
@@ -9207,11 +8297,11 @@ main() {
             install_shortcut || true
             configure_agy_cli
             ;;
-        chat|chats)
+        chat|chats|ai-clean|aiclean|clean-ai|ai)
             shift || true
             self_update_if_installed "auto" "$action" "$@"
             install_shortcut || true
-            clean_cli_chats "$@"
+            clean_ai_clients "$@"
             ;;
         clean|junk)
             shift || true
@@ -9254,12 +8344,6 @@ main() {
             self_update_if_installed "auto" "$action" "$@"
             install_shortcut || true
             manage_usb_format "$@"
-            ;;
-        ai-clean|aiclean|clean-ai|ai)
-            shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
-            clean_ai_clients "$@"
             ;;
         ""|menu)
             self_update_if_installed "auto" "$@"
