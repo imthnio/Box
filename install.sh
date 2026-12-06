@@ -1057,11 +1057,273 @@ AGY_STATUSLINE_EOF
     fi
 }
 
+# 安装与接入 CuaDriver（trycua/cua）：GUI 桌面操控 MCP + 全局路由规则
+configure_agy_cua_driver() {
+    local user="$1" home_dir="$2" group="$3" py_bin="$4"
+    local os_name="" default_yes=0 prompt_text="" ans_rc=0
+    local default_cua_home="" existing_cua_home="" cua_home="" cua_bin=""
+    local gemini_cfg_dir="${home_dir}/.gemini/config"
+    local mcp_file="${gemini_cfg_dir}/mcp_config.json"
+    local gemini_md="${gemini_cfg_dir}/GEMINI.md"
+    local q_home="" q_bin="" need_install=1 cua_ver=""
+    local mcp_out="" mcp_state="" mcp_backup="" md_state=""
+
+    os_name="$(uname -s 2>/dev/null || echo "")"
+
+    # 若 mcp_config.json 已配置过 cua-driver，优先复用已有路径
+    if [ -f "$mcp_file" ]; then
+        existing_cua_home="$("$py_bin" -c '
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+try:
+    raw = p.read_text(encoding="utf-8").strip()
+    if not raw:
+        sys.exit(0)
+    d = json.loads(raw)
+    srv = (d.get("mcpServers") or {}).get("cua-driver") or {}
+    env_home = (srv.get("env") or {}).get("CUA_DRIVER_RS_HOME")
+    if isinstance(env_home, str) and env_home.strip():
+        print(env_home.strip())
+        sys.exit(0)
+    cmd = srv.get("command")
+    if isinstance(cmd, str) and cmd.strip():
+        cp = Path(cmd.strip())
+        if cp.parent.name == "bin":
+            print(str(cp.parent.parent))
+except Exception:
+    pass
+' "$mcp_file" 2>/dev/null || true)"
+    fi
+
+    if [ -n "$existing_cua_home" ]; then
+        default_cua_home="$existing_cua_home"
+    elif [ "$os_name" = "Darwin" ]; then
+        default_cua_home="${home_dir}/Movies/TV/cua"
+    else
+        default_cua_home="${home_dir}/.cua-driver"
+    fi
+
+    echo ""
+    if [ "$os_name" = "Darwin" ]; then
+        default_yes=1
+        prompt_text="是否同时安装/接入 CuaDriver（桌面 GUI 操控 MCP + 无界面/有界面分流规则）？[Y/n]: "
+    else
+        default_yes=0
+        prompt_text="是否同时安装/接入 CuaDriver（桌面 GUI 操控 MCP + 无界面/有界面分流规则，无界面服务器一般选 n）？[y/N]: "
+    fi
+
+    if ! ask_yes "$prompt_text" "$default_yes"; then
+        say_info "已跳过 CuaDriver 配置。"
+        AGY_CUA_SUMMARY="skipped"
+        return 0
+    fi
+
+    read -rp "CuaDriver 安装路径 [默认 ${default_cua_home}]: " cua_home || return 1
+    cua_home="$(printf '%s' "$cua_home" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [ -n "$cua_home" ] || cua_home="$default_cua_home"
+    case "$cua_home" in
+        "~") cua_home="$home_dir" ;;
+        "~/"*) cua_home="${home_dir}/${cua_home#~/}" ;;
+    esac
+    cua_home="${cua_home%/}"
+    [ -n "$cua_home" ] || cua_home="$default_cua_home"
+    cua_bin="${cua_home}/bin/cua-driver"
+
+    if [ -x "$cua_bin" ]; then
+        cua_ver="$(run_as_user "$user" "$(printf 'CUA_DRIVER_RS_HOME=%q %q --version 2>/dev/null || true' "$cua_home" "$cua_bin")" | tail -n 1 | tr -d '\r')"
+        say_ok "检测到已安装 CuaDriver：${cua_bin}（${cua_ver:-版本未知}）"
+        if ask_yes "是否重新下载/更新到最新版 CuaDriver？[y/N]: " 0; then
+            need_install=1
+        else
+            need_install=0
+        fi
+    fi
+
+    if [ "$need_install" -eq 1 ]; then
+        if ! command -v curl >/dev/null 2>&1; then
+            say_err "缺少 curl，无法下载 CuaDriver 安装脚本。"
+            AGY_CUA_SUMMARY="failed"
+            return 1
+        fi
+        say_info "正在安装/更新 CuaDriver 到 ${cua_home}…"
+        mkdir -p "${cua_home}/bin" || { say_err "无法创建目录：${cua_home}/bin"; AGY_CUA_SUMMARY="failed"; return 1; }
+        if [ "$(id -u)" -eq 0 ]; then
+            chown -R "${user}:${group}" "$cua_home" 2>/dev/null || true
+        fi
+        q_home="$(printf '%q' "$cua_home")"
+        q_bin="$(printf '%q' "${cua_home}/bin")"
+        if ! run_as_user "$user" "CUA_DRIVER_RS_HOME=${q_home} CUA_DRIVER_NO_CONNECT=1 CUA_DRIVER_NO_TEST=1 /bin/bash -c \"\$(curl -fsSL https://cua.ai/driver/install.sh)\" -- --bin-dir ${q_bin} --no-connect --no-test"; then
+            say_err "CuaDriver 安装失败，请检查网络连接后重试。"
+            AGY_CUA_SUMMARY="failed"
+            return 1
+        fi
+    fi
+
+    if [ ! -x "$cua_bin" ]; then
+        say_err "未找到可执行文件：${cua_bin}"
+        AGY_CUA_SUMMARY="failed"
+        return 1
+    fi
+
+    # 尝试安装 Antigravity 官方 cua-driver skill 包（失败不阻断）
+    run_as_user "$user" "$(printf 'CUA_DRIVER_RS_HOME=%q %q mcp-config --client antigravity >/dev/null 2>&1 || true' "$cua_home" "$cua_bin")"
+
+    # 合并写入 ~/.gemini/config/mcp_config.json
+    mkdir -p "$gemini_cfg_dir" || { say_err "无法创建目录：${gemini_cfg_dir}"; AGY_CUA_SUMMARY="failed"; return 1; }
+    mcp_out="$("$py_bin" - "$mcp_file" "$cua_bin" "$cua_home" <<'PY_UPDATE_MCP'
+import datetime
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+mcp_path = Path(sys.argv[1])
+cua_bin = sys.argv[2]
+cua_home = sys.argv[3]
+
+existed = mcp_path.is_file()
+data = {}
+if existed:
+    old_raw = mcp_path.read_text(encoding="utf-8")
+    if old_raw.strip():
+        loaded = json.loads(old_raw)
+        if not isinstance(loaded, dict):
+            raise ValueError("mcp_config.json 根节点不是 JSON 对象")
+        data = loaded
+
+new_data = dict(data)
+servers = dict(new_data.get("mcpServers") or {})
+if not isinstance(new_data.get("mcpServers", {}), dict):
+    servers = {}
+servers["cua-driver"] = {
+    "command": cua_bin,
+    "args": ["mcp"],
+    "env": {
+        "CUA_DRIVER_RS_HOME": cua_home,
+    },
+}
+new_data["mcpServers"] = servers
+
+if existed and new_data == data:
+    print("unchanged\t")
+    sys.exit(0)
+
+backup_path = ""
+if existed and mcp_path.stat().st_size > 0:
+    ts = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+    bp = mcp_path.with_name(f"mcp_config.json.bak.{ts}")
+    shutil.copy2(mcp_path, bp)
+    backup_path = str(bp)
+
+tmp = mcp_path.with_name(f".mcp_config.json.tmp.{os.getpid()}")
+tmp.write_text(json.dumps(new_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+os.chmod(tmp, 0o600)
+os.replace(tmp, mcp_path)
+print(("updated" if existed else "created") + "\t" + backup_path)
+PY_UPDATE_MCP
+    )" || {
+        say_err "写入 ${mcp_file} 失败（请检查原文件是否为合法 JSON）。"
+        AGY_CUA_SUMMARY="failed"
+        return 1
+    }
+    mcp_state="$(printf '%s' "$mcp_out" | awk -F'\t' '{print $1}')"
+    mcp_backup="$(printf '%s' "$mcp_out" | awk -F'\t' '{print $2}')"
+
+    # 写入/更新全局电脑操控分流规则到 ~/.gemini/config/GEMINI.md（保留用户已有其他规则）
+    md_state="$("$py_bin" - "$gemini_md" "$cua_home" "$cua_bin" "$os_name" <<'PY_UPDATE_GEMINI_MD'
+import os
+import re
+import sys
+from pathlib import Path
+
+md_path = Path(sys.argv[1])
+cua_home = sys.argv[2]
+cua_bin = sys.argv[3]
+os_name = sys.argv[4]
+
+BEGIN = "<!-- box-cua-driver-policy-begin -->"
+END = "<!-- box-cua-driver-policy-end -->"
+
+platform_note = "macOS" if os_name == "Darwin" else "host"
+app_note = ", app bundle: `/Applications/CuaDriver.app`" if os_name == "Darwin" else ""
+
+block = f"""{BEGIN}
+# Computer Control Policy
+
+Whenever a task involves controlling the user's {platform_note} computer:
+
+1. **Headless / Non-GUI tasks (无界面操作)**:
+   - Continue using the standard CLI, shell commands, scripts, file tools, and APIs as usual.
+   - Do not use GUI automation when a task can be completed cleanly without a graphical interface.
+
+2. **GUI / Desktop Interface tasks (有界面操作)**:
+   - Use **Cua Driver** (`trycua/cua`), installed at `{cua_home}` (CLI: `{cua_bin}`, MCP server: `cua-driver`{app_note}).
+   - Prefer the `cua-driver` MCP tools (when connected) or `{cua_bin} call` for inspecting and operating native GUI applications.
+   - Consult the installed `cua-driver` skill when needed for tool usage details.
+{END}"""
+
+existed = md_path.is_file()
+old_raw = md_path.read_text(encoding="utf-8") if existed else ""
+
+if BEGIN in old_raw and END in old_raw:
+    pattern = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END), re.DOTALL)
+    new_raw = pattern.sub(lambda _: block, old_raw, count=1)
+elif old_raw.strip().startswith("---\ndescription: Computer control routing rule") and "# Computer Control Policy" in old_raw:
+    new_raw = "---\ndescription: Computer control routing rule for headless vs GUI automation\n---\n\n" + block + "\n"
+elif old_raw.strip():
+    new_raw = old_raw.rstrip() + "\n\n" + block + "\n"
+else:
+    new_raw = "---\ndescription: Computer control routing rule for headless vs GUI automation\n---\n\n" + block + "\n"
+
+if existed and new_raw == old_raw:
+    print("unchanged")
+    sys.exit(0)
+
+tmp = md_path.with_name(f".GEMINI.md.tmp.{os.getpid()}")
+tmp.write_text(new_raw, encoding="utf-8")
+os.replace(tmp, md_path)
+print("updated" if existed else "created")
+PY_UPDATE_GEMINI_MD
+    )" || {
+        say_err "写入 ${gemini_md} 失败。"
+        AGY_CUA_SUMMARY="failed"
+        return 1
+    }
+
+    if [ "$(id -u)" -eq 0 ]; then
+        chown "${user}:${group}" "$gemini_cfg_dir" "$mcp_file" "$gemini_md" 2>/dev/null || true
+    fi
+    chmod 600 "$mcp_file" 2>/dev/null || true
+    chmod 644 "$gemini_md" 2>/dev/null || true
+
+    cua_ver="$(run_as_user "$user" "$(printf 'CUA_DRIVER_RS_HOME=%q %q --version 2>/dev/null || true' "$cua_home" "$cua_bin")" | tail -n 1 | tr -d '\r')"
+    if [ -n "$cua_ver" ]; then
+        say_ok "CuaDriver 自检通过：${cua_ver}"
+    else
+        say_warn "CuaDriver 已配置，但未能读取版本号，请检查 ${cua_bin}。"
+    fi
+
+    AGY_CUA_SUMMARY="configured"
+    AGY_CUA_HOME="$cua_home"
+    AGY_CUA_BIN="$cua_bin"
+    AGY_CUA_MCP_FILE="$mcp_file"
+    AGY_CUA_MCP_STATE="$mcp_state"
+    AGY_CUA_MCP_BACKUP="$mcp_backup"
+    AGY_CUA_MD_FILE="$gemini_md"
+    AGY_CUA_MD_STATE="$md_state"
+    AGY_CUA_OS="$os_name"
+    return 0
+}
+
 configure_agy_cli() {
     local default_user="root" user="" home_dir="" group="" py_bin=""
     local agy_bin="" agy_dir="" settings_file="" status_dir="" status_file=""
     local raw_models="" selected_model="" custom_model="" current_model=""
     local is_update=0 choice="" model_count=0 status_state="" settings_state=""
+    local AGY_CUA_SUMMARY="" AGY_CUA_HOME="" AGY_CUA_BIN="" AGY_CUA_MCP_FILE=""
+    local AGY_CUA_MCP_STATE="" AGY_CUA_MCP_BACKUP="" AGY_CUA_MD_FILE="" AGY_CUA_MD_STATE="" AGY_CUA_OS=""
 
     if [ ! -t 0 ]; then
         say_err "配置反重力 CLI 需要交互选择模型和思考档位，不能用管道运行。"
@@ -1073,6 +1335,7 @@ configure_agy_cli() {
     say_info "  - 默认模型与思考档位：由你现场选定，不替你挑推荐档；已配置过再次运行默认保留现模型并更新脚本"
     say_info "  - 工作中发新消息：立即发送进当前轮（Alt+M 可单次切回排队）"
     say_info "  - 底部实时额度栏：显示套餐名 + 5h 剩余/重置 + 周剩余/重置（不写已用，接近实时更新）"
+    say_info "  - CuaDriver 桌面操控（可选）：安装 trycua/cua 到指定目录，接入 MCP 并写入无界面/有界面分流规则"
     echo ""
 
     if [ "$(id -u)" -ne 0 ]; then
@@ -1332,6 +1595,9 @@ PY_UPDATE_SETTINGS
         fi
     fi
 
+    # 可选：安装/接入 CuaDriver（桌面 GUI 操控 MCP + 全局分流规则）
+    configure_agy_cua_driver "$user" "$home_dir" "$group" "$py_bin" || true
+
     echo ""
     if [ "$is_update" -eq 1 ]; then
         say_ok "反重力 CLI 配置更新完成："
@@ -1361,8 +1627,25 @@ PY_UPDATE_SETTINGS
     echo "  - 底部额度栏：优先用 agy 实时 stdin 推送，stdin 未变时按 30s（工作中）/ 60s（空闲）后台现查 /usage 取最新值，倒计时按实时时钟计算；显示套餐名 + 5h剩/重置 + 周剩/重置（不写已用）"
     echo "  - 回车与提示音：保持产品默认（Enter=发送，无自定义响铃）"
     echo "  - 仍会询问或拦截：模型主动澄清提问已保留；你写的 permissions.deny/ask 规则、受保护系统配置文件与目录信任确认仍生效"
-    if [ "$settings_state" != "unchanged" ]; then
-        say_warn "如果当前已打开 agy，请退出并重新启动 agy 使 settings.json 变更生效。"
+    if [ "$AGY_CUA_SUMMARY" = "configured" ]; then
+        echo "  - CuaDriver 桌面操控：已安装到 ${AGY_CUA_HOME}（入口：${AGY_CUA_BIN}）"
+        case "$AGY_CUA_MCP_STATE" in
+            created)   echo "  - CuaDriver MCP 配置：${AGY_CUA_MCP_FILE}（新建）" ;;
+            updated)   echo "  - CuaDriver MCP 配置：${AGY_CUA_MCP_FILE}（已更新）" ;;
+            unchanged) echo "  - CuaDriver MCP 配置：${AGY_CUA_MCP_FILE}（已是最新）" ;;
+        esac
+        [ -n "$AGY_CUA_MCP_BACKUP" ] && echo "  - MCP 旧配置备份：${AGY_CUA_MCP_BACKUP}"
+        case "$AGY_CUA_MD_STATE" in
+            created)   echo "  - 操控分流规则：${AGY_CUA_MD_FILE}（新建：无界面走 CLI/脚本，有界面走 CuaDriver）" ;;
+            updated)   echo "  - 操控分流规则：${AGY_CUA_MD_FILE}（已更新：无界面走 CLI/脚本，有界面走 CuaDriver）" ;;
+            unchanged) echo "  - 操控分流规则：${AGY_CUA_MD_FILE}（已是最新）" ;;
+        esac
+        if [ "$AGY_CUA_OS" = "Darwin" ]; then
+            say_info "  提示：macOS 首次使用 CuaDriver 请在终端运行：${AGY_CUA_BIN} permissions grant 授予辅助功能与录屏权限。"
+        fi
+    fi
+    if [ "$settings_state" != "unchanged" ] || [ "$AGY_CUA_MCP_STATE" = "created" ] || [ "$AGY_CUA_MCP_STATE" = "updated" ]; then
+        say_warn "如果当前已打开 agy，请退出并重新启动 agy 使配置与 MCP 变更生效。"
     fi
     return 0
 }
