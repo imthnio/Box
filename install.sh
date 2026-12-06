@@ -196,116 +196,352 @@ ask_yes() {
 }
 
 # ==================== 1. 检测服务器配置 ====================
-check_server() {
-    local os="" cpu_model="" cores="" mem="" disk="" ip="" region="" io="" errfile="" speed=""
+check_fmt_mb() {
+    local mb="${1:-0}"
+    awk -v m="$mb" 'BEGIN {
+        if (m >= 1048576) printf "%.2f TiB", m / 1048576.0
+        else if (m >= 1024) printf "%.1f GiB", m / 1024.0
+        else printf "%d MiB", m
+    }'
+}
 
-    say_info "开始体检。硬盘测试大约写 128MB，下载约 50MB、上传约 20MB，请稍等。"
-    echo "========== 服务器全能体检 =========="
+check_fmt_pct() {
+    local x10="${1:-0}"
+    awk -v v="$x10" 'BEGIN { printf "%.1f%%", v / 10.0 }'
+}
 
-    if [ -r /etc/os-release ]; then
-        os="$(grep -m1 '^PRETTY_NAME=' /etc/os-release | cut -d= -f2 | tr -d '"')"
-    fi
-    [ -n "$os" ] || os="未知"
-    echo "操作系统：${os}"
-    echo "CPU 架构：$(uname -m)"
-
-    if command -v lscpu >/dev/null 2>&1; then
-        cpu_model="$(LC_ALL=C lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/,"",$2);print $2;exit}')"
+check_bar() {
+    local pct_x10="${1:-0}" filled=0 empty=0 i=0 bar="" color="$C_GREEN" label="充裕"
+    [ "$pct_x10" -lt 0 ] && pct_x10=0
+    [ "$pct_x10" -gt 1000 ] && pct_x10=1000
+    filled=$(( (pct_x10 + 50) / 100 ))
+    [ "$filled" -gt 10 ] && filled=10
+    [ "$filled" -lt 0 ] && filled=0
+    empty=$(( 10 - filled ))
+    if [ "$pct_x10" -ge 850 ]; then
+        color="$C_RED"
+        label="吃紧"
+    elif [ "$pct_x10" -ge 700 ]; then
+        color="$C_YELLOW"
+        label="偏高"
+    elif [ "$pct_x10" -ge 400 ]; then
+        color="$C_GREEN"
+        label="正常"
     else
-        cpu_model="缺少 lscpu"
+        color="$C_GREEN"
+        label="很充裕"
     fi
-    [ -n "$cpu_model" ] || cpu_model="未知"
-    echo "CPU 型号：${cpu_model}"
+    for ((i = 0; i < filled; i++)); do bar="${bar}#"; done
+    for ((i = 0; i < empty; i++)); do bar="${bar}-"; done
+    printf '%b[%s] %s（%s）%b' "$color" "$bar" "$(check_fmt_pct "$pct_x10")" "$label" "$C_NC"
+}
 
-    if command -v nproc >/dev/null 2>&1; then
-        cores="$(nproc) 核"
+check_uptime_text() {
+    local secs=0 d=0 h=0 m=0 out=""
+    if [ -r /proc/uptime ]; then
+        secs="$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)"
+        d=$(( secs / 86400 ))
+        h=$(( (secs % 86400) / 3600 ))
+        m=$(( (secs % 3600) / 60 ))
+        [ "$d" -gt 0 ] && out="${d} 天 "
+        [ "$h" -gt 0 ] && out="${out}${h} 小时 "
+        out="${out}${m} 分钟"
+        printf '%s\n' "$out"
+    elif command -v uptime >/dev/null 2>&1; then
+        uptime | sed 's/^.*up[[:space:]]*//; s/,[[:space:]]*[0-9]* user.*$//'
     else
-        cores="缺少 nproc"
+        printf '%s\n' "未知"
     fi
-    echo "CPU 核心：${cores}"
+}
 
-    if command -v free >/dev/null 2>&1; then
-        mem="$(LC_ALL=C free -h | awk '/^Mem:/{ avail=$7; if (avail=="") avail=$4; print "总计 "$2"，已用 "$3"，可用 "avail }')"
+check_cpu_usage() {
+    # 输出：used_pct_x10 free_pct_x10
+    if [ -r /proc/stat ]; then
+        local a1="" a2=""
+        a1="$(awk '/^cpu /{print $2,$3,$4,$5,$6,$7,$8,$9; exit}' /proc/stat)"
+        sleep 0.5
+        a2="$(awk '/^cpu /{print $2,$3,$4,$5,$6,$7,$8,$9; exit}' /proc/stat)"
+        awk -v s1="$a1" -v s2="$a2" 'BEGIN {
+            split(s1, p1, " "); split(s2, p2, " ")
+            t1 = 0; t2 = 0
+            for (i = 1; i <= 8; i++) { t1 += p1[i]; t2 += p2[i] }
+            idle1 = p1[4] + p1[5]; idle2 = p2[4] + p2[5]
+            dt = t2 - t1; di = idle2 - idle1
+            if (dt <= 0) { print "0 1000"; exit }
+            used = int(((dt - di) * 1000) / dt + 0.5)
+            if (used < 0) used = 0
+            if (used > 1000) used = 1000
+            printf "%d %d\n", used, 1000 - used
+        }'
+    else
+        printf '0 1000\n'
     fi
-    [ -n "$mem" ] || mem="获取失败"
-    echo "运行内存：${mem}"
+}
 
+check_mem_swap_info() {
+    # 输出：mem_total mem_used mem_avail mem_pct_x10 swap_total swap_used swap_free swap_pct_x10（单位 MiB）
+    if [ -r /proc/meminfo ]; then
+        awk '
+            /^MemTotal:/     { mt = $2 }
+            /^MemAvailable:/ { ma = $2 }
+            /^MemFree:/      { mf = $2 }
+            /^SwapTotal:/    { st = $2 }
+            /^SwapFree:/     { sf = $2 }
+            END {
+                if (ma == 0) ma = mf
+                mt_m = int(mt / 1024); ma_m = int(ma / 1024)
+                mu_m = mt_m - ma_m; if (mu_m < 0) mu_m = 0
+                mp = (mt_m > 0) ? int((mu_m * 1000) / mt_m + 0.5) : 0
+                st_m = int(st / 1024); sf_m = int(sf / 1024)
+                su_m = st_m - sf_m; if (su_m < 0) su_m = 0
+                sp = (st_m > 0) ? int((su_m * 1000) / st_m + 0.5) : 0
+                printf "%d %d %d %d %d %d %d %d\n", mt_m, mu_m, ma_m, mp, st_m, su_m, sf_m, sp
+            }
+        ' /proc/meminfo
+    else
+        printf '0 0 0 0 0 0 0 0\n'
+    fi
+}
+
+check_disk_root_info() {
+    # 输出：total_mb used_mb avail_mb used_pct_x10
     if command -v df >/dev/null 2>&1; then
-        disk="$(LC_ALL=C df -h / | awk 'NR==2{print "总计 "$2"，已用 "$3"，剩余 "$4"（已用 "$5"）"}')"
-    fi
-    [ -n "$disk" ] || disk="获取失败"
-    echo "系统硬盘：${disk}"
-
-    echo -n "硬盘读写："
-    if ! command -v dd >/dev/null 2>&1; then
-        echo "缺少 dd"
+        LC_ALL=C df -Pm / 2>/dev/null | awk 'NR==2 {
+            tot = $2 + 0; used = $3 + 0; avail = $4 + 0
+            pct = (tot > 0) ? int((used * 1000) / tot + 0.5) : 0
+            printf "%d %d %d %d\n", tot, used, avail, pct
+        }'
     else
-        io="/tmp/test_io.$$"
-        IO_FILE="$io"
-        errfile="$(mktemp /tmp/test_io_err.XXXXXX)" || errfile=""
-        ERR_FILE="$errfile"
-        # 优先 fdatasync，把真正写进硬盘的速度算进去。老系统不认这个参数时再重测一次。
-        if [ -n "$errfile" ] && LC_ALL=C dd if=/dev/zero of="$io" bs=64k count=2048 conv=fdatasync >"$errfile" 2>&1; then
-            :
-        elif [ -n "$errfile" ] && LC_ALL=C dd if=/dev/zero of="$io" bs=64k count=2048 >"$errfile" 2>&1; then
-            :
-        fi
-        if [ -n "$errfile" ] && [ -s "$errfile" ]; then
-            speed="$(tail -n 1 "$errfile" | awk -F', ' '{ print $NF }')"
-            case "$speed" in
-                */s*) printf '%s\n' "$speed" ;;
-                *) echo "测速失败" ;;
-            esac
-        else
-            echo "测速失败"
-        fi
-        rm -f "$io"
-        [ -n "$errfile" ] && rm -f "$errfile"
-        IO_FILE=""
-        ERR_FILE=""
+        printf '0 0 0 0\n'
     fi
+}
 
-    if command -v curl >/dev/null 2>&1; then
-        ip="$(curl -s4 --max-time 5 ifconfig.me || true)"
+check_run_io_speed() {
+    local io="" errfile="" speed=""
+    if ! command -v dd >/dev/null 2>&1; then
+        CHECK_LAST_IO="缺少 dd"
+        return 0
     fi
-    [ -n "$ip" ] || ip="获取失败"
-    echo "公网 IP ：${ip}"
+    say_info "正在测试硬盘写入速度（写入 128MB 临时文件，测完自动删除）…"
+    io="/tmp/test_io.$$"
+    IO_FILE="$io"
+    errfile="$(mktemp /tmp/test_io_err.XXXXXX)" || errfile=""
+    ERR_FILE="$errfile"
+    if [ -n "$errfile" ] && LC_ALL=C dd if=/dev/zero of="$io" bs=64k count=2048 conv=fdatasync >"$errfile" 2>&1; then
+        :
+    elif [ -n "$errfile" ] && LC_ALL=C dd if=/dev/zero of="$io" bs=64k count=2048 >"$errfile" 2>&1; then
+        :
+    fi
+    if [ -n "$errfile" ] && [ -s "$errfile" ]; then
+        speed="$(tail -n 1 "$errfile" | awk -F', ' '{ print $NF }')"
+        case "$speed" in
+            */s*) CHECK_LAST_IO="$speed" ;;
+            *) CHECK_LAST_IO="测速失败" ;;
+        esac
+    else
+        CHECK_LAST_IO="测速失败"
+    fi
+    rm -f "$io"
+    [ -n "$errfile" ] && rm -f "$errfile"
+    IO_FILE=""
+    ERR_FILE=""
+    say_ok "硬盘读写：${CHECK_LAST_IO}"
+}
 
+check_run_net_speed() {
+    if ! command -v curl >/dev/null 2>&1; then
+        CHECK_LAST_DOWN="缺少 curl"
+        CHECK_LAST_UP="缺少 curl"
+        return 0
+    fi
+    say_info "正在测试下载网速（约 50MB）…"
+    CHECK_LAST_DOWN="$(curl -s -o /dev/null -w '%{speed_download}' --max-time 15 'https://speed.cloudflare.com/__down?bytes=50000000' \
+        | awk '{
+            if ($1+0 <= 0) { print "测速失败"; exit }
+            printf "%.1f Mbps（约 %.1f MB/s）\n", $1*8/1000000, $1/1048576
+          } END { if (NR==0) print "测速失败" }')"
+    say_ok "下载网速：${CHECK_LAST_DOWN}"
+
+    say_info "正在测试上传网速（约 20MB）…"
+    CHECK_LAST_UP="$(head -c 20000000 /dev/zero | curl -s -o /dev/null -w '%{speed_upload}' --max-time 15 -X POST --data-binary @- 'https://speed.cloudflare.com/__up' \
+        | awk '{
+            if ($1+0 <= 0) { print "测速失败"; exit }
+            printf "%.1f Mbps（约 %.1f MB/s）\n", $1*8/1000000, $1/1048576
+          } END { if (NR==0) print "测速失败" }')"
+    say_ok "上传网速：${CHECK_LAST_UP}"
+}
+
+check_fetch_ip_region() {
+    if [ -n "${CHECK_CACHED_IP:-}" ]; then
+        return 0
+    fi
     if command -v curl >/dev/null 2>&1; then
-        region="$(curl -s4 --max-time 5 'http://ip-api.com/line/?fields=country,city&lang=zh-CN' || true)"
-        if [ -n "$region" ]; then
+        CHECK_CACHED_IP="$(curl -s4 --max-time 4 ifconfig.me || true)"
+        CHECK_CACHED_REGION="$(curl -s4 --max-time 4 'http://ip-api.com/line/?fields=country,city&lang=zh-CN' || true)"
+        if [ -n "$CHECK_CACHED_REGION" ]; then
             if command -v paste >/dev/null 2>&1; then
-                region="$(printf '%s\n' "$region" | paste -sd ' ' -)"
+                CHECK_CACHED_REGION="$(printf '%s\n' "$CHECK_CACHED_REGION" | paste -sd ' ' -)"
             else
-                region="$(printf '%s\n' "$region" | awk 'NR>1{printf " "} {printf "%s"}')"
+                CHECK_CACHED_REGION="$(printf '%s\n' "$CHECK_CACHED_REGION" | awk 'NR>1{printf " "} {printf "%s"}')"
             fi
         fi
     fi
-    [ -n "$region" ] || region="获取失败"
-    echo "所在地区：${region}"
+    [ -n "${CHECK_CACHED_IP:-}" ] || CHECK_CACHED_IP="获取失败"
+    [ -n "${CHECK_CACHED_REGION:-}" ] || CHECK_CACHED_REGION="获取失败"
+}
 
-    echo -n "下载网速："
-    if ! command -v curl >/dev/null 2>&1; then
-        echo "缺少 curl"
+check_render_overview() {
+    local os="" arch="" arch_note="" cpu_model="" cores="" load1=""
+    local cpu_used=0 cpu_free=1000
+    local mt=0 mu=0 ma=0 mp=0 st=0 su=0 sf=0 sp=0
+    local dt=0 du=0 da=0 dp=0
+    local extra_disks="" line="" mnt="" et=0 eu=0 ea=0 ep=0
+
+    if [ -r /etc/os-release ]; then
+        os="$(grep -m1 '^PRETTY_NAME=' /etc/os-release | cut -d= -f2 | tr -d '"')"
+    elif [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+        os="macOS $(sw_vers -productVersion 2>/dev/null || true)"
+    fi
+    [ -n "$os" ] || os="未知"
+
+    arch="$(uname -m 2>/dev/null || echo 未知)"
+    case "$arch" in
+        aarch64|arm64) arch_note="（ARM 架构）" ;;
+        x86_64|amd64)  arch_note="（x86_64 架构）" ;;
+        *)             arch_note="" ;;
+    esac
+
+    if command -v lscpu >/dev/null 2>&1; then
+        cpu_model="$(LC_ALL=C lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/,"",$2);print $2;exit}')"
+    elif command -v sysctl >/dev/null 2>&1; then
+        cpu_model="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
+    fi
+    [ -n "$cpu_model" ] || cpu_model="未知"
+
+    if command -v nproc >/dev/null 2>&1; then
+        cores="$(nproc) 核"
+    elif command -v sysctl >/dev/null 2>&1; then
+        cores="$(sysctl -n hw.ncpu 2>/dev/null || echo "?") 核"
     else
-        curl -s -o /dev/null -w '%{speed_download}' --max-time 15 'https://speed.cloudflare.com/__down?bytes=50000000' \
-            | awk '{
-                if ($1+0 <= 0) { print "测速失败"; exit }
-                printf "%.1f Mbps（约 %.1f MB/s）\n", $1*8/1000000, $1/1048576
-              } END { if (NR==0) print "测速失败" }'
+        cores="未知"
     fi
 
-    echo -n "上传网速："
-    if ! command -v curl >/dev/null 2>&1; then
-        echo "缺少 curl"
-    else
-        head -c 20000000 /dev/zero | curl -s -o /dev/null -w '%{speed_upload}' --max-time 15 -X POST --data-binary @- 'https://speed.cloudflare.com/__up' \
-            | awk '{
-                if ($1+0 <= 0) { print "测速失败"; exit }
-                printf "%.1f Mbps（约 %.1f MB/s）\n", $1*8/1000000, $1/1048576
-              } END { if (NR==0) print "测速失败" }'
+    if [ -r /proc/loadavg ]; then
+        load1="$(awk '{print $1}' /proc/loadavg 2>/dev/null || true)"
     fi
-    echo "===================================="
+
+    read -r cpu_used cpu_free < <(check_cpu_usage)
+    read -r mt mu ma mp st su sf sp < <(check_mem_swap_info)
+    read -r dt du da dp < <(check_disk_root_info)
+    check_fetch_ip_region
+
+    echo ""
+    echo "================ 服务器全能体检 ================"
+    echo "【基本信息】"
+    echo "  操作系统：${os}"
+    echo "  系统架构：${arch}${arch_note}"
+    echo "  开机时长：$(check_uptime_text)"
+    echo "  公网 IP ：${CHECK_CACHED_IP}（${CHECK_CACHED_REGION}）"
+    echo ""
+    echo "【核心资源（已用 / 剩余一目了然）】"
+    echo "  CPU 型号：${cpu_model}（${cores}）"
+    printf '  CPU 占用：%s\n' "$(check_bar "$cpu_used")"
+    if [ -n "$load1" ]; then
+        echo "            已用 $(check_fmt_pct "$cpu_used") ｜ 剩余空闲 $(check_fmt_pct "$cpu_free") ｜ 1分钟负载 ${load1}"
+    else
+        echo "            已用 $(check_fmt_pct "$cpu_used") ｜ 剩余空闲 $(check_fmt_pct "$cpu_free")"
+    fi
+    echo ""
+
+    if [ "$mt" -gt 0 ]; then
+        printf '  运行内存：%s\n' "$(check_bar "$mp")"
+        echo "            总计 $(check_fmt_mb "$mt") ｜ 已用 $(check_fmt_mb "$mu")（$(check_fmt_pct "$mp")） ｜ 剩余可用 $(check_fmt_mb "$ma")（$(check_fmt_pct $((1000 - mp)))）"
+    else
+        echo "  运行内存：获取失败"
+    fi
+    echo ""
+
+    if [ "$st" -gt 0 ]; then
+        printf '  虚拟内存：%s\n' "$(check_bar "$sp")"
+        echo "            总计 $(check_fmt_mb "$st") ｜ 已用 $(check_fmt_mb "$su")（$(check_fmt_pct "$sp")） ｜ 剩余 $(check_fmt_mb "$sf")（$(check_fmt_pct $((1000 - sp)))）"
+    else
+        echo "  虚拟内存：未开启（总计 0 ｜ 剩余 0，物理内存够用时无需开启）"
+    fi
+    echo ""
+
+    if [ "$dt" -gt 0 ]; then
+        local da_pct=$(( (da * 1000 + dt / 2) / dt ))
+        printf '  系统硬盘：%s\n' "$(check_bar "$dp")"
+        echo "            总计 $(check_fmt_mb "$dt") ｜ 已用 $(check_fmt_mb "$du")（$(check_fmt_pct "$dp")） ｜ 剩余 $(check_fmt_mb "$da")（$(check_fmt_pct "$da_pct")）"
+    else
+        echo "  系统硬盘：获取失败"
+    fi
+
+    # 如果挂载了额外的数据盘，也一并展示已用与剩余
+    if command -v df >/dev/null 2>&1; then
+        extra_disks="$(LC_ALL=C df -Pm -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null | awk 'NR>1 && $1 ~ /^\/dev\// && $6 != "/" && $6 !~ /^\/boot/ && $6 !~ /^\/snap/ && $6 !~ /^\/efi/ {
+            tot=$2+0; used=$3+0; avail=$4+0; pct=(tot>0)?int((used*1000)/tot+0.5):0; apct=(tot>0)?int((avail*1000)/tot+0.5):0
+            printf "%s %d %d %d %d %d\n", $6, tot, used, avail, pct, apct
+        }' || true)"
+        if [ -n "$extra_disks" ]; then
+            while IFS=' ' read -r mnt et eu ea ep eap; do
+                [ -n "$mnt" ] || continue
+                echo "  数据盘 (${mnt})：总计 $(check_fmt_mb "$et") ｜ 已用 $(check_fmt_mb "$eu")（$(check_fmt_pct "$ep")） ｜ 剩余 $(check_fmt_mb "$ea")（$(check_fmt_pct "$eap")）"
+            done <<<"$extra_disks"
+        fi
+    fi
+
+    echo ""
+    echo "【速度体检】"
+    if [ -n "${CHECK_LAST_IO:-}" ] || [ -n "${CHECK_LAST_DOWN:-}" ] || [ -n "${CHECK_LAST_UP:-}" ]; then
+        echo "  硬盘读写：${CHECK_LAST_IO:-未测试}"
+        echo "  下载网速：${CHECK_LAST_DOWN:-未测试}"
+        echo "  上传网速：${CHECK_LAST_UP:-未测试}"
+    else
+        echo "  尚未测速（免流量秒开体检；如需测硬盘读写和网速，按 1 即可）"
+    fi
+    echo "================================================"
+}
+
+check_server() {
+    local sub="${1:-}" c=""
+    CHECK_LAST_IO=""
+    CHECK_LAST_DOWN=""
+    CHECK_LAST_UP=""
+    CHECK_CACHED_IP=""
+    CHECK_CACHED_REGION=""
+
+    if [ "$sub" = "full" ]; then
+        check_run_io_speed
+        check_run_net_speed
+        check_render_overview
+        return 0
+    fi
+
+    if [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
+        check_render_overview
+        return 0
+    fi
+
+    while true; do
+        check_render_overview
+        echo ""
+        echo " 1. 完整测速（测硬盘读写 + 下载/上传网速，约需 10 秒）"
+        echo " 2. 仅测网速（下载 + 上传）"
+        echo " 3. 仅测硬盘读写速度"
+        echo " 4. 刷新实时占用（重新采集 CPU / 内存 / 硬盘）"
+        echo " 0. 返回"
+        read -rp "请选择 [0-4]: " c || return 0
+        c="$(printf '%s' "$c" | tr -d '[:space:]')"
+        case "$c" in
+            1) check_run_io_speed; check_run_net_speed ;;
+            2) check_run_net_speed ;;
+            3) check_run_io_speed ;;
+            4) ;;
+            0|"") return 0 ;;
+            *) say_err "请输入 0~4 的数字" ;;
+        esac
+    done
 }
 
 # ==================== 2. 设置登录密码 ====================
@@ -9210,7 +9446,7 @@ show_menu() {
         read -rp "请选择 [0-10]: " c || { say_info "输入已结束，退出菜单"; return 0; }
         c="$(printf '%s' "$c" | tr -d '[:space:]')"
         case "$c" in
-            1) check_server; pause || return 0 ;;
+            1) check_server || true ;;
             2) set_login_password || true; pause || return 0 ;;
             3) configure_agy_cli || true; pause || return 0 ;;
             4) clean_ai_clients || true; pause || return 0 ;;
@@ -9234,10 +9470,11 @@ main() {
             return $?
             ;;
         check)
-            self_update_if_installed "auto" "$@"
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
             need_root
             install_shortcut || true
-            check_server
+            check_server "$@"
             ;;
         password)
             self_update_if_installed "auto" "$@"
