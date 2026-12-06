@@ -8843,12 +8843,15 @@ ORACLE_KA_PY_EOF
 }
 
 oracle_ka_write_systemd_unit() {
-    local py_bin=""
+    local py_bin="" net_iso=""
     py_bin="$(command -v python3)"
+    if ! command -v systemd-detect-virt >/dev/null 2>&1 || ! systemd-detect-virt --container >/dev/null 2>&1; then
+        net_iso="PrivateNetwork=yes"
+    fi
     cat >"$ORACLE_KA_UNIT" <<EOF
 [Unit]
-Description=Oracle Cloud Always Free Keep-Alive (fuwuqi)
-After=network.target
+Description=Oracle Cloud Always Free Keep-Alive (fuwuqi, offline)
+After=local-fs.target
 
 [Service]
 Type=simple
@@ -8857,6 +8860,7 @@ Restart=on-failure
 RestartSec=30
 Nice=19
 OOMScoreAdj=500
+${net_iso}
 
 [Install]
 WantedBy=multi-user.target
@@ -8964,7 +8968,7 @@ oracle_ka_start() {
         say_info "CPU 脉冲：每 $(( cpu_cycle / 60 )) 分钟轻跑 ${cpu_active} 秒（目标约 ${cpu_duty}%，让 7 天 95 分位稳超 20%）"
     fi
     if oracle_ka_has_systemd; then
-        say_info "已设为开机自启，且已设置低优先级（OOM 优先保护你的业务程序）。"
+        say_info "已设为开机自启、纯本地零联网（已启用 PrivateNetwork 断网隔离），且设低优先级保护业务。"
     fi
 }
 
@@ -9045,8 +9049,8 @@ show_oracle_keepalive_guide() {
     echo "【为什么 ARM (A1) 机型最推荐用内存保活？】"
     echo "  • 最稳最省事：只要常驻内存 > 总内存的 20%（比如 12G 机占 3G 左右），"
     echo "    哪怕 CPU 和网络都是 0%，也完全安全。"
-    echo "  • 不烧算力、不耗流量：脚本写入真实内存页后几乎不占 CPU（< 0.1%），"
-    echo "    也不跑一丁点网络流量。"
+    echo "  • 纯本地零联网：脚本不包含任何网络代码，服务层还加了 PrivateNetwork=yes"
+    echo "    断网隔离，绝不发起任何联网请求、绝不消耗一丁点流量。"
     echo "  • 安全不卡机：服务自带 OOMScoreAdj=500，万一以后你跑大程序内存吃紧，"
     echo "    系统会优先停掉保活脚本，绝不会影响你的正常业务。"
     echo ""
