@@ -13,6 +13,7 @@
 #   7. 防止 IP 送中
 #   8. 重装系统 / 恢复出厂
 #   9. 格式化 U 盘
+#  10. 甲骨文保活
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -8556,6 +8557,634 @@ manage_usb_format() {
     done
 }
 
+# ==================== 10. 甲骨文保活 ====================
+ORACLE_KA_DIR="/usr/local/lib/fuwuqi"
+ORACLE_KA_SCRIPT="${ORACLE_KA_DIR}/oracle_keepalive.py"
+ORACLE_KA_CONF_DIR="/etc/fuwuqi"
+ORACLE_KA_CONF="${ORACLE_KA_CONF_DIR}/oracle-keepalive.conf"
+ORACLE_KA_SERVICE="fuwuqi-oracle-keepalive"
+ORACLE_KA_UNIT="/etc/systemd/system/${ORACLE_KA_SERVICE}.service"
+ORACLE_KA_PIDFILE="/run/${ORACLE_KA_SERVICE}.pid"
+
+oracle_ka_has_systemd() {
+    command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]
+}
+
+oracle_ka_mem_info() {
+    # 输出：total_mb avail_mb used_mb pct_x10（百分比乘 10，避免浮点依赖）
+    awk '
+        /^MemTotal:/     { total = $2 }
+        /^MemAvailable:/ { avail = $2 }
+        /^MemFree:/      { free_kb = $2 }
+        END {
+            if (avail == 0) avail = free_kb
+            total_mb = int(total / 1024)
+            avail_mb = int(avail / 1024)
+            used_mb  = total_mb - avail_mb
+            if (used_mb < 0) used_mb = 0
+            pct_x10  = (total_mb > 0) ? int((used_mb * 1000) / total_mb) : 0
+            printf "%d %d %d %d\n", total_mb, avail_mb, used_mb, pct_x10
+        }
+    ' /proc/meminfo 2>/dev/null || printf '0 0 0 0\n'
+}
+
+oracle_ka_fmt_mb() {
+    local mb="${1:-0}"
+    awk -v m="$mb" 'BEGIN {
+        if (m >= 1024) printf "%.1f GiB", m / 1024.0
+        else printf "%d MiB", m
+    }'
+}
+
+oracle_ka_fmt_pct() {
+    local x10="${1:-0}"
+    awk -v v="$x10" 'BEGIN { printf "%.1f%%", v / 10.0 }'
+}
+
+oracle_ka_is_arm() {
+    case "$(uname -m 2>/dev/null || true)" in
+        aarch64|arm64) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+oracle_ka_default_mem_mb() {
+    local total_mb="$1" rec=0 max_safe=0
+    # 默认占总内存的 25%（稳稳超过 20% 安全线，同时更省内存更保险）
+    rec=$(( total_mb * 25 / 100 ))
+    max_safe=$(( total_mb * 65 / 100 ))
+    [ "$rec" -lt 256 ] && rec=256
+    [ "$rec" -gt "$max_safe" ] && [ "$max_safe" -ge 128 ] && rec="$max_safe"
+    printf '%d\n' "$rec"
+}
+
+oracle_ka_read_conf() {
+    ORACLE_KA_CFG_MODE=""
+    ORACLE_KA_CFG_MEM_MB=""
+    ORACLE_KA_CFG_CPU_DUTY=""
+    ORACLE_KA_CFG_CPU_CYCLE=""
+    ORACLE_KA_CFG_CPU_ACTIVE=""
+    if [ -r "$ORACLE_KA_CONF" ]; then
+        ORACLE_KA_CFG_MODE="$(awk -F= '/^MODE=/{print $2; exit}' "$ORACLE_KA_CONF" | tr -d '[:space:]')"
+        ORACLE_KA_CFG_MEM_MB="$(awk -F= '/^MEM_MB=/{print $2; exit}' "$ORACLE_KA_CONF" | tr -d '[:space:]')"
+        ORACLE_KA_CFG_CPU_DUTY="$(awk -F= '/^CPU_DUTY=/{print $2; exit}' "$ORACLE_KA_CONF" | tr -d '[:space:]')"
+        ORACLE_KA_CFG_CPU_CYCLE="$(awk -F= '/^CPU_CYCLE_SEC=/{print $2; exit}' "$ORACLE_KA_CONF" | tr -d '[:space:]')"
+        ORACLE_KA_CFG_CPU_ACTIVE="$(awk -F= '/^CPU_ACTIVE_SEC=/{print $2; exit}' "$ORACLE_KA_CONF" | tr -d '[:space:]')"
+    fi
+}
+
+oracle_ka_write_conf() {
+    local mode="$1" mem_mb="$2" cpu_duty="${3:-30}" cpu_cycle="${4:-900}" cpu_active="${5:-90}"
+    mkdir -p "$ORACLE_KA_CONF_DIR"
+    cat >"$ORACLE_KA_CONF" <<EOF
+# 甲骨文保活配置文件（由 服务器工具箱 自动生成）
+MODE=${mode}
+MEM_MB=${mem_mb}
+CPU_DUTY=${cpu_duty}
+CPU_CYCLE_SEC=${cpu_cycle}
+CPU_ACTIVE_SEC=${cpu_active}
+EOF
+    chmod 644 "$ORACLE_KA_CONF"
+}
+
+oracle_ka_get_pid() {
+    local pid=""
+    if oracle_ka_has_systemd; then
+        pid="$(systemctl show -p MainPID --value "$ORACLE_KA_SERVICE" 2>/dev/null || true)"
+        if [ -n "$pid" ] && [ "$pid" -gt 0 ] 2>/dev/null && kill -0 "$pid" 2>/dev/null; then
+            printf '%s\n' "$pid"
+            return 0
+        fi
+    fi
+    if [ -r "$ORACLE_KA_PIDFILE" ]; then
+        pid="$(tr -d '[:space:]' <"$ORACLE_KA_PIDFILE" 2>/dev/null || true)"
+        if [ -n "$pid" ] && [ "$pid" -gt 0 ] 2>/dev/null && kill -0 "$pid" 2>/dev/null; then
+            printf '%s\n' "$pid"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+oracle_ka_pid_rss_mb() {
+    local pid="$1" kb=0
+    [ -r "/proc/${pid}/status" ] || { printf '0\n'; return 0; }
+    kb="$(awk '/^VmRSS:/{print $2; exit}' "/proc/${pid}/status" 2>/dev/null || echo 0)"
+    printf '%d\n' $(( ${kb:-0} / 1024 ))
+}
+
+oracle_ka_mode_label() {
+    case "$1" in
+        mem)  printf '%s\n' "内存保活（不烧 CPU、不耗流量）" ;;
+        cpu)  printf '%s\n' "CPU 定时轻脉冲保活（每 15 分钟轻跑 90 秒）" ;;
+        both) printf '%s\n' "内存 + CPU 双重保活" ;;
+        *)    printf '%s\n' "未知" ;;
+    esac
+}
+
+oracle_ka_write_worker() {
+    mkdir -p "$ORACLE_KA_DIR"
+    cat >"$ORACLE_KA_SCRIPT" <<'ORACLE_KA_PY_EOF'
+#!/usr/bin/env python3
+"""Oracle Cloud Always Free keep-alive worker (memory resident + optional CPU pulse)."""
+
+import multiprocessing
+import os
+import signal
+import sys
+import time
+
+CONF_PATH = "/etc/fuwuqi/oracle-keepalive.conf"
+STOP = False
+
+
+def _handle_signal(signum, frame):
+    global STOP
+    STOP = True
+
+
+def load_config(path: str) -> dict:
+    cfg = {
+        "MODE": "mem",
+        "MEM_MB": 2048,
+        "CPU_DUTY": 30,
+        "CPU_CYCLE_SEC": 900,
+        "CPU_ACTIVE_SEC": 90,
+    }
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if k == "MODE":
+                    cfg[k] = v
+                elif k in cfg:
+                    try:
+                        cfg[k] = int(v)
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    return cfg
+
+
+def allocate_memory(target_mb: int) -> list:
+    """Allocate real resident anonymous RAM by filling non-zero bytes in 1MiB blocks."""
+    blocks = []
+    if target_mb <= 0:
+        return blocks
+    one_mb = b"\x5a" * (1024 * 1024)
+    chunk_mb = 32
+    allocated = 0
+    while allocated < target_mb and not STOP:
+        step = min(chunk_mb, target_mb - allocated)
+        buf = bytearray(step * 1024 * 1024)
+        for i in range(step):
+            start = i * 1024 * 1024
+            buf[start : start + 1024 * 1024] = one_mb
+        blocks.append(buf)
+        allocated += step
+    return blocks
+
+
+def touch_memory(blocks: list, tick: int) -> None:
+    """Lightly touch 1 byte per 4MiB so pages stay resident and are not swapped out."""
+    val = (tick % 250) + 1
+    step = 4 * 1024 * 1024
+    for buf in blocks:
+        n = len(buf)
+        for pos in range(0, n, step):
+            buf[pos] = val
+
+
+def _cpu_burn_worker(duration_sec: float, duty_pct: int, stop_ev) -> None:
+    duty = max(10, min(80, duty_pct)) / 100.0
+    slice_sec = 0.05
+    work_sec = slice_sec * duty
+    sleep_sec = slice_sec - work_sec
+    end_t = time.monotonic() + duration_sec
+    x = 1234567
+    while time.monotonic() < end_t and not stop_ev.is_set():
+        w_end = time.monotonic() + work_sec
+        while time.monotonic() < w_end:
+            x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+        if sleep_sec > 0 and not stop_ev.is_set():
+            time.sleep(sleep_sec)
+
+
+def run_cpu_pulse(duration_sec: int, duty_pct: int) -> None:
+    cores = max(1, os.cpu_count() or 1)
+    stop_ev = multiprocessing.Event()
+    procs = [
+        multiprocessing.Process(
+            target=_cpu_burn_worker,
+            args=(float(duration_sec), duty_pct, stop_ev),
+            daemon=True,
+        )
+        for _ in range(cores)
+    ]
+    for p in procs:
+        p.start()
+    end_t = time.monotonic() + duration_sec
+    while time.monotonic() < end_t and not STOP:
+        time.sleep(0.5)
+    if STOP:
+        stop_ev.set()
+    for p in procs:
+        p.join(timeout=2.0)
+        if p.is_alive():
+            p.terminate()
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    cfg = load_config(sys.argv[1] if len(sys.argv) > 1 else CONF_PATH)
+    mode = cfg.get("MODE", "mem")
+    mem_mb = int(cfg.get("MEM_MB", 0))
+    cpu_duty = int(cfg.get("CPU_DUTY", 30))
+    cpu_cycle = max(60, int(cfg.get("CPU_CYCLE_SEC", 900)))
+    cpu_active = max(10, min(cpu_cycle - 10, int(cfg.get("CPU_ACTIVE_SEC", 90))))
+
+    blocks = []
+    if mode in ("mem", "both") and mem_mb > 0:
+        blocks = allocate_memory(mem_mb)
+
+    tick = 0
+    last_touch = time.monotonic()
+    last_cpu = time.monotonic() - cpu_cycle + 5  # 启动后 5 秒先验证一次 CPU 脉冲
+
+    while not STOP:
+        now = time.monotonic()
+        if blocks and (now - last_touch >= 60.0):
+            tick += 1
+            touch_memory(blocks, tick)
+            last_touch = now
+
+        if mode in ("cpu", "both") and (now - last_cpu >= cpu_cycle):
+            run_cpu_pulse(cpu_active, cpu_duty)
+            last_cpu = time.monotonic()
+
+        time.sleep(1.0)
+
+    blocks.clear()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+ORACLE_KA_PY_EOF
+    chmod 755 "$ORACLE_KA_SCRIPT"
+}
+
+oracle_ka_write_systemd_unit() {
+    local py_bin=""
+    py_bin="$(command -v python3)"
+    cat >"$ORACLE_KA_UNIT" <<EOF
+[Unit]
+Description=Oracle Cloud Always Free Keep-Alive (fuwuqi)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=${py_bin} ${ORACLE_KA_SCRIPT} ${ORACLE_KA_CONF}
+Restart=on-failure
+RestartSec=30
+Nice=19
+OOMScoreAdj=500
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 644 "$ORACLE_KA_UNIT"
+    systemctl daemon-reload
+}
+
+oracle_ka_stop_internal() {
+    local pid=""
+    if oracle_ka_has_systemd; then
+        systemctl stop "$ORACLE_KA_SERVICE" >/dev/null 2>&1 || true
+        systemctl disable "$ORACLE_KA_SERVICE" >/dev/null 2>&1 || true
+        rm -f "$ORACLE_KA_UNIT"
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    if [ -r "$ORACLE_KA_PIDFILE" ]; then
+        pid="$(tr -d '[:space:]' <"$ORACLE_KA_PIDFILE" 2>/dev/null || true)"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            sleep 1
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+        rm -f "$ORACLE_KA_PIDFILE"
+    fi
+    pkill -f "$ORACLE_KA_SCRIPT" 2>/dev/null || true
+}
+
+oracle_ka_start() {
+    local mode="$1" mem_mb="$2" cpu_duty="${3:-30}" cpu_cycle="${4:-900}" cpu_active="${5:-90}"
+    local total_mb=0 avail_mb=0 used_mb=0 pct_x10=0 max_safe=0 pid="" rss_mb=0 i=0
+
+    need_root
+    if [ "$(uname -s 2>/dev/null || echo unknown)" != "Linux" ]; then
+        say_err "甲骨文保活仅支持 Linux 服务器。"
+        return 1
+    fi
+    ensure_python3 || return 1
+
+    # 先停掉旧进程，避免重复占用内存
+    oracle_ka_stop_internal
+    sleep 1
+
+    read -r total_mb avail_mb used_mb pct_x10 < <(oracle_ka_mem_info)
+    if [ "$mode" = "mem" ] || [ "$mode" = "both" ]; then
+        max_safe=$(( total_mb * 75 / 100 ))
+        if [ "$mem_mb" -le 0 ]; then
+            mem_mb="$(oracle_ka_default_mem_mb "$total_mb")"
+        fi
+        if [ "$mem_mb" -gt "$max_safe" ]; then
+            say_warn "设置的内存（$(oracle_ka_fmt_mb "$mem_mb")）超过总内存 75%，为防系统卡死，已自动限制为 $(oracle_ka_fmt_mb "$max_safe")。"
+            mem_mb="$max_safe"
+        fi
+        if [ "$avail_mb" -le $(( mem_mb + 256 )) ]; then
+            say_warn "当前可用内存仅 $(oracle_ka_fmt_mb "$avail_mb")，分配 $(oracle_ka_fmt_mb "$mem_mb") 偏紧；已保留 256 MiB 缓冲。"
+            mem_mb=$(( avail_mb - 256 ))
+            if [ "$mem_mb" -lt 128 ]; then
+                say_err "当前可用内存不足，机器本身内存占用已经很高，无需再额外占内存。"
+                return 1
+            fi
+        fi
+    fi
+
+    oracle_ka_write_worker
+    oracle_ka_write_conf "$mode" "$mem_mb" "$cpu_duty" "$cpu_cycle" "$cpu_active"
+
+    say_info "正在启动甲骨文保活服务（$(oracle_ka_mode_label "$mode")）…"
+    if oracle_ka_has_systemd; then
+        oracle_ka_write_systemd_unit
+        if ! systemctl enable --now "$ORACLE_KA_SERVICE" >/dev/null 2>&1; then
+            say_err "systemd 启动失败，请查看：systemctl status ${ORACLE_KA_SERVICE}"
+            return 1
+        fi
+    else
+        nohup python3 "$ORACLE_KA_SCRIPT" "$ORACLE_KA_CONF" >/dev/null 2>&1 &
+        echo "$!" >"$ORACLE_KA_PIDFILE"
+        say_warn "未检测到 systemd，已以后台进程方式启动（重启服务器后不会自动恢复）。"
+    fi
+
+    # 等待进程分配内存完成（最多等 6 秒）
+    for i in 1 2 3 4 5 6; do
+        sleep 1
+        pid="$(oracle_ka_get_pid 2>/dev/null || true)"
+        if [ -n "$pid" ]; then
+            rss_mb="$(oracle_ka_pid_rss_mb "$pid")"
+            if [ "$mode" = "cpu" ] || [ "$rss_mb" -ge $(( mem_mb * 85 / 100 )) ]; then
+                break
+            fi
+        fi
+    done
+
+    pid="$(oracle_ka_get_pid 2>/dev/null || true)"
+    if [ -z "$pid" ]; then
+        say_err "保活进程未能保持运行，请检查系统内存或日志：journalctl -u ${ORACLE_KA_SERVICE} -n 20"
+        return 1
+    fi
+
+    rss_mb="$(oracle_ka_pid_rss_mb "$pid")"
+    read -r total_mb avail_mb used_mb pct_x10 < <(oracle_ka_mem_info)
+    say_ok "甲骨文保活已开启！（PID ${pid}）"
+    if [ "$mode" = "mem" ] || [ "$mode" = "both" ]; then
+        say_info "脚本实占内存：$(oracle_ka_fmt_mb "$rss_mb") ｜ 整机内存占用：$(oracle_ka_fmt_mb "$used_mb") / $(oracle_ka_fmt_mb "$total_mb")（$(oracle_ka_fmt_pct "$pct_x10")）"
+    fi
+    if [ "$mode" = "cpu" ] || [ "$mode" = "both" ]; then
+        say_info "CPU 脉冲：每 $(( cpu_cycle / 60 )) 分钟轻跑 ${cpu_active} 秒（目标约 ${cpu_duty}%，让 7 天 95 分位稳超 20%）"
+    fi
+    if oracle_ka_has_systemd; then
+        say_info "已设为开机自启，且已设置低优先级（OOM 优先保护你的业务程序）。"
+    fi
+}
+
+oracle_ka_disable() {
+    local total_mb=0 avail_mb=0 used_mb=0 pct_x10=0
+    need_root
+    oracle_ka_stop_internal
+    rm -f "$ORACLE_KA_SCRIPT" "$ORACLE_KA_CONF"
+    sleep 1
+    read -r total_mb avail_mb used_mb pct_x10 < <(oracle_ka_mem_info)
+    say_ok "甲骨文保活已关闭，后台服务与脚本已清理。"
+    say_info "当前整机内存占用：$(oracle_ka_fmt_mb "$used_mb") / $(oracle_ka_fmt_mb "$total_mb")（$(oracle_ka_fmt_pct "$pct_x10")）"
+}
+
+show_oracle_keepalive_status() {
+    local arch="" total_mb=0 avail_mb=0 used_mb=0 pct_x10=0 safe_mb=0 rec_mb=0
+    local pid="" rss_mb=0 enabled_txt=""
+
+    arch="$(uname -m 2>/dev/null || echo unknown)"
+    read -r total_mb avail_mb used_mb pct_x10 < <(oracle_ka_mem_info)
+    safe_mb=$(( total_mb * 20 / 100 ))
+    rec_mb="$(oracle_ka_default_mem_mb "$total_mb")"
+    oracle_ka_read_conf
+    pid="$(oracle_ka_get_pid 2>/dev/null || true)"
+
+    echo ""
+    echo "========== 甲骨文 (Oracle Cloud) 一键保活 =========="
+    if oracle_ka_is_arm; then
+        echo " 本机架构：${arch}（ARM / A1 机型，最推荐用内存保活）"
+    else
+        echo " 本机架构：${arch}（非 ARM 机型，甲骨文内存规则仅限 A1，推荐 CPU 保活）"
+    fi
+
+    if [ "$pct_x10" -ge 200 ]; then
+        printf ' 内存状态：已用 %s / 总计 %s（%b%s｜✓ 已超过 20%% 安全线%b）\n' \
+            "$(oracle_ka_fmt_mb "$used_mb")" "$(oracle_ka_fmt_mb "$total_mb")" \
+            "$C_GREEN" "$(oracle_ka_fmt_pct "$pct_x10")" "$C_NC"
+    else
+        printf ' 内存状态：已用 %s / 总计 %s（%b%s｜低于 20%% 安全线，需 > %s%b）\n' \
+            "$(oracle_ka_fmt_mb "$used_mb")" "$(oracle_ka_fmt_mb "$total_mb")" \
+            "$C_YELLOW" "$(oracle_ka_fmt_pct "$pct_x10")" "$(oracle_ka_fmt_mb "$safe_mb")" "$C_NC"
+    fi
+
+    if [ -n "$pid" ]; then
+        rss_mb="$(oracle_ka_pid_rss_mb "$pid")"
+        if oracle_ka_has_systemd && systemctl is-enabled "$ORACLE_KA_SERVICE" >/dev/null 2>&1; then
+            enabled_txt="开机自启已开启"
+        else
+            enabled_txt="后台运行中"
+        fi
+        printf ' 保活状态：%b✓ 运行中%b（%s｜PID %s）\n' "$C_GREEN" "$C_NC" "$enabled_txt" "$pid"
+        echo " 当前模式：$(oracle_ka_mode_label "${ORACLE_KA_CFG_MODE:-mem}")"
+        if [ "${ORACLE_KA_CFG_MODE:-mem}" = "mem" ] || [ "${ORACLE_KA_CFG_MODE:-mem}" = "both" ]; then
+            echo " 内存占用：目标 $(oracle_ka_fmt_mb "${ORACLE_KA_CFG_MEM_MB:-0}") ｜ 脚本实占 $(oracle_ka_fmt_mb "$rss_mb")"
+        fi
+    else
+        printf ' 保活状态：%b未开启%b\n' "$C_YELLOW" "$C_NC"
+        if oracle_ka_is_arm; then
+            echo " 自动方案：内存常驻约 $(oracle_ka_fmt_mb "$rec_mb")（总内存 25%，不烧 CPU、不耗流量）"
+        else
+            echo " 自动方案：CPU 定时轻脉冲（每 15 分钟轻跑 90 秒约 30% 负载）"
+        fi
+    fi
+    echo "===================================================="
+}
+
+show_oracle_keepalive_guide() {
+    echo ""
+    echo "========== 甲骨文保活原理（小白 1 分钟看懂） =========="
+    echo " 甲骨文免费机（Always Free）在连续 7 天内，如果以下 3 个条件【同时】"
+    echo " 都低于 20%，就可能被判定为空闲实例并回收："
+    echo "   1. CPU 利用率（7 天 95 分位） < 20%"
+    echo "   2. 网络带宽利用率             < 20%"
+    echo "   3. 内存利用率（ARM A1 机型）  < 20%"
+    echo ""
+    echo " 只要任意 1 项超过 20%，就不算空闲，不会被回收！"
+    echo ""
+    echo "【为什么 ARM (A1) 机型最推荐用内存保活？】"
+    echo "  • 最稳最省事：只要常驻内存 > 总内存的 20%（比如 12G 机占 3G 左右），"
+    echo "    哪怕 CPU 和网络都是 0%，也完全安全。"
+    echo "  • 不烧算力、不耗流量：脚本写入真实内存页后几乎不占 CPU（< 0.1%），"
+    echo "    也不跑一丁点网络流量。"
+    echo "  • 安全不卡机：服务自带 OOMScoreAdj=500，万一以后你跑大程序内存吃紧，"
+    echo "    系统会优先停掉保活脚本，绝不会影响你的正常业务。"
+    echo ""
+    echo "【为什么不用网络保活？】"
+    echo "  • 网络 20% 指的是峰值带宽利用率（例如 2Gbps 的 20% = 400Mbps），"
+    echo "    持续跑不仅不现实，还会很快把每月 10TB 免费流量烧光。"
+    echo ""
+    echo "【为什么 x86 (AMD) 机型建议用 CPU 保活？】"
+    echo "  • 甲骨文官方规则里「内存 < 20%」仅针对 ARM (A1) 机型；"
+    echo "    x86 机型只看 CPU 和网络，所以选 CPU 定时轻脉冲更稳妥。"
+    echo "======================================================"
+}
+
+oracle_ka_enable_recommended() {
+    local total_mb=0 avail_mb=0 used_mb=0 pct_x10=0 rec_mb=0
+    read -r total_mb avail_mb used_mb pct_x10 < <(oracle_ka_mem_info)
+    rec_mb="$(oracle_ka_default_mem_mb "$total_mb")"
+
+    if oracle_ka_is_arm; then
+        say_info "自动识别为 ARM (A1) 机型，总内存 $(oracle_ka_fmt_mb "$total_mb")，自动分配 25%（约 $(oracle_ka_fmt_mb "$rec_mb")）进行内存保活。"
+        oracle_ka_start "mem" "$rec_mb" 30 900 90
+    else
+        say_info "自动识别为非 ARM 机型（$(uname -m 2>/dev/null || echo unknown)），自动启用 CPU 定时轻脉冲保活。"
+        oracle_ka_start "cpu" 0 30 900 90
+    fi
+}
+
+oracle_ka_custom_wizard() {
+    local total_mb=0 avail_mb=0 used_mb=0 pct_x10=0 rec_mb=0
+    local mode_choice="" mode="mem" mem_input="" mem_mb=0
+
+    read -r total_mb avail_mb used_mb pct_x10 < <(oracle_ka_mem_info)
+    rec_mb="$(oracle_ka_default_mem_mb "$total_mb")"
+
+    echo ""
+    echo "请选择保活模式："
+    if oracle_ka_is_arm; then
+        echo " 1. 仅内存保活（ARM 推荐：不烧 CPU、不耗流量）"
+        echo " 2. 仅 CPU 轻脉冲保活（每 15 分钟轻跑 90 秒）"
+        echo " 3. 内存 + CPU 双重保活（最保险）"
+    else
+        echo " 1. 仅内存保活（仅 ARM A1 机型有效）"
+        echo " 2. 仅 CPU 轻脉冲保活（x86 推荐：每 15 分钟轻跑 90 秒）"
+        echo " 3. 内存 + CPU 双重保活"
+    fi
+    echo " 0. 取消"
+    read -rp "请选择 [0-3]: " mode_choice || return 0
+    mode_choice="$(printf '%s' "$mode_choice" | tr -d '[:space:]')"
+    case "$mode_choice" in
+        1) mode="mem" ;;
+        2) mode="cpu" ;;
+        3) mode="both" ;;
+        0|"") say_info "已取消。"; return 0 ;;
+        *) say_err "无效选择。"; return 1 ;;
+    esac
+
+    if [ "$mode" = "mem" ] || [ "$mode" = "both" ]; then
+        echo ""
+        echo "当前总内存 $(oracle_ka_fmt_mb "$total_mb")，20% 安全线约 $(oracle_ka_fmt_mb $(( total_mb * 20 / 100 )))。"
+        read -rp "请输入要常驻占用的内存大小（单位 GB，如 3 或 3.5，直接回车用推荐值 $(oracle_ka_fmt_mb "$rec_mb")）: " mem_input || return 0
+        mem_input="$(printf '%s' "$mem_input" | tr -d '[:space:]')"
+        if [ -z "$mem_input" ]; then
+            mem_mb="$rec_mb"
+        elif awk -v v="$mem_input" 'BEGIN { exit !(v ~ /^[0-9]+(\.[0-9]+)?$/ && v+0 > 0) }'; then
+            mem_mb="$(awk -v v="$mem_input" 'BEGIN { printf "%d\n", int(v * 1024 + 0.5) }')"
+        else
+            say_err "请输入合法的数字（例如 3 或 3.5）。"
+            return 1
+        fi
+    fi
+
+    oracle_ka_start "$mode" "$mem_mb" 30 900 90
+}
+
+manage_oracle_keepalive() {
+    local sub="${1:-}" c=""
+
+    if [ "$(uname -s 2>/dev/null || echo unknown)" != "Linux" ]; then
+        say_err "甲骨文保活仅支持 Linux 云服务器（当前系统：$(uname -s 2>/dev/null || echo unknown)）。"
+        return 1
+    fi
+
+    case "$sub" in
+        status)
+            show_oracle_keepalive_status
+            return 0
+            ;;
+        on|enable|start)
+            need_root
+            oracle_ka_enable_recommended
+            return $?
+            ;;
+        off|disable|stop)
+            need_root
+            oracle_ka_disable
+            return $?
+            ;;
+        guide|help)
+            show_oracle_keepalive_guide
+            return 0
+            ;;
+        "")
+            ;;
+        *)
+            say_err "未知子参数：${sub}（可用：fuwuqi oracle [status|on|off|guide]）"
+            return 1
+            ;;
+    esac
+
+    if [ ! -t 0 ] && [ "${FUWUQI_ALLOW_NONTTY:-0}" != "1" ]; then
+        say_err "交互菜单需要终端输入；命令行可直接执行：fuwuqi oracle status / on / off"
+        return 1
+    fi
+
+    need_root
+    while true; do
+        show_oracle_keepalive_status
+        echo ""
+        echo " 1. 一键开启保活（推荐：自动适配本机配置，开机自启）"
+        echo " 2. 一键关闭保活（立即停止并释放内存，删除后台服务）"
+        echo " 3. 自定义设置（修改占用内存大小 / 切换保活模式）"
+        echo " 4. 查看保活原理与避坑说明（小白必看）"
+        echo " 5. 刷新当前状态"
+        echo " 0. 返回"
+        read -rp "请选择 [0-5]: " c || return 0
+        c="$(printf '%s' "$c" | tr -d '[:space:]')"
+        case "$c" in
+            1) oracle_ka_enable_recommended || true; pause || return 0 ;;
+            2) oracle_ka_disable || true; pause || return 0 ;;
+            3) oracle_ka_custom_wizard || true; pause || return 0 ;;
+            4) show_oracle_keepalive_guide; pause || return 0 ;;
+            5) ;;
+            0|"") return 0 ;;
+            *) say_err "请输入 0~5 的数字" ;;
+        esac
+    done
+}
+
 # ==================== 主菜单 ====================
 show_menu() {
     local c=""
@@ -8571,9 +9200,10 @@ show_menu() {
         echo " 7. 防止 IP 送中"
         echo " 8. 重装系统 / 恢复出厂"
         echo " 9. 格式化 U 盘"
+        echo "10. 甲骨文保活"
         echo " 0. 退出"
         echo "=================================="
-        read -rp "请选择 [0-9]: " c || { say_info "输入已结束，退出菜单"; return 0; }
+        read -rp "请选择 [0-10]: " c || { say_info "输入已结束，退出菜单"; return 0; }
         c="$(printf '%s' "$c" | tr -d '[:space:]')"
         case "$c" in
             1) check_server; pause || return 0 ;;
@@ -8585,8 +9215,9 @@ show_menu() {
             7) manage_anti_loc || true ;;
             8) manage_reinstall_system || true ;;
             9) manage_usb_format || true ;;
+            10) manage_oracle_keepalive || true ;;
             0) say_info "再见"; exit 0 ;;
-            *) say_err "请输入 0~9 的数字" ;;
+            *) say_err "请输入 0~10 的数字" ;;
         esac
     done
 }
@@ -8663,6 +9294,12 @@ main() {
             install_shortcut || true
             manage_usb_format "$@"
             ;;
+        oracle|keepalive|oci)
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
+            install_shortcut || true
+            manage_oracle_keepalive "$@"
+            ;;
         ""|menu)
             self_update_if_installed "auto" "$@"
             if [ ! -t 0 ]; then
@@ -8675,7 +9312,7 @@ main() {
             show_menu
             ;;
         *)
-            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / usb / ai-clean / update）"
+            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / usb / oracle / ai-clean / update）"
             exit 1
             ;;
     esac
