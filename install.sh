@@ -7498,7 +7498,10 @@ reinstall_cancel_staged() {
         say_ok "已成功取消重装任务！系统引导已恢复原样，重启将正常进入当前系统。"
         return 0
     else
-        say_err "执行 reset 失败，请检查上方输出。"
+        rm -f /boot/reinstall-vmlinuz /boot/reinstall-initrd \
+              /boot/limine/reinstall-vmlinuz /boot/limine/reinstall-initrd \
+              "$REINSTALL_PENDING_FILE"
+        say_err "执行 reset 失败，已尝试手动清理引导临时文件，请检查上方输出与 grub 配置。"
         return 1
     fi
 }
@@ -7617,7 +7620,7 @@ reinstall_run_netboot() {
     local os_info="" os_pretty="" os_id="" os_ver="" t_distro="" t_ver="" t_sup=0 t_extra=""
     local mem_info="" mem_tot=0 mem_avail=0 min_ram=256
     local disk_info="" disk_tot=0 disk_avail=0 boot_avail=0
-    local v4_st="" ans_rc=0
+    local v4_st="" v6_st="" ans_rc=0
     local auth_choice="" pw1="" pw2="" pw_generated=0
     local existing_keys="" key_cnt=0 key_sub="" key_input="" key_tmp=""
     local ssh_port="" new_port="" no_cloud_kernel=0
@@ -7651,13 +7654,15 @@ reinstall_run_netboot() {
     fi
 
     v4_st="$(ipv4_fw_status)"
-    if [ "$v4_st" != "none" ]; then
+    v6_st="$(ipv6_fw_status)"
+    if [ "$v4_st" != "none" ] || [ "$v6_st" != "none" ]; then
         echo ""
-        say_warn "检测到本机 IPv4 出站已被工具箱禁止（${v4_st}），重装下载系统镜像很可能会失败！"
-        ask_yes "是否先放通 IPv4 出口再继续重装？[Y/n]: " 1
+        say_warn "检测到本机网络出站已被工具箱拦截（IPv4:${v4_st} / IPv6:${v6_st}），重装下载系统镜像很可能会失败！"
+        ask_yes "是否先放通 IPv4/IPv6 出口再继续重装？[Y/n]: " 1
         ans_rc=$?
         if [ "$ans_rc" -eq 0 ]; then
-            ipv4_egress_enable || true
+            [ "$v4_st" != "none" ] && { ipv4_egress_enable || true; }
+            [ "$v6_st" != "none" ] && { ipv6_egress_enable || true; }
         fi
     fi
 
@@ -7819,6 +7824,7 @@ reinstall_run_netboot() {
     echo ""
     read -rp "重装后的 SSH 端口（1~65535，回车默认沿用当前端口 ${ssh_port}）: " new_port || {
         [ -n "$key_tmp" ] && rm -f "$key_tmp"
+        ERR_FILE=""
         return 1
     }
     new_port="$(printf '%s' "$new_port" | tr -d '[:space:]')"
@@ -7827,12 +7833,14 @@ reinstall_run_netboot() {
             *[!0-9]*)
                 say_err "端口必须是数字。"
                 [ -n "$key_tmp" ] && rm -f "$key_tmp"
+                ERR_FILE=""
                 return 1
                 ;;
         esac
         if [ "$new_port" -lt 1 ] || [ "$new_port" -gt 65535 ]; then
             say_err "端口范围必须在 1~65535 之间。"
             [ -n "$key_tmp" ] && rm -f "$key_tmp"
+            ERR_FILE=""
             return 1
         fi
         ssh_port="$new_port"
@@ -7884,10 +7892,12 @@ reinstall_run_netboot() {
     printf '%b============================================================%b\n' "$C_RED" "$C_NC"
     read -rp "确认无误，请输入大写 REINSTALL 开始准备（其他任意输入取消）: " confirm_word || {
         [ -n "$key_tmp" ] && rm -f "$key_tmp"
+        ERR_FILE=""
         return 1
     }
     if [ "$confirm_word" != "REINSTALL" ]; then
         [ -n "$key_tmp" ] && rm -f "$key_tmp"
+        ERR_FILE=""
         say_info "未输入 REINSTALL，已安全取消，系统未做任何改动。"
         return 1
     fi
@@ -7895,6 +7905,7 @@ reinstall_run_netboot() {
     # 7. 下载并调用 bin456789/reinstall
     if ! reinstall_download_engine; then
         [ -n "$key_tmp" ] && rm -f "$key_tmp"
+        ERR_FILE=""
         return 1
     fi
 
@@ -7958,17 +7969,33 @@ EOF
     return 0
 }
 
-# 安全删除封装：严禁删除根路径、系统核心目录或 SSH 目录
+# 安全删除封装：严禁删除根路径、系统核心目录、SSH 目录或工具箱自身
 reinstall_safe_rm() {
     local target="$1"
     [ -n "$target" ] || return 1
     case "$target" in
-        /|/root|/root/|/root/.ssh|/root/.ssh/*|/home|/home/|/etc|/etc/*|/var|/var/|/usr|/usr/|/usr/local|/usr/local/|/usr/local/bin|/bin|/sbin|/lib|/lib64|/boot|/boot/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/run|/run/*|/tmp|/tmp/|/var/tmp|/var/tmp/|/var/log|/var/log/)
+        /|/root|/root/|/root/.ssh|/root/.ssh/*|/home|/home/|/home/*/.ssh|/home/*/.ssh/*|/etc|/etc/|/etc/ssh|/etc/ssh/*|/var|/var/|/usr|/usr/|/usr/local|/usr/local/|/usr/local/bin|/usr/local/bin/|/usr/local/sbin|/usr/local/sbin/|/usr/local/bin/fuwuqi|/bin|/sbin|/lib|/lib64|/boot|/boot/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/run|/run/*|/tmp|/tmp/|/var/tmp|/var/tmp/|/var/log|/var/log/|/opt|/opt/|/srv|/srv/|/var/www|/var/www/|/www|/www/)
             say_warn "安全拦截：拒绝删除受保护路径 ${target}"
             return 1
             ;;
     esac
     rm -rf -- "$target"
+}
+
+# 判断文件是否由系统包管理器安装（返回 0=系统包拥有，1=非系统包/第三方手动安装）
+reinstall_is_pkg_owned() {
+    local f="$1"
+    [ -n "$f" ] || return 1
+    if command -v dpkg-query >/dev/null 2>&1; then
+        dpkg-query -S "$f" >/dev/null 2>&1 && return 0
+    elif command -v rpm >/dev/null 2>&1; then
+        rpm -qf "$f" >/dev/null 2>&1 && return 0
+    elif command -v apk >/dev/null 2>&1; then
+        apk info --who-owns "$f" >/dev/null 2>&1 && return 0
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -Qo "$f" >/dev/null 2>&1 && return 0
+    fi
+    return 1
 }
 
 # 收集 /root 下除受保护项之外的所有顶层条目
@@ -7986,115 +8013,569 @@ reinstall_scan_root_items() {
     done
 }
 
-# 原地恢复出厂状态（软重置，支持 scan_only=1 仅预览扫描）
+# 收集 /home/* 下除受保护项（特别是 .ssh）之外的用户条目
+reinstall_scan_home_items() {
+    local udir="" item="" base=""
+    [ -d /home ] || return 0
+    for udir in /home/*; do
+        [ -d "$udir" ] || continue
+        for item in "${udir}"/* "${udir}"/.*; do
+            [ -e "$item" ] || [ -L "$item" ] || continue
+            base="$(basename "$item")"
+            case "$base" in
+                .|..|.ssh|.bashrc|.profile|.bash_logout|.cshrc|.tcshrc)
+                    continue
+                    ;;
+            esac
+            printf '%s\n' "$item"
+        done
+    done
+}
+
+# 全面扫描本机已安装的代理节点、面板、中转、隧道、探针与配套反代/证书
+reinstall_scan_nodes_and_panels() {
+    local found="" add=""
+    for add in \
+        "3X-UI/x-ui:$( { [ -d /usr/local/x-ui ] || [ -d /etc/x-ui ] || [ -f /etc/systemd/system/x-ui.service ] || [ -f /etc/systemd/system/3x-ui.service ] || command -v x-ui >/dev/null 2>&1; } && echo 1 || echo 0 )" \
+        "S-UI:$( { [ -d /usr/local/s-ui ] || [ -d /etc/s-ui ] || [ -f /etc/systemd/system/s-ui.service ] || command -v s-ui >/dev/null 2>&1; } && echo 1 || echo 0 )" \
+        "H-UI:$( { [ -d /usr/local/h-ui ] || [ -d /etc/h-ui ] || [ -f /etc/systemd/system/h-ui.service ]; } && echo 1 || echo 0 )" \
+        "Xray:$( { command -v xray >/dev/null 2>&1 || [ -x /usr/local/bin/xray ] || [ -d /usr/local/etc/xray ] || [ -d /etc/xray ] || [ -f /etc/systemd/system/xray.service ] || [ -f /etc/systemd/system/xray@.service ]; } && echo 1 || echo 0 )" \
+        "sing-box:$( { command -v sing-box >/dev/null 2>&1 || [ -x /usr/local/bin/sing-box ] || [ -x /usr/local/bin/sb ] || [ -d /etc/sing-box ] || [ -d /usr/local/etc/sing-box ] || [ -d /etc/s-box ] || [ -f /etc/systemd/system/sing-box.service ]; } && echo 1 || echo 0 )" \
+        "V2Ray/v2ray-agent:$( { command -v v2ray >/dev/null 2>&1 || [ -d /etc/v2ray ] || [ -d /usr/local/etc/v2ray ] || [ -d /etc/v2ray-agent ] || [ -x /usr/local/bin/vasma ]; } && echo 1 || echo 0 )" \
+        "Hysteria2:$( { command -v hysteria >/dev/null 2>&1 || [ -d /etc/hysteria ] || [ -d /etc/hy2 ] || [ -f /etc/systemd/system/hysteria-server.service ] || [ -f /etc/systemd/system/hysteria-server@.service ]; } && echo 1 || echo 0 )" \
+        "TUIC:$( { command -v tuic-server >/dev/null 2>&1 || [ -d /etc/tuic ] || [ -f /etc/systemd/system/tuic.service ] || [ -f /etc/systemd/system/tuic-server.service ]; } && echo 1 || echo 0 )" \
+        "Snell:$( { command -v snell-server >/dev/null 2>&1 || [ -d /etc/snell ] || [ -f /etc/systemd/system/snell.service ] || [ -f /etc/systemd/system/snell-server.service ]; } && echo 1 || echo 0 )" \
+        "Shadowsocks:$( { command -v ssserver >/dev/null 2>&1 || command -v ss-server >/dev/null 2>&1 || [ -d /etc/shadowsocks ] || [ -d /etc/shadowsocks-libev ] || [ -d /etc/shadowsocks-rust ]; } && echo 1 || echo 0 )" \
+        "Trojan:$( { command -v trojan >/dev/null 2>&1 || command -v trojan-go >/dev/null 2>&1 || [ -d /etc/trojan ] || [ -d /etc/trojan-go ]; } && echo 1 || echo 0 )" \
+        "Juicity/AnyTLS/ShadowTLS/Mieru:$( { command -v juicity-server >/dev/null 2>&1 || command -v anytls-server >/dev/null 2>&1 || command -v shadow-tls >/dev/null 2>&1 || command -v mita >/dev/null 2>&1 || [ -d /etc/juicity ] || [ -d /etc/anytls ] || [ -d /etc/shadowtls ] || [ -d /etc/mita ]; } && echo 1 || echo 0 )" \
+        "Mihomo/Clash:$( { command -v mihomo >/dev/null 2>&1 || command -v clash >/dev/null 2>&1 || [ -d /etc/mihomo ] || [ -d /etc/clash ]; } && echo 1 || echo 0 )" \
+        "机场后端(V2bX/XrayR/v2node):$( { [ -d /etc/V2bX ] || [ -d /usr/local/V2bX ] || [ -d /etc/XrayR ] || [ -d /usr/local/XrayR ] || [ -d /etc/v2node ] || [ -d /usr/local/v2node ] || command -v V2bX >/dev/null 2>&1 || command -v XrayR >/dev/null 2>&1 || command -v v2node >/dev/null 2>&1; } && echo 1 || echo 0 )" \
+        "Marzban/Remnawave:$( { [ -d /opt/marzban ] || [ -d /var/lib/marzban ] || [ -d /opt/marzban-node ] || [ -d /opt/remnawave ] || [ -d /opt/remnanode ]; } && echo 1 || echo 0 )" \
+        "1Panel/宝塔:$( { [ -d /opt/1panel ] || [ -x /usr/local/bin/1panel ] || [ -d /www/server ] || [ -x /etc/init.d/bt ]; } && echo 1 || echo 0 )" \
+        "中转(Realm/Gost/Ehco/Brook):$( { command -v realm >/dev/null 2>&1 || command -v gost >/dev/null 2>&1 || command -v ehco >/dev/null 2>&1 || command -v brook >/dev/null 2>&1 || [ -d /etc/realm ] || [ -d /etc/gost ] || [ -d /etc/ehco ]; } && echo 1 || echo 0 )" \
+        "隧道(FRP/NPS/Cloudflared):$( { command -v frps >/dev/null 2>&1 || command -v frpc >/dev/null 2>&1 || command -v cloudflared >/dev/null 2>&1 || [ -d /etc/frp ] || [ -d /etc/nps ] || [ -d /etc/npc ] || [ -d /etc/cloudflared ]; } && echo 1 || echo 0 )" \
+        "WARP/WireGuard/组网:$( { [ -d /etc/wireguard ] || [ -d /opt/warp-go ] || [ -x /usr/local/bin/warp-go ] || [ -f /etc/systemd/system/warp-go.service ] || [ -f /etc/systemd/system/warp-svc.service ] || command -v tailscaled >/dev/null 2>&1 || command -v zerotier-one >/dev/null 2>&1; } && echo 1 || echo 0 )" \
+        "探针(Nezha/Komari/Beszel):$( { [ -d /opt/nezha ] || [ -d /opt/komari ] || [ -d /opt/beszel ] || ls /etc/systemd/system/nezha-agent*.service >/dev/null 2>&1 || ls /etc/systemd/system/komari*.service >/dev/null 2>&1 || ls /etc/systemd/system/beszel*.service >/dev/null 2>&1; } && echo 1 || echo 0 )" \
+        "Web/证书(Caddy/Nginx/acme.sh):$( { [ -d /root/.acme.sh ] || [ -d /etc/caddy ] || [ -d /etc/letsencrypt ] || (command -v nginx >/dev/null 2>&1 && [ -d /etc/nginx ]) || command -v caddy >/dev/null 2>&1; } && echo 1 || echo 0 )"; do
+        if [ "${add##*:}" = "1" ]; then
+            if [ -z "$found" ]; then
+                found="${add%%:*}"
+            else
+                found="${found}、${add%%:*}"
+            fi
+        fi
+    done
+    printf '%s\n' "$found"
+}
+
+# 扫描 /etc/systemd/system 下非系统自带的第三方自定义 service / timer（抓出所有冷门一键脚本节点）
+reinstall_scan_custom_systemd_units() {
+    local u="" base="" target=""
+    [ -d /etc/systemd/system ] || return 0
+    for u in /etc/systemd/system/*.service /etc/systemd/system/*.timer; do
+        [ -e "$u" ] || [ -L "$u" ] || continue
+        base="$(basename "$u")"
+        # 跳过核心系统/云厂商/SSH/网络/容器基础服务
+        case "$base" in
+            ssh.service|sshd.service|ssh@.service|sshd@.service|ssh.socket| \
+            systemd-*|dbus*|getty*|serial-getty*|console-getty*|container-getty*| \
+            cloud-*|waagent*|walinuxagent*|google-*|oracle-cloud-agent*|amazon-*| \
+            qemu-guest-agent*|open-vm-tools*|vgauth*| \
+            networking*|NetworkManager*|dhclient*|dhcpcd*|ifup*| \
+            cron*|crond*|rsyslog*|syslog*|syslog-ng*| \
+            docker*|containerd*|podman*|snapd*|snap.*| \
+            ufw*|firewalld*|netfilter-persistent*|iptables*|ip6tables*|nftables*| \
+            chrony*|ntp*|ntpd*|apparmor*|multipathd*|lvm2*|iscsid*| \
+            polkit*|udisks2*|unattended-upgrades*|apt-*|fstrim*|logrotate*| \
+            man-db*|e2scrub*|fwupd*|fail2ban*|rc-local*|fuwuqi-*)
+                continue
+                ;;
+        esac
+        # 如果是指向 /dev/null 或系统内置 /lib|/usr/lib 的普通 enable 软链，跳过（除非名字明显是代理/面板/探针）
+        if [ -L "$u" ]; then
+            target="$(readlink -f "$u" 2>/dev/null || true)"
+            case "$target" in
+                /dev/null) continue ;;
+                /lib/systemd/system/*|/usr/lib/systemd/system/*)
+                    case "$base" in
+                        *xray*|*sing-box*|*v2ray*|*hysteria*|*tuic*|*snell*|*shadowsocks*|*trojan*|*juicity*|*anytls*|*shadowtls*|*mihomo*|*clash*|*x-ui*|*s-ui*|*h-ui*|*V2bX*|*XrayR*|*v2node*|*realm*|*gost*|*ehco*|*frp*|*nps*|*npc*|*cloudflared*|*warp*|*wg-quick*|*nezha*|*komari*|*beszel*|*caddy*|*nginx*|*1panel*|*tailscale*|*zerotier*)
+                            ;;
+                        *)
+                            continue
+                            ;;
+                    esac
+                    ;;
+            esac
+        else
+            # 普通文件：若属于系统包管理器且不是已知节点/反代服务，跳过
+            if reinstall_is_pkg_owned "$u"; then
+                case "$base" in
+                    *xray*|*sing-box*|*v2ray*|*hysteria*|*tuic*|*snell*|*shadowsocks*|*trojan*|*juicity*|*anytls*|*shadowtls*|*mihomo*|*clash*|*x-ui*|*s-ui*|*h-ui*|*V2bX*|*XrayR*|*v2node*|*realm*|*gost*|*ehco*|*frp*|*nps*|*npc*|*cloudflared*|*warp*|*wg-quick*|*nezha*|*komari*|*beszel*|*caddy*|*nginx*|*1panel*|*tailscale*|*zerotier*)
+                        ;;
+                    *)
+                        continue
+                        ;;
+                esac
+            fi
+        fi
+        printf '%s\n' "$base"
+    done | sort -u
+}
+
+# 扫描 /opt、/srv、/var/www、/www 与 /usr/local/bin 下的第三方目录/脚本
+reinstall_scan_thirdparty_items() {
+    local d="" item="" base=""
+    for d in /opt /srv /var/www /www; do
+        [ -d "$d" ] || continue
+        for item in "${d}"/*; do
+            [ -e "$item" ] || [ -L "$item" ] || continue
+            base="$(basename "$item")"
+            # 保护云厂商官方代理与容器运行时基础目录
+            case "$d:$base" in
+                /opt:google*|/opt:aws*|/opt:oracle*|/opt:microsoft*|/opt:az*|/opt:unified-monitoring-agent*|/opt:containerd|/opt:cni|/opt:rh)
+                    continue
+                    ;;
+            esac
+            printf '%s\n' "$item"
+        done
+    done
+    for d in /usr/local/bin /usr/local/sbin; do
+        [ -d "$d" ] || continue
+        for item in "${d}"/*; do
+            [ -e "$item" ] || [ -L "$item" ] || continue
+            base="$(basename "$item")"
+            [ "$base" = "fuwuqi" ] && continue
+            reinstall_is_pkg_owned "$item" && continue
+            printf '%s\n' "$item"
+        done
+    done
+}
+
+# 扫描第三方 /etc/cron.d 任务文件
+reinstall_scan_thirdparty_crond() {
+    local f="" base=""
+    [ -d /etc/cron.d ] || return 0
+    for f in /etc/cron.d/*; do
+        [ -f "$f" ] || [ -L "$f" ] || continue
+        base="$(basename "$f")"
+        case "$base" in
+            .placeholder|e2scrub_all|anacron|sysstat|popularity-contest|mdadm|php*)
+                continue
+                ;;
+        esac
+        if reinstall_is_pkg_owned "$f"; then
+            case "$base" in
+                *xray*|*sing-box*|*v2ray*|*x-ui*|*s-ui*|*acme*|*certbot*|*warp*|*nezha*|*1panel*)
+                    ;;
+                *)
+                    continue
+                    ;;
+            esac
+        fi
+        printf '%s\n' "$f"
+    done
+}
+
+# 扫描当前防火墙、NAT 转发与 WARP/WG 网卡状态，返回简短描述（空=干净）
+reinstall_scan_firewall_state() {
+    local notes="" ipt_cnt=0 nat_cnt=0 wg_ifs=""
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then
+        notes="${notes:+${notes}、}UFW已启用"
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        notes="${notes:+${notes}、}firewalld运行中"
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        ipt_cnt="$(iptables -S 2>/dev/null | grep -cE '^-A ' || true)"
+        nat_cnt="$(iptables -t nat -S 2>/dev/null | grep -cE '^-A ' || true)"
+        if [ "${ipt_cnt:-0}" -gt 0 ] || [ "${nat_cnt:-0}" -gt 0 ]; then
+            notes="${notes:+${notes}、}iptables(${ipt_cnt}条/NAT ${nat_cnt}条)"
+        fi
+    fi
+    if command -v ip >/dev/null 2>&1; then
+        wg_ifs="$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep -E '^(wg|warp|tailscale|zt)' | tr '\n' ',' | sed 's/,$//' || true)"
+        [ -n "$wg_ifs" ] && notes="${notes:+${notes}、}虚拟网卡(${wg_ifs})"
+    fi
+    printf '%s\n' "$notes"
+}
+
+# 彻底停止并清理所有已知代理节点、面板、中转、隧道、探针及自定义第三方 systemd 服务
+reinstall_cleanup_nodes_and_services() {
+    local custom_units=("$@")
+    local svc="" u="" inst="" p_dir="" proc=""
+    local known_svcs=(
+        x-ui 3x-ui s-ui h-ui
+        xray xray@ sing-box sing-box@ sb v2ray v2ray@
+        hysteria-server hysteria-server@ hysteria hy2
+        tuic tuic-server snell snell-server
+        shadowsocks shadowsocks-libev shadowsocks-rust ssserver ss-server
+        trojan trojan-go juicity juicity-server anytls anytls-server
+        shadow-tls shadowtls mita mieru brook
+        mihomo clash clash-meta subconverter sub-store
+        V2bX XrayR v2node Air-Universe
+        marzban marzban-node remnawave remnanode
+        1panel 1panel-core 1panel-agent bt
+        realm gost ehco frps frpc nps npc cloudflared
+        warp-go warp-svc wg-quick@ tailscaled zerotier-one
+        xl2tpd ipsec strongswan strongswan-starter openvpn openvpn@ openvpn-server@
+        danted 3proxy microsocks sniproxy haproxy
+        nezha-agent nezha-dashboard komari-agent beszel-agent
+        caddy nginx
+    )
+
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        # 1. 先停掉所有活跃的模板实例（如 xray@xxx.service, hysteria-server@xxx.service, wg-quick@wgcf.service, nezha-agent*.service）
+        while IFS= read -r inst; do
+            [ -n "$inst" ] || continue
+            systemctl stop "$inst" >/dev/null 2>&1 || true
+            systemctl disable "$inst" >/dev/null 2>&1 || true
+        done < <(systemctl list-units --all --no-legend --plain 2>/dev/null | awk '{print $1}' | grep -E '^(xray|sing-box|v2ray|hysteria|tuic|snell|shadowsocks|trojan|juicity|anytls|shadow-?tls|mihomo|clash|x-ui|3x-ui|s-ui|h-ui|V2bX|XrayR|v2node|realm|gost|ehco|frp[sc]|np[sc]|cloudflared|warp|wg-quick@|nezha|komari|beszel|1panel|caddy|nginx|tailscaled|zerotier)' || true)
+
+        # 2. 停止并禁用已知服务列表
+        for svc in "${known_svcs[@]}"; do
+            systemctl stop "${svc}.service" >/dev/null 2>&1 || true
+            systemctl disable "${svc}.service" >/dev/null 2>&1 || true
+            rm -f "/etc/systemd/system/${svc}.service" "/etc/systemd/system/${svc}.timer" 2>/dev/null || true
+            rm -rf "/etc/systemd/system/${svc}.service.d" 2>/dev/null || true
+            rm -f /etc/systemd/system/*.wants/"${svc}".service /etc/systemd/system/*.wants/"${svc}"*.service 2>/dev/null || true
+        done
+
+        # 3. 停止并删除动态扫描到的第三方自定义 unit（含 @.service 模板的所有运行实例）
+        for u in "${custom_units[@]}"; do
+            [ -n "$u" ] || continue
+            case "$u" in
+                *@.*)
+                    local tpl_prefix="${u%%@*}@"
+                    while IFS= read -r inst; do
+                        [ -n "$inst" ] || continue
+                        systemctl stop "$inst" >/dev/null 2>&1 || true
+                        systemctl disable "$inst" >/dev/null 2>&1 || true
+                    done < <(systemctl list-units --all --no-legend --plain 2>/dev/null | awk -v p="$tpl_prefix" 'index($1, p)==1 {print $1}' || true)
+                    rm -f /etc/systemd/system/*.wants/"${tpl_prefix}"* 2>/dev/null || true
+                    ;;
+            esac
+            systemctl stop "$u" >/dev/null 2>&1 || true
+            systemctl disable "$u" >/dev/null 2>&1 || true
+            rm -f "/etc/systemd/system/${u}" 2>/dev/null || true
+            rm -rf "/etc/systemd/system/${u}.d" 2>/dev/null || true
+            rm -f /etc/systemd/system/*.wants/"${u}" 2>/dev/null || true
+        done
+    fi
+
+    # OpenRC / SysVinit 兼容
+    for svc in "${known_svcs[@]}"; do
+        if command -v rc-service >/dev/null 2>&1; then
+            rc-service "$svc" stop >/dev/null 2>&1 || true
+            command -v rc-update >/dev/null 2>&1 && rc-update del "$svc" >/dev/null 2>&1 || true
+        fi
+        if [ -x "/etc/init.d/${svc}" ]; then
+            "/etc/init.d/${svc}" stop >/dev/null 2>&1 || true
+            case "$svc" in
+                bt|x-ui|s-ui|xray|sing-box|v2ray|hysteria|realm|gost|frps|frpc|nezha-agent)
+                    rm -f "/etc/init.d/${svc}" 2>/dev/null || true
+                    ;;
+            esac
+        fi
+    done
+
+    # 4. 强杀 nohup / screen / tmux / 后台孤儿节点进程（绝不碰 sshd 等系统进程）
+    if command -v pkill >/dev/null 2>&1; then
+        for proc in xray sing-box v2ray hysteria tuic-server snell-server ssserver ss-server \
+                    trojan trojan-go juicity-server anytls-server shadow-tls mita brook \
+                    mihomo clash x-ui s-ui h-ui V2bX XrayR v2node realm gost ehco \
+                    frps frpc nps npc cloudflared warp-go nezha-agent komari-agent beszel-agent \
+                    xl2tpd openvpn danted 3proxy microsocks sniproxy 1panel caddy; do
+            pkill -9 -x "$proc" >/dev/null 2>&1 || true
+        done
+    fi
+
+    # 5. 清理所有已知节点/面板/中转/隧道/探针/证书的配置、数据、日志与可执行文件
+    for p_dir in \
+        /usr/local/x-ui /etc/x-ui /usr/bin/x-ui /usr/local/bin/x-ui \
+        /usr/local/s-ui /etc/s-ui /usr/bin/s-ui /usr/local/bin/s-ui \
+        /usr/local/h-ui /etc/h-ui /usr/local/bin/h-ui \
+        /usr/local/etc/xray /etc/xray /usr/local/share/xray /var/log/xray /usr/local/bin/xray \
+        /usr/local/etc/sing-box /etc/sing-box /etc/s-box /var/log/sing-box /usr/local/bin/sing-box /usr/local/bin/sb /usr/local/sbin/sb \
+        /usr/local/etc/v2ray /etc/v2ray /usr/local/share/v2ray /var/log/v2ray /usr/local/bin/v2ray /etc/v2ray-agent /usr/local/bin/vasma \
+        /etc/hysteria /etc/hy2 /usr/local/bin/hysteria /usr/local/bin/hy2 \
+        /etc/tuic /usr/local/bin/tuic /usr/local/bin/tuic-server \
+        /etc/snell /usr/local/bin/snell-server \
+        /etc/shadowsocks /etc/shadowsocks-libev /etc/shadowsocks-rust /usr/local/bin/ssserver \
+        /etc/trojan /etc/trojan-go /usr/local/bin/trojan /usr/local/bin/trojan-go \
+        /etc/juicity /usr/local/bin/juicity-server \
+        /etc/anytls /usr/local/bin/anytls-server \
+        /etc/shadowtls /usr/local/bin/shadow-tls \
+        /etc/mita /usr/local/bin/mita \
+        /usr/local/bin/brook \
+        /etc/mihomo /etc/clash /usr/local/bin/mihomo /usr/local/bin/clash \
+        /etc/V2bX /usr/local/V2bX /usr/bin/V2bX /usr/local/bin/V2bX \
+        /etc/XrayR /usr/local/XrayR /usr/bin/XrayR /usr/local/bin/XrayR \
+        /etc/v2node /usr/local/v2node /usr/bin/v2node /usr/local/bin/v2node \
+        /opt/marzban /var/lib/marzban /opt/marzban-node /var/lib/marzban-node \
+        /opt/remnawave /opt/remnanode \
+        /opt/1panel /usr/local/bin/1panel /usr/local/bin/1pctl \
+        /etc/realm /usr/local/bin/realm \
+        /etc/gost /usr/local/bin/gost \
+        /etc/ehco /usr/local/bin/ehco \
+        /etc/frp /usr/local/frp /usr/local/bin/frps /usr/local/bin/frpc \
+        /etc/nps /etc/npc /usr/local/bin/nps /usr/local/bin/npc \
+        /etc/cloudflared /usr/local/bin/cloudflared \
+        /etc/wireguard /opt/warp-go /etc/warp-go /usr/local/bin/warp-go /usr/bin/warp /usr/local/bin/warp \
+        /var/lib/tailscale /var/lib/zerotier-one \
+        /opt/nezha /opt/komari /opt/beszel \
+        /etc/xl2tpd /etc/openvpn /etc/3proxy /etc/danted.conf \
+        /root/.acme.sh /etc/caddy /var/lib/caddy /etc/letsencrypt; do
+        if [ -e "$p_dir" ] || [ -L "$p_dir" ]; then
+            rm -rf -- "$p_dir" 2>/dev/null || true
+        fi
+    done
+
+    # 6. 清理 nginx 第三方反代/节点伪装站点配置（保留 nginx 主包骨架不报错）
+    if [ -d /etc/nginx/conf.d ]; then
+        rm -rf /etc/nginx/conf.d/* 2>/dev/null || true
+    fi
+    if [ -d /etc/nginx/sites-enabled ]; then
+        rm -rf /etc/nginx/sites-enabled/* 2>/dev/null || true
+    fi
+
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl reset-failed >/dev/null 2>&1 || true
+    fi
+}
+
+# 安全重置防火墙、NAT 转发规则与残留虚拟网卡（先置 ACCEPT 策略，绝不断 SSH）
+reinstall_reset_firewall_and_tunnels() {
+    local wg_if="" conf=""
+    # 1. 关闭并删除 WireGuard / WARP 虚拟网卡
+    if command -v wg-quick >/dev/null 2>&1 && [ -d /etc/wireguard ]; then
+        for conf in /etc/wireguard/*.conf; do
+            [ -f "$conf" ] || continue
+            wg-quick down "$conf" >/dev/null 2>&1 || true
+        done
+    fi
+    if command -v ip >/dev/null 2>&1; then
+        while IFS= read -r wg_if; do
+            [ -n "$wg_if" ] || continue
+            ip link set "$wg_if" down >/dev/null 2>&1 || true
+            ip link del "$wg_if" >/dev/null 2>&1 || true
+        done < <(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep -E '^(wg|warp)' || true)
+    fi
+
+    # 2. 重置 UFW / firewalld
+    if command -v ufw >/dev/null 2>&1; then
+        ufw --force reset >/dev/null 2>&1 || true
+        ufw disable >/dev/null 2>&1 || true
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl stop firewalld >/dev/null 2>&1 || true
+            systemctl disable firewalld >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # 3. 安全清空 iptables / ip6tables（必须先设 ACCEPT，再清规则与自定义链，绝不锁 SSH）
+    if command -v iptables >/dev/null 2>&1; then
+        iptables -P INPUT ACCEPT >/dev/null 2>&1 || true
+        iptables -P FORWARD ACCEPT >/dev/null 2>&1 || true
+        iptables -P OUTPUT ACCEPT >/dev/null 2>&1 || true
+        iptables -F >/dev/null 2>&1 || true
+        iptables -X >/dev/null 2>&1 || true
+        iptables -t nat -F >/dev/null 2>&1 || true
+        iptables -t nat -X >/dev/null 2>&1 || true
+        iptables -t mangle -F >/dev/null 2>&1 || true
+        iptables -t mangle -X >/dev/null 2>&1 || true
+        iptables -t raw -F >/dev/null 2>&1 || true
+        iptables -t raw -X >/dev/null 2>&1 || true
+    fi
+    if command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -P INPUT ACCEPT >/dev/null 2>&1 || true
+        ip6tables -P FORWARD ACCEPT >/dev/null 2>&1 || true
+        ip6tables -P OUTPUT ACCEPT >/dev/null 2>&1 || true
+        ip6tables -F >/dev/null 2>&1 || true
+        ip6tables -X >/dev/null 2>&1 || true
+        ip6tables -t nat -F >/dev/null 2>&1 || true
+        ip6tables -t nat -X >/dev/null 2>&1 || true
+        ip6tables -t mangle -F >/dev/null 2>&1 || true
+        ip6tables -t mangle -X >/dev/null 2>&1 || true
+        ip6tables -t raw -F >/dev/null 2>&1 || true
+        ip6tables -t raw -X >/dev/null 2>&1 || true
+    fi
+    rm -f /etc/iptables/rules.v4 /etc/iptables/rules.v6 /etc/iptables.up.rules 2>/dev/null || true
+
+    # 4. 清空 nftables 规则集（清空后默认全放通，不影响 SSH）
+    if command -v nft >/dev/null 2>&1; then
+        nft flush ruleset >/dev/null 2>&1 || true
+    fi
+}
+
+# 原地恢复出厂状态（全方位深度软重置，支持 scan_only=1 仅预览扫描）
 reinstall_soft_reset() {
     local scan_only="${1:-0}"
-    local v4_st="" v6_st="" gai_st="" antiloc_st="" has_box_rules=0
-    local root_items=() item="" item_sz=""
-    local has_docker=0 docker_containers=0 docker_images=0
-    local proxies=""
+    local v4_st="" v6_st="" gai_st="" antiloc_st="" oracle_ka_pid="" has_box_rules=0
+    local root_items=() home_items=() custom_units=() thirdparty_items=() crond_items=()
+    local item="" item_sz=""
+    local has_docker=0 docker_containers=0 docker_images=0 has_podman=0 podman_containers=0
+    local nodes_found="" fw_state=""
     local cron_lines=0
-    local sel_1=0 sel_2=0 sel_3=0 sel_4=0 sel_5=1 sel_6=1 sel_7=0
+    local sel_1=0 sel_2=1 sel_3=0 sel_4=0 sel_5=0 sel_6=0 sel_7=1 sel_8=1 sel_9=1
     local pick="" tok="" confirm_word=""
     local disk_before="" disk_after="" avail_before=0 avail_after=0 freed_mb=0
-    local skel_f="" f="" svc="" p_dir="" hname="" tmp_hosts=""
+    local skel_f="" f="" udir="" uname_dir="" hname="" tmp_hosts="" stray_ports=""
     local had_auth_keys=0
 
     [ -f /root/.ssh/authorized_keys ] && had_auth_keys=1
 
-    # 扫描 1：Box 工具箱网络/防送中改动
+    # 扫描 1：Box 工具箱全部改动（网络/防送中/甲骨文保活/重装缓存）
     v4_st="$(ipv4_fw_status)"
     v6_st="$(ipv6_fw_status)"
     gai_st="$(ipv6_gai_status)"
     antiloc_st="$(antiloc_hosts_status)"
-    if [ "$v4_st" != "none" ] || [ "$v6_st" != "none" ] || [ "$gai_st" = "managed-v4" ] || [ "$antiloc_st" != "none" ]; then
+    oracle_ka_pid="$(oracle_ka_get_pid 2>/dev/null || true)"
+    if [ "$v4_st" != "none" ] || [ "$v6_st" != "none" ] || [ "$gai_st" = "managed-v4" ] \
+        || [ "$antiloc_st" != "none" ] || [ -n "$oracle_ka_pid" ] \
+        || [ -f "$ORACLE_KA_UNIT" ] || [ -d "$REINSTALL_STATE_DIR" ]; then
         has_box_rules=1
         sel_1=1
     fi
 
-    # 扫描 2：/root 下的用户目录、代码仓库、CLI 配置与缓存（排除 .ssh / .bashrc / .profile）
+    # 扫描 2：搭建的代理节点、面板、中转、隧道、探针 + 动态扫描第三方自定义 systemd 服务
+    nodes_found="$(reinstall_scan_nodes_and_panels)"
     while IFS= read -r item; do
-        [ -n "$item" ] && root_items+=("$item")
-    done < <(reinstall_scan_root_items)
-    [ "${#root_items[@]}" -gt 0 ] && sel_2=1
+        [ -n "$item" ] && custom_units+=("$item")
+    done < <(reinstall_scan_custom_systemd_units)
+    if [ -n "$nodes_found" ] || [ "${#custom_units[@]}" -gt 0 ]; then
+        sel_2=1
+    fi
 
-    # 扫描 3：Docker 容器/镜像
+    # 扫描 3：Docker / Podman 容器与镜像
     if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
         has_docker=1
         docker_containers="$(docker ps -aq 2>/dev/null | wc -l | tr -d '[:space:]')"
         docker_images="$(docker images -q 2>/dev/null | sort -u | wc -l | tr -d '[:space:]')"
-        if [ "${docker_containers:-0}" -gt 0 ] || [ "${docker_images:-0}" -gt 0 ]; then
-            sel_3=1
-        fi
+        sel_3=1
+    fi
+    if command -v podman >/dev/null 2>&1; then
+        has_podman=1
+        podman_containers="$(podman ps -aq 2>/dev/null | wc -l | tr -d '[:space:]')"
+        sel_3=1
     fi
 
-    # 扫描 4：常见第三方代理/面板
-    proxies="$(antiloc_detect_proxies)"
-    [ -n "$proxies" ] && sel_4=1
+    # 扫描 4：/root 与 /home/* 用户文件（严格排除 .ssh / .bashrc / .profile）
+    while IFS= read -r item; do
+        [ -n "$item" ] && root_items+=("$item")
+    done < <(reinstall_scan_root_items)
+    while IFS= read -r item; do
+        [ -n "$item" ] && home_items+=("$item")
+    done < <(reinstall_scan_home_items)
+    if [ "${#root_items[@]}" -gt 0 ] || [ "${#home_items[@]}" -gt 0 ]; then
+        sel_4=1
+    fi
 
-    # 扫描 5：root crontab
+    # 扫描 5：/opt、/srv、/var/www、/www、/usr/local/bin 第三方目录与脚本
+    while IFS= read -r item; do
+        [ -n "$item" ] && thirdparty_items+=("$item")
+    done < <(reinstall_scan_thirdparty_items)
+    [ "${#thirdparty_items[@]}" -gt 0 ] && sel_5=1
+
+    # 扫描 6：防火墙、NAT 端口转发与 WARP/WG 虚拟网卡
+    fw_state="$(reinstall_scan_firewall_state)"
+    [ -n "$fw_state" ] && sel_6=1
+
+    # 扫描 7：定时任务（root crontab + /etc/cron.d 第三方任务）
     if command -v crontab >/dev/null 2>&1; then
         cron_lines="$(crontab -l 2>/dev/null | grep -cvE '^[[:space:]]*(#|$)' || true)"
     fi
+    while IFS= read -r item; do
+        [ -n "$item" ] && crond_items+=("$item")
+    done < <(reinstall_scan_thirdparty_crond)
 
     echo ""
-    echo "========== 原地恢复出厂状态（软重置预览）=========="
-    echo "适用场景：LXC / OpenVZ 容器，或不想重启抹盘但想把服务器清回「刚装完系统」状态。"
-    printf '%b安全底线：绝对保留 /root/.ssh 公钥、/etc/ssh 配置、网卡 IP/路由/DNS 与系统核心组件，绝不失联！%b\n' "$C_GREEN" "$C_NC"
-    echo "---------------------------------------------------"
+    echo "========== 全方位原地恢复出厂状态（深度软重置预览）=========="
+    echo "适用场景：不重启抹盘，将整台服务器深度清理还原回「刚装完系统」的洁净状态（含所有搭建节点）。"
+    printf '%b安全底线：绝对保留 /root/.ssh 与 /home/*/.ssh 公钥、/etc/ssh、网卡 IP/路由/DNS 与系统核心，绝不失联！%b\n' "$C_GREEN" "$C_NC"
+    echo "-------------------------------------------------------------"
 
     if [ "$has_box_rules" -eq 1 ]; then
-        echo " [1] 撤销 Box 工具箱改动（默认选中）：IPv4=${v4_st} / IPv6=${v6_st} / gai=${gai_st} / 防送中=${antiloc_st}"
+        local ka_txt="无"
+        [ -n "$oracle_ka_pid" ] && ka_txt="运行中(PID ${oracle_ka_pid})"
+        echo " [1] 撤销 Box 工具箱全部改动：IPv4=${v4_st} / IPv6=${v6_st} / gai=${gai_st} / 防送中=${antiloc_st} / 保活=${ka_txt}"
     else
-        echo " [1] 撤销 Box 工具箱改动（未检测到已启用的规则）"
+        echo " [1] 撤销 Box 工具箱全部改动（当前无启用规则）"
     fi
 
-    echo " [2] 清空 /root 用户文件、代码仓库与 CLI 配置，并从 /etc/skel 还原默认 .bashrc/.profile"
-    echo "     （严格保留 /root/.ssh；当前扫描到 ${#root_items[@]} 项）："
+    echo " [2] 彻底停止并清理搭建的代理节点、面板、中转、隧道、探针与自定义第三方服务："
+    if [ -n "$nodes_found" ]; then
+        printf '     - 已检测到软件：%b%s%b\n' "$C_YELLOW" "$nodes_found" "$C_NC"
+    else
+        echo "     - 常见节点/面板：未检测到明显特征（选中仍会执行全量残余清扫）"
+    fi
+    if [ "${#custom_units[@]}" -gt 0 ]; then
+        printf '     - 第三方 systemd 服务（%d 个）：%s\n' "${#custom_units[@]}" "$(printf '%s ' "${custom_units[@]:0:12}")$([ "${#custom_units[@]}" -gt 12 ] && echo "... 等")"
+    fi
+
+    if [ "$has_docker" -eq 1 ] || [ "$has_podman" -eq 1 ]; then
+        echo " [3] 清空容器环境：Docker(${docker_containers}容器/${docker_images}镜像)$([ "$has_podman" -eq 1 ] && echo " + Podman(${podman_containers}容器)") 含数据卷/网络/缓存"
+    else
+        echo " [3] 清空 Docker / Podman 容器、镜像与数据卷（未检测到运行中的容器引擎）"
+    fi
+
+    echo " [4] 清空 /root（${#root_items[@]} 项）与 /home/*（${#home_items[@]} 项）用户文件并从 /etc/skel 还原默认 Shell（严保 .ssh）："
     if [ "${#root_items[@]}" -gt 0 ]; then
         local shown=0
         for item in "${root_items[@]}"; do
             shown=$((shown + 1))
-            if [ "$shown" -le 18 ]; then
+            if [ "$shown" -le 12 ]; then
                 item_sz="$(du -sh "$item" 2>/dev/null | awk '{print $1}' || echo '?')"
                 printf '       - %-36s (%s)\n' "$item" "$item_sz"
             fi
         done
-        if [ "${#root_items[@]}" -gt 18 ]; then
-            echo "       ... 以及另外 $((${#root_items[@]} - 18)) 项"
+        if [ "${#root_items[@]}" -gt 12 ]; then
+            echo "       ... 以及 /root 下另外 $((${#root_items[@]} - 12)) 项"
         fi
     else
-        echo "       （/root 已经非常干净）"
+        echo "       （/root 已较干净）"
     fi
 
-    if [ "$has_docker" -eq 1 ]; then
-        echo " [3] 清空 Docker 全部容器/镜像/数据卷（当前：${docker_containers} 个容器，${docker_images} 个镜像）"
+    echo " [5] 清空第三方应用与网站目录（/opt /srv /var/www /www /usr/local/bin 第三方脚本，扫描到 ${#thirdparty_items[@]} 项）："
+    if [ "${#thirdparty_items[@]}" -gt 0 ]; then
+        local tp_shown=0
+        for item in "${thirdparty_items[@]}"; do
+            tp_shown=$((tp_shown + 1))
+            if [ "$tp_shown" -le 10 ]; then
+                item_sz="$(du -sh "$item" 2>/dev/null | awk '{print $1}' || echo '?')"
+                printf '       - %-36s (%s)\n' "$item" "$item_sz"
+            fi
+        done
+        if [ "${#thirdparty_items[@]}" -gt 10 ]; then
+            echo "       ... 以及另外 $((${#thirdparty_items[@]} - 10)) 项"
+        fi
     else
-        echo " [3] 清空 Docker 全部容器/镜像/数据卷（未检测到运行中的 Docker）"
+        echo "       （未检测到第三方目录残留）"
     fi
 
-    if [ -n "$proxies" ]; then
-        echo " [4] 停止并移除常见代理/面板残留（检测到：${proxies}）"
+    if [ -n "$fw_state" ]; then
+        echo " [6] 重置防火墙、端口转发与虚拟网卡（检测到：${fw_state}；先置 ACCEPT，绝不断 SSH）"
     else
-        echo " [4] 停止并移除常见代理/面板残留（未检测到常见代理软件）"
+        echo " [6] 重置防火墙、端口转发与虚拟网卡（当前规则已较干净）"
     fi
 
-    echo " [5] 清空 root 定时任务（当前 ${cron_lines} 条）、清理 /tmp 临时文件与包管理器缓存/孤立依赖"
-    echo " [6] 清空系统日志（journalctl / /var/log 归零）、登录记录与 Shell 命令历史"
-    echo " [7] 还原 /etc/hosts 为最小出厂模板（仅保留 localhost 与当前主机名，默认不勾选）"
-    echo "==================================================="
+    echo " [7] 清空全部定时任务（root ${cron_lines} 条 + /etc/cron.d 第三方 ${#crond_items[@]} 个）、/tmp 临时文件与包管理缓存"
+    echo " [8] 清空系统日志（journalctl / /var/log 归零）、登录记录与全部用户命令历史"
+    echo " [9] 还原 /etc/hosts 为最小出厂模板（仅保留 localhost 与当前主机名）"
+    echo "============================================================="
 
     if [ "$scan_only" -eq 1 ]; then
-        say_info "以上为只读扫描预览（未做任何修改）。如需执行请运行：fuwuqi reinstall"
+        say_info "以上为只读扫描预览（未做任何修改）。如需执行请运行：fuwuqi reinstall soft"
         return 0
     fi
 
     echo ""
     echo "输入方式："
-    echo "  - 直接回车 或 输入 a ：执行推荐组合（已检测到的 [1][2][3][4] + [5][6]）"
-    echo "  - 输入数字编号（空格分隔，如 1 2 5 6）：仅执行你选中的项目"
+    echo "  - 直接回车 或 输入 a ：执行【全方位全量重置】（自动清理全部检测项 + 节点清扫 + 缓存/日志/hosts）"
+    echo "  - 输入数字编号（空格分隔，如 1 2 4 6）：仅执行你选中的项目"
     echo "  - 输入 0 ：取消返回"
-    read -rp "请选择要执行的还原项 [回车=推荐组合 / 编号 / 0=取消]: " pick || return 1
+    read -rp "请选择要执行的还原项 [回车=全量重置 / 编号 / 0=取消]: " pick || return 1
     pick="$(printf '%s' "$pick" | tr '[:upper:]' '[:lower:]')"
 
     if [ "$pick" = "0" ] || [ "$pick" = "q" ]; then
@@ -8103,7 +8584,7 @@ reinstall_soft_reset() {
     fi
 
     if [ -n "$pick" ] && [ "$pick" != "a" ] && [ "$pick" != "all" ]; then
-        sel_1=0; sel_2=0; sel_3=0; sel_4=0; sel_5=0; sel_6=0; sel_7=0
+        sel_1=0; sel_2=0; sel_3=0; sel_4=0; sel_5=0; sel_6=0; sel_7=0; sel_8=0; sel_9=0
         for tok in $pick; do
             case "$tok" in
                 1) sel_1=1 ;;
@@ -8113,28 +8594,34 @@ reinstall_soft_reset() {
                 5) sel_5=1 ;;
                 6) sel_6=1 ;;
                 7) sel_7=1 ;;
+                8) sel_8=1 ;;
+                9) sel_9=1 ;;
                 *) say_warn "忽略未知编号：${tok}" ;;
             esac
         done
     fi
 
-    if [ "$sel_1" -eq 0 ] && [ "$sel_2" -eq 0 ] && [ "$sel_3" -eq 0 ] && [ "$sel_4" -eq 0 ] && [ "$sel_5" -eq 0 ] && [ "$sel_6" -eq 0 ] && [ "$sel_7" -eq 0 ]; then
+    if [ "$sel_1" -eq 0 ] && [ "$sel_2" -eq 0 ] && [ "$sel_3" -eq 0 ] \
+        && [ "$sel_4" -eq 0 ] && [ "$sel_5" -eq 0 ] && [ "$sel_6" -eq 0 ] \
+        && [ "$sel_7" -eq 0 ] && [ "$sel_8" -eq 0 ] && [ "$sel_9" -eq 0 ]; then
         say_info "未选中任何还原项，已退出。"
         return 0
     fi
 
     echo ""
     printf '%b即将执行以下还原项：%b' "$C_YELLOW" "$C_NC"
-    [ "$sel_1" -eq 1 ] && printf ' [1:撤销Box规则]'
-    [ "$sel_2" -eq 1 ] && printf ' [2:清空/root文件]'
-    [ "$sel_3" -eq 1 ] && printf ' [3:清空Docker]'
-    [ "$sel_4" -eq 1 ] && printf ' [4:清理代理/面板]'
-    [ "$sel_5" -eq 1 ] && printf ' [5:定时任务与缓存]'
-    [ "$sel_6" -eq 1 ] && printf ' [6:日志与历史]'
-    [ "$sel_7" -eq 1 ] && printf ' [7:还原/etc/hosts]'
+    [ "$sel_1" -eq 1 ] && printf ' [1:Box规则/保活]'
+    [ "$sel_2" -eq 1 ] && printf ' [2:搭建节点/面板/第三方服务]'
+    [ "$sel_3" -eq 1 ] && printf ' [3:Docker/Podman]'
+    [ "$sel_4" -eq 1 ] && printf ' [4:用户目录]'
+    [ "$sel_5" -eq 1 ] && printf ' [5:第三方目录/脚本]'
+    [ "$sel_6" -eq 1 ] && printf ' [6:防火墙/转发/虚拟网卡]'
+    [ "$sel_7" -eq 1 ] && printf ' [7:定时任务/临时/包缓存]'
+    [ "$sel_8" -eq 1 ] && printf ' [8:日志/历史]'
+    [ "$sel_9" -eq 1 ] && printf ' [9:还原hosts]'
     echo ""
-    printf '%b⚠ 警告：选中的文件、容器与配置删除后不可恢复！%b\n' "$C_RED" "$C_NC"
-    read -rp "请输入大写 RESET 确认执行原地出厂还原（其他任意输入取消）: " confirm_word || return 1
+    printf '%b⚠ 警告：选中的搭建节点、面板、容器、网站、文件与配置删除后不可恢复！%b\n' "$C_RED" "$C_NC"
+    read -rp "请输入大写 RESET 确认执行全方位原地出厂还原（其他任意输入取消）: " confirm_word || return 1
     if [ "$confirm_word" != "RESET" ]; then
         say_info "未输入 RESET，已安全取消，未做任何修改。"
         return 1
@@ -8144,21 +8631,55 @@ reinstall_soft_reset() {
     IFS='|' read -r _ avail_before _ <<< "$disk_before"
 
     echo ""
-    # [1] 撤销 Box 工具箱改动
+    # [1] 撤销 Box 工具箱全部改动与保活服务
     if [ "$sel_1" -eq 1 ]; then
-        say_info "[1] 正在撤销 Box 工具箱网络与防送中规则…"
+        say_info "[1] 正在撤销 Box 工具箱网络、防送中与甲骨文保活服务…"
         ipv6_fw_clear_all
         ipv6_gai_clear_managed
         ipv4_fw_clear_all
         if [ "$antiloc_st" != "none" ] || [ -f "$ANTILOC_SERVICE" ] || [ -f "$ANTILOC_OPENRC_START" ]; then
             antiloc_disable >/dev/null 2>&1 || true
         fi
-        say_ok "[1] 已恢复工具箱全部网络与 hosts 改动。"
+        if [ -n "$oracle_ka_pid" ] || [ -f "$ORACLE_KA_UNIT" ] || [ -f "$ORACLE_KA_SCRIPT" ] || [ -f "$ORACLE_KA_CONF" ]; then
+            oracle_ka_stop_internal >/dev/null 2>&1 || true
+            rm -f "$ORACLE_KA_SCRIPT" "$ORACLE_KA_CONF" 2>/dev/null || true
+            rmdir "$ORACLE_KA_CONF_DIR" "$ORACLE_KA_DIR" 2>/dev/null || true
+        fi
+        rm -rf "$REINSTALL_STATE_DIR" 2>/dev/null || true
+        say_ok "[1] 已恢复工具箱全部网络、防送中、保活与状态文件。"
     fi
 
-    # [2] 清空 /root 用户文件并从 /etc/skel 还原默认 shell 配置
+    # [2] 彻底清理搭建的代理节点、面板、中转、隧道、探针与自定义第三方服务
     if [ "$sel_2" -eq 1 ]; then
-        say_info "[2] 正在清理 /root 用户文件并还原默认 Shell 配置（绝对保留 /root/.ssh）…"
+        say_info "[2] 正在停止并彻底清理代理节点、面板、中转、隧道、探针与第三方服务…"
+        reinstall_cleanup_nodes_and_services "${custom_units[@]}"
+        say_ok "[2] 代理节点、面板、隧道与第三方服务已全部清理完成。"
+    fi
+
+    # [3] 清空 Docker / Podman
+    if [ "$sel_3" -eq 1 ]; then
+        if [ "$has_docker" -eq 1 ]; then
+            say_info "[3] 正在停止并清除全部 Docker 容器、镜像、网络、数据卷与构建缓存…"
+            local cids=""
+            cids="$(docker ps -aq 2>/dev/null || true)"
+            if [ -n "$cids" ]; then
+                # shellcheck disable=SC2086
+                docker rm -f $cids >/dev/null 2>&1 || true
+            fi
+            docker system prune -af --volumes >/dev/null 2>&1 || true
+            docker builder prune -af >/dev/null 2>&1 || true
+        fi
+        if [ "$has_podman" -eq 1 ]; then
+            say_info "[3] 正在清除全部 Podman 容器、镜像与数据卷…"
+            podman rm -af >/dev/null 2>&1 || true
+            podman system prune -af --volumes >/dev/null 2>&1 || true
+        fi
+        say_ok "[3] 容器环境已清空。"
+    fi
+
+    # [4] 清空 /root 与 /home/* 用户文件并从 /etc/skel 还原默认 Shell 配置
+    if [ "$sel_4" -eq 1 ]; then
+        say_info "[4] 正在清理 /root 与 /home/* 用户文件并还原默认 Shell 配置（绝对保留 .ssh）…"
         if [ "${#root_items[@]}" -gt 0 ]; then
             for item in "${root_items[@]}"; do
                 reinstall_safe_rm "$item" || true
@@ -8170,57 +8691,64 @@ reinstall_soft_reset() {
                 chmod 644 "/root/${skel_f}" 2>/dev/null || true
             fi
         done
-        say_ok "[2] /root 目录已还原为出厂洁净状态（/root/.ssh 完好保留）。"
-    fi
-
-    # [3] 清空 Docker
-    if [ "$sel_3" -eq 1 ] && [ "$has_docker" -eq 1 ]; then
-        say_info "[3] 正在停止并清除全部 Docker 容器、镜像、网络与数据卷…"
-        local cids=""
-        cids="$(docker ps -aq 2>/dev/null || true)"
-        if [ -n "$cids" ]; then
-            # shellcheck disable=SC2086
-            docker rm -f $cids >/dev/null 2>&1 || true
+        if [ "${#home_items[@]}" -gt 0 ]; then
+            for item in "${home_items[@]}"; do
+                reinstall_safe_rm "$item" || true
+            done
         fi
-        docker system prune -af --volumes >/dev/null 2>&1 || true
-        say_ok "[3] Docker 容器、镜像与数据卷已清空。"
-    fi
-
-    # [4] 停止并移除常见代理/面板
-    if [ "$sel_4" -eq 1 ] && [ -n "$proxies" ]; then
-        say_info "[4] 正在停止并清理常见代理/面板服务（${proxies}）…"
-        for svc in x-ui 3x-ui s-ui xray sing-box v2ray hysteria-server hysteria mihomo clash; do
-            if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-                systemctl stop "${svc}.service" >/dev/null 2>&1 || true
-                systemctl disable "${svc}.service" >/dev/null 2>&1 || true
-                rm -f "/etc/systemd/system/${svc}.service"
-            fi
-            if command -v rc-service >/dev/null 2>&1; then
-                rc-service "$svc" stop >/dev/null 2>&1 || true
-                command -v rc-update >/dev/null 2>&1 && rc-update del "$svc" >/dev/null 2>&1 || true
-            fi
-        done
-        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-            systemctl daemon-reload >/dev/null 2>&1 || true
+        if [ -d /home ]; then
+            for udir in /home/*; do
+                [ -d "$udir" ] || continue
+                uname_dir="$(basename "$udir")"
+                for skel_f in .bashrc .profile .bash_logout; do
+                    if [ -r "/etc/skel/${skel_f}" ]; then
+                        cp -f "/etc/skel/${skel_f}" "${udir}/${skel_f}" 2>/dev/null || true
+                        chown "${uname_dir}:${uname_dir}" "${udir}/${skel_f}" 2>/dev/null || true
+                        chmod 644 "${udir}/${skel_f}" 2>/dev/null || true
+                    fi
+                done
+            done
         fi
-        for p_dir in /usr/local/x-ui /etc/x-ui /usr/local/s-ui /usr/local/etc/xray /etc/xray \
-                     /usr/local/etc/sing-box /etc/sing-box /usr/local/etc/v2ray /etc/v2ray \
-                     /etc/hysteria /etc/mihomo \
-                     /usr/local/bin/x-ui /usr/local/bin/s-ui /usr/local/bin/xray \
-                     /usr/local/bin/sing-box /usr/local/bin/v2ray /usr/local/bin/hysteria \
-                     /usr/local/bin/mihomo /usr/local/bin/clash; do
-            if [ -e "$p_dir" ] || [ -L "$p_dir" ]; then
-                rm -rf -- "$p_dir" 2>/dev/null || true
-            fi
-        done
-        say_ok "[4] 已停止并清理常见代理/面板残留。"
+        say_ok "[4] /root 与 /home/* 目录已还原为出厂洁净状态（.ssh 完好保留）。"
     fi
 
-    # [5] 定时任务、临时文件与包管理缓存
+    # [5] 清空第三方应用目录与脚本（/opt /srv /var/www /www /usr/local/bin）
     if [ "$sel_5" -eq 1 ]; then
-        say_info "[5] 正在清空 root 定时任务、清理临时文件与包管理器缓存…"
-        if command -v crontab >/dev/null 2>&1 && [ "${cron_lines:-0}" -gt 0 ]; then
+        say_info "[5] 正在清理第三方应用目录、网站目录与非系统可执行脚本…"
+        if [ "${#thirdparty_items[@]}" -gt 0 ]; then
+            for item in "${thirdparty_items[@]}"; do
+                [ -e "$item" ] || [ -L "$item" ] || continue
+                reinstall_safe_rm "$item" || true
+            done
+        fi
+        say_ok "[5] 第三方目录与脚本已清理完成。"
+    fi
+
+    # [6] 重置防火墙、端口转发与虚拟网卡
+    if [ "$sel_6" -eq 1 ]; then
+        say_info "[6] 正在安全重置防火墙、NAT 转发规则与 WARP/WG 虚拟网卡…"
+        reinstall_reset_firewall_and_tunnels
+        say_ok "[6] 防火墙、端口转发与虚拟网卡已恢复出厂放通状态（SSH 连接完好）。"
+    fi
+
+    # [7] 定时任务、临时文件与包管理缓存
+    if [ "$sel_7" -eq 1 ]; then
+        say_info "[7] 正在清空全部定时任务、清理临时文件与包管理器缓存…"
+        if command -v crontab >/dev/null 2>&1; then
             crontab -r >/dev/null 2>&1 || true
+        fi
+        if [ -d /var/spool/cron/crontabs ]; then
+            rm -f /var/spool/cron/crontabs/* 2>/dev/null || true
+        fi
+        if [ -d /var/spool/cron ] && ls /var/spool/cron/* >/dev/null 2>&1; then
+            for f in /var/spool/cron/*; do
+                [ -f "$f" ] && rm -f "$f" 2>/dev/null || true
+            done
+        fi
+        if [ "${#crond_items[@]}" -gt 0 ]; then
+            for f in "${crond_items[@]}"; do
+                rm -f -- "$f" 2>/dev/null || true
+            done
         fi
         for f in /tmp/* /tmp/.* /var/tmp/* /var/tmp/.*; do
             [ -e "$f" ] || [ -L "$f" ] || continue
@@ -8245,12 +8773,12 @@ reinstall_soft_reset() {
         elif command -v pacman >/dev/null 2>&1; then
             pacman -Scc --noconfirm >/dev/null 2>&1 || true
         fi
-        say_ok "[5] 定时任务、临时文件与包管理器缓存已清理完成。"
+        say_ok "[7] 定时任务、临时文件与包管理器缓存已清理完成。"
     fi
 
-    # [6] 系统日志与命令历史
-    if [ "$sel_6" -eq 1 ]; then
-        say_info "[6] 正在清空系统日志、登录记录与命令历史…"
+    # [8] 系统日志与命令历史
+    if [ "$sel_8" -eq 1 ]; then
+        say_info "[8] 正在清空系统日志、登录记录与全部 Shell 命令历史…"
         if command -v journalctl >/dev/null 2>&1; then
             journalctl --rotate >/dev/null 2>&1 || true
             journalctl --vacuum-time=1s >/dev/null 2>&1 || true
@@ -8259,16 +8787,16 @@ reinstall_soft_reset() {
             find /var/log -type f \( -name '*.gz' -o -name '*.xz' -o -name '*.bz2' -o -name '*.zst' -o -name '*.old' -o -name '*.[0-9]' \) -delete 2>/dev/null || true
             find /var/log -type f \( -name '*.log' -o -name 'syslog' -o -name 'messages' -o -name 'auth.log' -o -name 'kern.log' -o -name 'daemon.log' -o -name 'wtmp' -o -name 'btmp' -o -name 'lastlog' -o -name 'faillog' \) -exec sh -c 'for p do : >"$p"; done' _ {} + 2>/dev/null || true
         fi
-        for f in /root/.bash_history /root/.ash_history /root/.zsh_history /root/.sh_history; do
+        for f in /root/.bash_history /root/.ash_history /root/.zsh_history /root/.sh_history /home/*/.bash_history /home/*/.ash_history /home/*/.zsh_history /home/*/.sh_history; do
             [ -e "$f" ] && : >"$f" 2>/dev/null || true
         done
         history -c 2>/dev/null || true
-        say_ok "[6] 系统日志与命令历史已清空。"
+        say_ok "[8] 系统日志与命令历史已清空。"
     fi
 
-    # [7] 还原 /etc/hosts 为最小出厂模板
-    if [ "$sel_7" -eq 1 ]; then
-        say_info "[7] 正在还原 /etc/hosts 为最小出厂模板…"
+    # [9] 还原 /etc/hosts 为最小出厂模板
+    if [ "$sel_9" -eq 1 ]; then
+        say_info "[9] 正在还原 /etc/hosts 为最小出厂模板…"
         hname="$(hostname 2>/dev/null || uname -n 2>/dev/null || echo 'localhost')"
         tmp_hosts="$(mktemp /tmp/fuwuqi_hosts.XXXXXX)" || tmp_hosts=""
         if [ -n "$tmp_hosts" ]; then
@@ -8282,7 +8810,7 @@ ff02::2 ip6-allrouters
 EOF
             cat "$tmp_hosts" >/etc/hosts 2>/dev/null || true
             rm -f "$tmp_hosts"
-            say_ok "[7] /etc/hosts 已还原为出厂标准配置。"
+            say_ok "[9] /etc/hosts 已还原为出厂标准配置。"
         fi
     fi
 
@@ -8292,13 +8820,24 @@ EOF
     [ "$freed_mb" -lt 0 ] && freed_mb=0
 
     echo ""
-    echo "==================================================="
-    say_ok "原地出厂还原已完成！（本次释放磁盘空间约 $(reinstall_fmt_mb "$freed_mb")）"
+    echo "============================================================="
+    say_ok "全方位原地出厂还原已完成！（本次释放磁盘空间约 $(reinstall_fmt_mb "$freed_mb")）"
     if [ "$had_auth_keys" -eq 1 ] && [ -s /root/.ssh/authorized_keys ]; then
         say_ok "安全复检：/root/.ssh/authorized_keys 完好无损，SSH 登录不受影响。"
     fi
+    # 复检是否还有除系统核心外的监听端口
+    if command -v ss >/dev/null 2>&1; then
+        stray_ports="$(ss -tulnp 2>/dev/null | awk 'NR>1' | grep -vE 'users:\(\("(sshd|systemd-resolve|systemd-network|systemd-timesyn|dhclient|dhcpcd|chronyd|ntpd|rpcbind|master|exim4)"' | head -n 10 || true)"
+        if [ -n "$stray_ports" ]; then
+            say_warn "端口复检：检测到以下非核心进程仍在监听（如有残留可手动排查）："
+            printf '%s\n' "$stray_ports" | sed 's/^/  /'
+        else
+            say_ok "端口复检：除系统/SSH 外无任何残留监听端口，系统已彻底洁净！"
+        fi
+    fi
     echo "提示：如果想让当前终端立即应用还原后的 .bashrc 提示符，重新连接 SSH 或执行 exec bash -l 即可。"
-    echo "==================================================="
+    echo "      如需连工具箱命令本身也一并移除，最后可执行：rm -f /usr/local/bin/fuwuqi"
+    echo "============================================================="
 }
 
 manage_reinstall_system() {
@@ -8351,7 +8890,7 @@ manage_reinstall_system() {
         echo ""
         echo " 1. 一键真重装：恢复为当前同款全新系统（彻底抹盘，像刚装完一样）[推荐]"
         echo " 2. 一键真重装：选择其他 Linux 发行版（Debian / Ubuntu / Alpine / Rocky 等）"
-        echo " 3. 原地恢复出厂状态（软重置：不重装内核，适合 LXC/OpenVZ 容器，绝不失联）"
+        echo " 3. 全方位原地恢复出厂（深度软重置：清理搭建节点/面板/容器/文件/防火墙/日志，绝不失联）"
         echo " 4. 取消尚未重启的重装任务（后悔药：重启前随时恢复原引导）"
         echo " 5. 查看重装进度与救砖说明（网页 / SSH / VNC 观察进度）"
         echo " 6. 刷新环境体检"
