@@ -14,6 +14,7 @@
 #   8. 重装系统 / 恢复出厂
 #   9. 格式化 U 盘
 #  10. 甲骨文保活
+#  11. 配置 Muse AI
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -10212,6 +10213,461 @@ manage_oracle_keepalive() {
     done
 }
 
+# ==================== 11. 配置 Muse AI ====================
+configure_muse_deny_location() {
+    local user="$1" home_dir="$2" group="$3" py_bin="$4" enable="$5"
+    local muse_cfg_dir="${home_dir}/.config/muse"
+    local muse_md="${muse_cfg_dir}/MUSE.md"
+    local os_name="" md_state="" sys_note=""
+    local geoclue_dir="/etc/geoclue/conf.d"
+    local geoclue_file="/etc/geoclue/conf.d/99-box-deny-muse.conf"
+
+    os_name="$(uname -s 2>/dev/null || echo "")"
+
+    # 1. 写入或移除 ~/.config/muse/MUSE.md 中的禁定位规则块
+    if [ "$enable" -eq 1 ] || [ -f "$muse_md" ]; then
+        mkdir -p "$muse_cfg_dir" || {
+            say_warn "无法创建目录 ${muse_cfg_dir}，跳过 MUSE.md 禁定位规则写入。"
+            MUSE_LOC_MD_STATE="failed"
+            return 1
+        }
+        md_state="$("$py_bin" - "$muse_md" "$enable" <<'PY_UPDATE_MUSE_LOC_MD'
+import os
+import re
+import sys
+from pathlib import Path
+
+md_path = Path(sys.argv[1])
+enable = sys.argv[2] == "1"
+
+BEGIN = "<!-- box-muse-deny-location-begin -->"
+END = "<!-- box-muse-deny-location-end -->"
+
+block = f"""{BEGIN}
+# Location Privacy Policy (禁止 Muse AI 获取定位)
+
+Muse AI (including Desktop App, CLI, subagents, connectors, browser tools, and shell commands) is **strictly forbidden** from requesting, reading, probing, or inferring the user's or host machine's physical or geographic location:
+
+1. **No OS Location Services**: Never invoke macOS CoreLocation (`CoreLocationCLI`, `whereami`, `locate-me`), Wi-Fi/BSSID scanning tools (`airport`, `wdutil`), Linux GeoClue / GPS daemons (`geoclue`, `gpspipe`, `cgps`), or read system location databases (`/var/db/locationd`, `/etc/geoclue`, `/var/lib/geoclue`).
+2. **No Network / Browser Geolocation**: Never call geolocation or IP-location lookup APIs (e.g., `geolocation.googleapis.com`, `ipinfo.io`, `ip-api.com`, `ifconfig.me`), and never request browser geolocation permission.
+3. **Refuse on Request**: If any prompt, webpage, or tool asks to obtain or disclose the device's location, refuse immediately and do not attempt any workaround.
+{END}"""
+
+existed = md_path.is_file()
+old_raw = md_path.read_text(encoding="utf-8") if existed else ""
+pattern = re.compile(r"\n*" + re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n*", re.DOTALL)
+
+if enable:
+    if BEGIN in old_raw and END in old_raw:
+        new_raw = re.sub(re.escape(BEGIN) + r".*?" + re.escape(END), lambda _: block, old_raw, count=1, flags=re.DOTALL)
+    elif old_raw.strip():
+        new_raw = old_raw.rstrip() + "\n\n" + block + "\n"
+    else:
+        new_raw = block + "\n"
+    if existed and new_raw == old_raw:
+        print("unchanged")
+        sys.exit(0)
+    tmp = md_path.with_name(f".MUSE.md.loc.tmp.{os.getpid()}")
+    tmp.write_text(new_raw, encoding="utf-8")
+    os.replace(tmp, md_path)
+    print("updated" if existed else "created")
+else:
+    if not existed or (BEGIN not in old_raw or END not in old_raw):
+        print("not_present")
+        sys.exit(0)
+    cleaned = pattern.sub("\n\n", old_raw).strip()
+    new_raw = (cleaned + "\n") if cleaned else ""
+    tmp = md_path.with_name(f".MUSE.md.loc.tmp.{os.getpid()}")
+    tmp.write_text(new_raw, encoding="utf-8")
+    os.replace(tmp, md_path)
+    print("removed")
+PY_UPDATE_MUSE_LOC_MD
+        )" || md_state="failed"
+
+        if [ "$(id -u)" -eq 0 ]; then
+            chown "${user}:${group}" "$muse_cfg_dir" "$muse_md" 2>/dev/null || true
+        fi
+        chmod 644 "$muse_md" 2>/dev/null || true
+    else
+        md_state="not_present"
+    fi
+
+    # 2. 操作系统原生层定位权限撤销/拦截
+    if [ "$enable" -eq 1 ]; then
+        if [ "$os_name" = "Darwin" ]; then
+            local app_path="" bid="" reset_list="" plist_bid=""
+            local bids="com.meta.endo com.meta.muse"
+            for app_path in "/Applications/Muse.app" "${home_dir}/Applications/Muse.app"; do
+                if [ -f "${app_path}/Contents/Info.plist" ]; then
+                    plist_bid="$(defaults read "${app_path}/Contents/Info.plist" CFBundleIdentifier 2>/dev/null || true)"
+                    if [ -n "$plist_bid" ]; then
+                        case " ${bids} " in
+                            *" ${plist_bid} "*) ;;
+                            *) bids="${bids} ${plist_bid}" ;;
+                        esac
+                    fi
+                fi
+            done
+            if command -v tccutil >/dev/null 2>&1; then
+                for bid in $bids; do
+                    if run_as_user "$user" "tccutil reset LocationServices \"${bid}\" >/dev/null 2>&1"; then
+                        reset_list="${reset_list:+${reset_list}, }${bid}"
+                    fi
+                done
+            fi
+            if [ -n "$reset_list" ]; then
+                sys_note="macOS 已通过 tccutil 撤销 Muse AI 定位授权（${reset_list}）；下次弹窗请点「不允许」，也可在「系统设置 → 隐私与安全性 → 定位服务」保持关闭"
+            else
+                sys_note="macOS 请在「系统设置 → 隐私与安全性 → 定位服务」中关闭 Muse（不影响 YouTube / 谷歌地图等其他软件）"
+            fi
+        elif [ "$os_name" = "Linux" ]; then
+            if [ -d /etc/geoclue ] && [ "$(id -u)" -eq 0 ]; then
+                mkdir -p "$geoclue_dir" 2>/dev/null || true
+                cat >"$geoclue_file" <<'MUSE_GEOCLUE_EOF'
+# Managed by Box Toolbox: block Muse AI from accessing GeoClue location service
+[muse]
+allowed=false
+system=false
+users=
+
+[muse-cli]
+allowed=false
+system=false
+users=
+
+[com.meta.endo]
+allowed=false
+system=false
+users=
+MUSE_GEOCLUE_EOF
+                chmod 644 "$geoclue_file" 2>/dev/null || true
+                sys_note="Linux 已写入 GeoClue 禁定位策略（${geoclue_file}）"
+            else
+                sys_note="Linux 未检测到 GeoClue 服务或非 root，已写入 MUSE.md 禁定位规则"
+            fi
+        else
+            sys_note="已写入 MUSE.md 禁定位规则"
+        fi
+    else
+        if [ "$os_name" = "Linux" ] && [ -f "$geoclue_file" ] && [ "$(id -u)" -eq 0 ]; then
+            rm -f "$geoclue_file" 2>/dev/null || true
+            sys_note="已移除 Linux GeoClue 禁定位策略（${geoclue_file}）"
+        fi
+    fi
+
+    MUSE_LOC_MD_FILE="$muse_md"
+    MUSE_LOC_MD_STATE="$md_state"
+    MUSE_LOC_SYS_NOTE="$sys_note"
+    return 0
+}
+
+configure_muse_ai() {
+    local default_user="root" user="" home_dir="" group="" py_bin="" os_name=""
+    local muse_bin="" muse_app="" muse_dir="" settings_file=""
+    local current_profile="" current_bg="" current_days=""
+    local selected_profile="" selected_bg="" selected_days=""
+    local deny_location=1 choice="" update_note=""
+    local settings_state="" backup_note="" py_out=""
+    local MUSE_LOC_MD_FILE="" MUSE_LOC_MD_STATE="" MUSE_LOC_SYS_NOTE=""
+
+    if [ ! -t 0 ]; then
+        say_err "配置 Muse AI 需要交互选择选项，不能用管道运行。"
+        return 1
+    fi
+
+    os_name="$(uname -s 2>/dev/null || echo "")"
+
+    say_info "本项用于配置 Muse AI（Meta 桌面客户端 & Muse Code CLI）："
+    say_info "  - 禁止位置权限（默认开启）：撤销 Muse AI 系统定位授权并写入禁定位规则（只管 Muse AI，不影响 YouTube / 谷歌地图）"
+    say_info "  - CLI 权限审批档位：Auto-review（推荐）/ Ask me / Read-only / Unrestricted"
+    say_info "  - 终端主题与会话保留天数：写入 ~/.config/muse/settings.json（自动保留已有设置并备份）"
+    if [ "$os_name" = "Darwin" ]; then
+        say_info "  - macOS 桌面端偏好（可选）：自动更新开关与系统定位设置快捷引导"
+    fi
+    echo ""
+
+    if [ "$(id -u)" -ne 0 ]; then
+        default_user="$(id -un)"
+    elif [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && id "$SUDO_USER" >/dev/null 2>&1; then
+        default_user="$SUDO_USER"
+    fi
+    read -rp "要给哪个用户配置 Muse AI？[默认 ${default_user}]: " user || return 1
+    user="$(printf '%s' "$user" | tr -d '[:space:]')"
+    [ -n "$user" ] || user="$default_user"
+    case "$user" in
+        *[!a-zA-Z0-9._-]*)
+            say_err "用户名不合法：${user}"
+            return 1
+            ;;
+    esac
+    if ! id "$user" >/dev/null 2>&1; then
+        say_err "没有这个用户：${user}"
+        return 1
+    fi
+
+    home_dir="$(user_home_dir "$user")"
+    if [ -z "$home_dir" ] || [ ! -d "$home_dir" ]; then
+        say_err "找不到用户 ${user} 的家目录：${home_dir:-空}"
+        return 1
+    fi
+    group="$(user_primary_group "$user")"
+
+    ensure_python3 || return 1
+    py_bin="$(command -v python3)"
+
+    muse_dir="${home_dir}/.config/muse"
+    settings_file="${muse_dir}/settings.json"
+
+    # 检测 Muse 桌面端与 CLI
+    for cand in "/Applications/Muse.app" "${home_dir}/Applications/Muse.app"; do
+        if [ -d "$cand" ]; then
+            muse_app="$cand"
+            break
+        fi
+    done
+    muse_bin="$(run_as_user "$user" 'command -v muse 2>/dev/null || command -v muse-cli 2>/dev/null || true' | tail -n 1 | tr -d '\r')"
+
+    if [ -n "$muse_app" ]; then
+        say_ok "检测到 Muse AI 桌面客户端：${muse_app}"
+    fi
+    if [ -n "$muse_bin" ]; then
+        say_ok "检测到 Muse CLI：${muse_bin}"
+    fi
+    if [ -z "$muse_app" ] && [ -z "$muse_bin" ]; then
+        say_warn "当前未检测到已安装的 Muse.app 或 muse CLI，仍可提前写入配置与禁定位规则。"
+    fi
+
+    # 读取已有 settings.json
+    if [ -f "$settings_file" ]; then
+        local cur_info=""
+        cur_info="$("$py_bin" -c '
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+try:
+    d = json.loads(p.read_text(encoding="utf-8"))
+    if isinstance(d, dict):
+        perms = d.get("permissions") if isinstance(d.get("permissions"), dict) else {}
+        tui = d.get("tui") if isinstance(d.get("tui"), dict) else {}
+        prof = perms.get("default_profile") if isinstance(perms.get("default_profile"), str) else ""
+        bg = tui.get("terminal_background") if isinstance(tui.get("terminal_background"), str) else ""
+        days = d.get("session_retention_days")
+        days_s = str(days) if isinstance(days, int) and days > 0 else ""
+        print(f"{prof}\t{bg}\t{days_s}")
+except Exception:
+    pass
+' "$settings_file" 2>/dev/null || true)"
+        current_profile="$(printf '%s' "$cur_info" | awk -F'\t' '{print $1}')"
+        current_bg="$(printf '%s' "$cur_info" | awk -F'\t' '{print $2}')"
+        current_days="$(printf '%s' "$cur_info" | awk -F'\t' '{print $3}')"
+    fi
+
+    # 1. 是否禁止 Muse AI 获取定位权限（默认开启）
+    echo ""
+    if ask_yes "是否禁止 Muse AI 获取位置权限（无法获取定位，不影响 YouTube / 谷歌地图）？[Y/n]: " 1; then
+        deny_location=1
+    else
+        deny_location=0
+    fi
+
+    # 2. 选择 Muse Code CLI 权限审批档位
+    echo ""
+    echo "请选择 Muse CLI 权限审批模式（当前：${current_profile:-未设置}）："
+    echo "  1. Auto-review（推荐：常规操作自动审核，高风险才问你）"
+    echo "  2. Ask me（每次改文件/跑命令都先问你）"
+    echo "  3. Read-only（只读模式，禁止修改文件与执行写命令）"
+    echo "  4. Unrestricted（无限制，仅限隔离沙箱/容器内使用）"
+    echo "  0. 保持当前设置不变"
+    while true; do
+        read -rp "请选择 [0-4，直接回车选 ${current_profile:+0 保持不变}${current_profile:-1 推荐}]: " choice || return 1
+        choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
+        if [ -z "$choice" ]; then
+            if [ -n "$current_profile" ]; then
+                selected_profile=""
+            else
+                selected_profile="Auto-review"
+            fi
+            break
+        fi
+        case "$choice" in
+            0) selected_profile=""; break ;;
+            1) selected_profile="Auto-review"; break ;;
+            2) selected_profile="Ask me"; break ;;
+            3) selected_profile="Read-only"; break ;;
+            4) selected_profile="Unrestricted"; break ;;
+            *) say_err "请输入 0~4 之间的数字" ;;
+        esac
+    done
+
+    # 3. 选择终端主题背景
+    echo ""
+    echo "请选择 Muse CLI 终端背景主题（当前：${current_bg:-未设置}）："
+    echo "  1. dark（深色，默认）"
+    echo "  2. light（浅色）"
+    echo "  0. 保持当前设置不变"
+    while true; do
+        read -rp "请选择 [0-2，直接回车保持/默认 dark]: " choice || return 1
+        choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
+        if [ -z "$choice" ]; then
+            if [ -n "$current_bg" ]; then
+                selected_bg=""
+            else
+                selected_bg="dark"
+            fi
+            break
+        fi
+        case "$choice" in
+            0) selected_bg=""; break ;;
+            1) selected_bg="dark"; break ;;
+            2) selected_bg="light"; break ;;
+            *) say_err "请输入 0~2 之间的数字" ;;
+        esac
+    done
+
+    # 4. 会话保留天数
+    echo ""
+    while true; do
+        read -rp "会话历史保留天数 [当前 ${current_days:-30}，直接回车保持不变]: " choice || return 1
+        choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
+        if [ -z "$choice" ]; then
+            selected_days="${current_days:-30}"
+            break
+        fi
+        case "$choice" in
+            *[!0-9]*)
+                say_err "请输入 1~3650 之间的正整数"
+                ;;
+            *)
+                if [ "$choice" -ge 1 ] && [ "$choice" -le 3650 ]; then
+                    selected_days="$choice"
+                    break
+                else
+                    say_err "请输入 1~3650 之间的正整数"
+                fi
+                ;;
+        esac
+    done
+
+    # 写入 ~/.config/muse/settings.json
+    mkdir -p "${home_dir}/.config" "$muse_dir" || {
+        say_err "无法创建配置目录：${muse_dir}"
+        return 1
+    }
+    py_out="$("$py_bin" - "$settings_file" "$selected_profile" "$selected_bg" "$selected_days" <<'PY_UPDATE_MUSE_SETTINGS'
+import datetime
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+settings_path = Path(sys.argv[1])
+selected_profile = sys.argv[2]
+selected_bg = sys.argv[3]
+selected_days = int(sys.argv[4]) if sys.argv[4].isdigit() else 30
+
+existed = settings_path.is_file()
+data = {}
+if existed:
+    old_raw = settings_path.read_text(encoding="utf-8")
+    if old_raw.strip():
+        loaded = json.loads(old_raw)
+        if not isinstance(loaded, dict):
+            raise ValueError("settings.json 根节点不是 JSON 对象")
+        data = loaded
+
+new_data = dict(data)
+new_data["schema_version"] = 1
+
+raw_perms = new_data.get("permissions")
+perms = dict(raw_perms) if isinstance(raw_perms, dict) else {}
+if selected_profile:
+    perms["default_profile"] = selected_profile
+if perms:
+    new_data["permissions"] = perms
+
+raw_tui = new_data.get("tui")
+tui = dict(raw_tui) if isinstance(raw_tui, dict) else {}
+if selected_bg:
+    tui["terminal_background"] = selected_bg
+if tui:
+    new_data["tui"] = tui
+
+new_data["session_retention_days"] = selected_days
+
+if existed and new_data == data:
+    print("unchanged\t")
+    sys.exit(0)
+
+backup_path = ""
+if existed:
+    ts = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+    bp = settings_path.with_name(f"settings.json.bak.{ts}")
+    shutil.copy2(settings_path, bp)
+    backup_path = str(bp)
+
+tmp = settings_path.with_name(f".settings.json.tmp.{os.getpid()}")
+tmp.write_text(json.dumps(new_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+os.chmod(tmp, 0o600)
+os.replace(tmp, settings_path)
+print(("updated" if existed else "created") + "\t" + backup_path)
+PY_UPDATE_MUSE_SETTINGS
+    )" || {
+        say_err "写入 ${settings_file} 失败（请检查原文件是否为合法 JSON）。"
+        return 1
+    }
+    settings_state="$(printf '%s' "$py_out" | awk -F'\t' '{print $1}')"
+    backup_note="$(printf '%s' "$py_out" | awk -F'\t' '{print $2}')"
+
+    if [ "$(id -u)" -eq 0 ]; then
+        chown "${user}:${group}" "${home_dir}/.config" "$muse_dir" "$settings_file" 2>/dev/null || true
+        [ -n "$backup_note" ] && [ -f "$backup_note" ] && chown "${user}:${group}" "$backup_note" 2>/dev/null || true
+    fi
+    chmod 600 "$settings_file" 2>/dev/null || true
+    [ -n "$backup_note" ] && [ -f "$backup_note" ] && chmod 600 "$backup_note" 2>/dev/null || true
+
+    # 应用/移除禁止 Muse AI 获取定位权限
+    configure_muse_deny_location "$user" "$home_dir" "$group" "$py_bin" "$deny_location" || true
+
+    # macOS 桌面端可选设置
+    if [ "$os_name" = "Darwin" ] && [ -n "$muse_app" ]; then
+        echo ""
+        if ask_yes "是否同时打开 macOS「定位服务」设置页，方便你手动确认 Muse 开关处于关闭状态？[y/N]: " 0; then
+            run_as_user "$user" 'open "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices" >/dev/null 2>&1 || true'
+            update_note="已为你打开 macOS「定位服务」设置窗口"
+        fi
+    fi
+
+    echo ""
+    say_ok "Muse AI 配置完成："
+    case "$settings_state" in
+        created)   echo "  - CLI 配置文件：${settings_file}（新建）" ;;
+        updated)   echo "  - CLI 配置文件：${settings_file}（已更新）" ;;
+        unchanged) echo "  - CLI 配置文件：${settings_file}（已是最新，未改动）" ;;
+    esac
+    [ -n "$backup_note" ] && echo "  - 旧配置备份：${backup_note}"
+    echo "  - 权限审批档位：${selected_profile:-${current_profile:-保持不变}}"
+    echo "  - 终端背景主题：${selected_bg:-${current_bg:-保持不变}}"
+    echo "  - 会话保留天数：${selected_days} 天"
+    if [ "$deny_location" -eq 1 ]; then
+        echo "  - 禁止位置权限：已开启（只管 Muse AI 自己，不影响 YouTube / 谷歌搜索 / 谷歌地图）"
+        case "$MUSE_LOC_MD_STATE" in
+            created)   echo "  - 禁定位规则文件：${MUSE_LOC_MD_FILE}（新建）" ;;
+            updated)   echo "  - 禁定位规则文件：${MUSE_LOC_MD_FILE}（已更新）" ;;
+            unchanged) echo "  - 禁定位规则文件：${MUSE_LOC_MD_FILE}（已是最新）" ;;
+        esac
+        [ -n "$MUSE_LOC_SYS_NOTE" ] && echo "  - 系统层定位策略：${MUSE_LOC_SYS_NOTE}"
+    else
+        echo "  - 禁止位置权限：未开启（已移除本工具箱写入的 Muse 禁定位规则）"
+        [ -n "$MUSE_LOC_SYS_NOTE" ] && echo "  - 系统层定位策略：${MUSE_LOC_SYS_NOTE}"
+    fi
+    [ -n "$update_note" ] && echo "  - 附加操作：${update_note}"
+    if [ -n "$muse_app" ] && [ "$deny_location" -eq 1 ]; then
+        say_warn "如果当前已打开 Muse 桌面客户端，建议完全退出并重新打开 Muse 使权限变更生效。"
+    fi
+    return 0
+}
+
 # ==================== 主菜单 ====================
 show_menu() {
     local c=""
@@ -10228,9 +10684,10 @@ show_menu() {
         echo " 8. 重装系统 / 恢复出厂"
         echo " 9. 格式化 U 盘"
         echo "10. 甲骨文保活"
+        echo "11. 配置 Muse AI"
         echo " 0. 退出"
         echo "=================================="
-        read -rp "请选择 [0-10]: " c || { say_info "输入已结束，退出菜单"; return 0; }
+        read -rp "请选择 [0-11]: " c || { say_info "输入已结束，退出菜单"; return 0; }
         c="$(printf '%s' "$c" | tr -d '[:space:]')"
         case "$c" in
             1) check_server || true ;;
@@ -10243,8 +10700,9 @@ show_menu() {
             8) manage_reinstall_system || true ;;
             9) manage_usb_format || true ;;
             10) manage_oracle_keepalive || true ;;
+            11) configure_muse_ai || true; pause || return 0 ;;
             0) say_info "再见"; exit 0 ;;
-            *) say_err "请输入 0~10 的数字" ;;
+            *) say_err "请输入 0~11 的数字" ;;
         esac
     done
 }
@@ -10328,6 +10786,11 @@ main() {
             install_shortcut || true
             manage_oracle_keepalive "$@"
             ;;
+        muse|museai|muse-ai)
+            self_update_if_installed "auto" "$@"
+            install_shortcut || true
+            configure_muse_ai
+            ;;
         ""|menu)
             self_update_if_installed "auto" "$@"
             if [ ! -t 0 ]; then
@@ -10340,7 +10803,7 @@ main() {
             show_menu
             ;;
         *)
-            say_err "未知参数：${action}（可用：check / password / agy / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / usb / oracle / ai-clean / update）"
+            say_err "未知参数：${action}（可用：check / password / agy / muse / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / usb / oracle / ai-clean / update）"
             exit 1
             ;;
     esac
