@@ -56,6 +56,41 @@ need_root() {
     fi
 }
 
+# Alpine apk 安装包：默认源拉取失败时自动切换备用镜像（规避 dl-cdn.alpinelinux.org 临时错误/证书问题）
+apk_install_with_fallback() {
+    local run_prefix=""
+    if [ "${1:-}" = "--sudo" ]; then
+        shift
+        [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && run_prefix="sudo"
+    fi
+    [ $# -gt 0 ] || return 1
+    if $run_prefix apk add --no-cache "$@"; then
+        return 0
+    fi
+    local v="" m=""
+    v="$(sed -n 's|.*/alpine/\([^/]*\)/main.*|\1|p' /etc/apk/repositories 2>/dev/null | head -n 1)"
+    if [ -z "$v" ]; then
+        if [ -f /etc/alpine-release ]; then
+            v="v$(cut -d. -f1,2 /etc/alpine-release)"
+        else
+            v="latest-stable"
+        fi
+    fi
+    say_warn "Alpine 默认源拉取失败，正在自动尝试备用镜像（${v}）..."
+    for m in \
+        http://dl-cdn.alpinelinux.org/alpine \
+        http://mirrors.aliyun.com/alpine \
+        http://mirrors.tuna.tsinghua.edu.cn/alpine \
+        http://mirror.leaseweb.com/alpine \
+        http://mirrors.edge.kernel.org/alpine; do
+        if $run_prefix apk add --no-cache --repositories-file /dev/null \
+            -X "${m}/${v}/main" -X "${m}/${v}/community" "$@"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # 解析快捷命令安装位置：root 或 /usr/local/bin 可写时用 /usr/local/bin/fuwuqi，否则回退 ~/.local/bin/fuwuqi
 resolve_shortcut_path() {
     if [ "$(id -u)" -eq 0 ]; then
@@ -118,8 +153,8 @@ self_update_if_installed() {
     if [ "$mode" = "auto" ]; then
         [ -f "$SHORTCUT" ] && [ "$0" -ef "$SHORTCUT" ] || return 0
     fi
-    if ! command -v curl >/dev/null 2>&1; then
-        [ "$mode" = "force" ] && say_err "缺少 curl，无法检查更新。"
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+        [ "$mode" = "force" ] && say_err "缺少 curl / wget，无法检查更新。"
         return 0
     fi
 
@@ -131,7 +166,7 @@ self_update_if_installed() {
 
     tmp="$(mktemp /tmp/fuwuqi_update.XXXXXX)" || return 0
     for u in "$REPO_URL_PRIMARY" "$REPO_URL_FALLBACK"; do
-        if curl -fsSL --connect-timeout "$c_to" --max-time "$m_to" -o "$tmp" "$u" \
+        if { if command -v curl >/dev/null 2>&1; then curl -fsSL --connect-timeout "$c_to" --max-time "$m_to" -o "$tmp" "$u"; else wget -q -T "$m_to" -O "$tmp" "$u"; fi; } \
             && [ -s "$tmp" ] \
             && head -n 1 "$tmp" | grep -q "^#!/bin/bash" \
             && grep -q "toolbox-onekey-begin" "$tmp" \
@@ -760,7 +795,7 @@ ensure_python3() {
         fi
     fi
     if command -v apk >/dev/null 2>&1; then
-        $run apk add --no-cache python3
+        apk_install_with_fallback --sudo python3
     elif command -v apt-get >/dev/null 2>&1; then
         $run env DEBIAN_FRONTEND=noninteractive apt-get update -qq && $run env DEBIAN_FRONTEND=noninteractive apt-get install -y python3
     elif command -v dnf >/dev/null 2>&1; then
@@ -9293,7 +9328,7 @@ usb_linux_install_pkg() {
     elif command -v yum >/dev/null 2>&1; then
         yum install -y "$pkg"
     elif command -v apk >/dev/null 2>&1; then
-        apk add --no-cache "$pkg"
+        apk_install_with_fallback "$pkg"
     elif command -v pacman >/dev/null 2>&1; then
         pacman -Sy --noconfirm "$pkg"
     else
