@@ -11063,9 +11063,11 @@ import glob
 import json
 import os
 import platform
+import plistlib
 import re
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -11694,9 +11696,7 @@ def clean_chromium_profile(label: str, prof: Path, dry_run: bool, wipe_ls: bool)
             stats["json_entries"] += removed
             if not dry_run:
                 try:
-                    tmp = jf.with_name(f".{jf.name}.boxtmp.{os.getpid()}")
-                    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-                    os.replace(tmp, jf)
+                    atomic_write_preserve(jf, json.dumps(data, ensure_ascii=False).encode("utf-8"))
                 except OSError as e:
                     stats["errors"].append(f"{jf.name}: {e}")
 
@@ -11803,19 +11803,218 @@ def clean_firefox_profile(label: str, prof: Path, dry_run: bool) -> dict:
     return stats
 
 
+def atomic_write_preserve(target: Path, data: bytes) -> None:
+    st = target.stat()
+    tmp = target.with_name(f".{target.name}.boxtmp.{os.getpid()}")
+    tmp.write_bytes(data)
+    try:
+        os.chmod(tmp, st.st_mode & 0o7777)
+    except OSError:
+        pass
+    try:
+        if os.geteuid() == 0:
+            os.chown(tmp, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+    os.replace(tmp, target)
+
+
+def clean_binarycookies_file(bc_path: Path, dry_run: bool) -> tuple[int, bool, str]:
+    """Surgically remove OpenAI/ChatGPT cookies from a macOS .binarycookies file.
+    Returns (removed_count, tcc_blocked, err_msg).
+    """
+    if not bc_path.exists():
+        return 0, False, ""
+    try:
+        data = bc_path.read_bytes()
+    except PermissionError:
+        return 0, True, "permission denied"
+    except OSError as e:
+        return 0, False, str(e)
+
+    if len(data) < 8 or data[:4] != b"cook":
+        return 0, False, ""
+
+    try:
+        num_pages = struct.unpack(">I", data[4:8])[0]
+        header_end = 8 + 4 * num_pages
+        if len(data) < header_end:
+            return 0, False, ""
+        page_sizes = struct.unpack(f">{num_pages}I", data[8:header_end])
+        off = header_end
+        new_pages = []
+        removed = 0
+
+        for ps in page_sizes:
+            if off + ps > len(data):
+                return 0, False, "truncated binarycookies page"
+            page = data[off:off + ps]
+            off += ps
+            if len(page) < 12:
+                new_pages.append(page)
+                continue
+            page_hdr = page[0:4]
+            num_c = struct.unpack("<I", page[4:8])[0]
+            offs_end = 8 + 4 * num_c
+            if len(page) < offs_end:
+                new_pages.append(page)
+                continue
+            c_offs = struct.unpack(f"<{num_c}I", page[8:offs_end])
+
+            kept_blobs = []
+            page_removed = 0
+            for idx, co in enumerate(c_offs):
+                if co + 20 > len(page):
+                    continue
+                c_size = struct.unpack("<I", page[co:co + 4])[0]
+                if c_size < 20 or co + c_size > len(page):
+                    c_end = c_offs[idx + 1] if idx + 1 < len(c_offs) else len(page)
+                    blob = page[co:c_end]
+                else:
+                    blob = page[co:co + c_size]
+                url_off = struct.unpack("<I", blob[16:20])[0]
+                dom = ""
+                if url_off < len(blob):
+                    nul = blob.find(b"\x00", url_off)
+                    if nul != -1:
+                        dom = blob[url_off:nul].decode("utf-8", errors="ignore")
+                if host_matches(dom):
+                    removed += 1
+                    page_removed += 1
+                else:
+                    kept_blobs.append(blob)
+
+            if page_removed == 0:
+                new_pages.append(page)
+            elif kept_blobs:
+                # Rebuild page with surviving cookies
+                new_num = len(kept_blobs)
+                first_cookie_off = 8 + 4 * new_num + 4
+                new_offs = []
+                cur_off = first_cookie_off
+                for b in kept_blobs:
+                    new_offs.append(cur_off)
+                    cur_off += len(b)
+                rebuilt = (
+                    page_hdr
+                    + struct.pack("<I", new_num)
+                    + struct.pack(f"<{new_num}I", *new_offs)
+                    + b"\x00\x00\x00\x00"
+                    + b"".join(kept_blobs)
+                )
+                new_pages.append(rebuilt)
+            # If all cookies on this page were removed, drop the empty page
+
+        if removed == 0 or dry_run:
+            return removed, False, ""
+
+        trailer = data[off:]
+        checksum = 0
+        for p in new_pages:
+            for b in p[::4]:
+                checksum = (checksum + b) & 0xFFFFFFFF
+
+        out = bytearray()
+        out += b"cook"
+        out += struct.pack(">I", len(new_pages))
+        if new_pages:
+            out += struct.pack(f">{len(new_pages)}I", *[len(p) for p in new_pages])
+            for p in new_pages:
+                out += p
+        if len(trailer) >= 4:
+            out += struct.pack(">I", checksum) + trailer[4:]
+        else:
+            out += struct.pack(">I", checksum)
+
+        atomic_write_preserve(bc_path, bytes(out))
+        return removed, False, ""
+    except PermissionError:
+        return 0, True, "permission denied"
+    except Exception as e:
+        return 0, False, str(e)
+
+
+def clean_hsts_plist(plist_path: Path, dry_run: bool) -> tuple[int, bool]:
+    if not plist_path.is_file():
+        return 0, False
+    try:
+        raw = plist_path.read_bytes()
+        obj = plistlib.loads(raw)
+    except PermissionError:
+        return 0, True
+    except Exception:
+        return 0, False
+    if not isinstance(obj, dict):
+        return 0, False
+    removed = 0
+    for top_key in list(obj.keys()):
+        val = obj[top_key]
+        if isinstance(top_key, str) and host_matches(top_key):
+            del obj[top_key]
+            removed += 1
+        elif isinstance(val, dict):
+            for k in list(val.keys()):
+                if isinstance(k, str) and host_matches(k):
+                    del val[k]
+                    removed += 1
+    if removed > 0 and not dry_run:
+        try:
+            out = plistlib.dumps(obj, fmt=plistlib.FMT_BINARY)
+            atomic_write_preserve(plist_path, out)
+        except PermissionError:
+            return removed, True
+        except Exception:
+            pass
+    return removed, False
+
+
 def clean_safari(home: Path, dry_run: bool) -> dict:
     stats = {
         "label": "Safari",
+        "cookies": 0,
         "db_rows": 0,
         "origin_dirs": 0,
+        "caches_cleared": 0,
         "tcc_blocked": False,
         "errors": [],
     }
-    safari_dirs = [
+    sc = home / "Library" / "Containers" / "com.apple.Safari" / "Data" / "Library"
+
+    # 1. Safari Binary Cookies (all containers & profiles)
+    cookie_files = [
+        sc / "Cookies" / "Cookies.binarycookies",
+        home / "Library" / "Cookies" / "Cookies.binarycookies",
+        home / "Library" / "HTTPStorages" / "com.apple.Safari.binarycookies",
+    ]
+    for extra_bc in glob.glob(str(sc / "WebKit" / "WebsiteData" / "*" / "Cookies.binarycookies")):
+        cookie_files.append(Path(extra_bc))
+    seen_bc = set()
+    for bc in cookie_files:
+        s_bc = str(bc)
+        if s_bc in seen_bc:
+            continue
+        seen_bc.add(s_bc)
+        cnt, blocked, err = clean_binarycookies_file(bc, dry_run)
+        stats["cookies"] += cnt
+        if blocked:
+            stats["tcc_blocked"] = True
+        elif err:
+            stats["errors"].append(f"{bc.name}: {err}")
+
+    # 2. Safari HSTS plists
+    for hp in (sc / "Cookies" / "HSTS.plist", home / "Library" / "Cookies" / "HSTS.plist"):
+        cnt, blocked = clean_hsts_plist(hp, dry_run)
+        stats["db_rows"] += cnt
+        if blocked:
+            stats["tcc_blocked"] = True
+
+    # 3. Legacy Safari LocalStorage / Databases dirs
+    for d in (
         home / "Library" / "Safari" / "LocalStorage",
         home / "Library" / "Safari" / "Databases",
-    ]
-    for d in safari_dirs:
+        sc / "Safari" / "LocalStorage",
+        sc / "Safari" / "Databases",
+    ):
         if not d.exists():
             continue
         try:
@@ -11832,9 +12031,9 @@ def clean_safari(home: Path, dry_run: bool) -> dict:
         except OSError:
             pass
 
-    # Safari WebsiteData origin folders
+    # 4. Safari WebKit WebsiteData origin folders (UTF-8 + UTF-16-LE + UTF-16-BE)
     for wd in (
-        home / "Library" / "Containers" / "com.apple.Safari" / "Data" / "Library" / "WebKit" / "WebsiteData",
+        sc / "WebKit" / "WebsiteData",
         home / "Library" / "WebKit" / "com.apple.Safari" / "WebsiteData",
     ):
         if not wd.exists():
@@ -11844,11 +12043,26 @@ def clean_safari(home: Path, dry_run: bool) -> dict:
                 if "origin" in files:
                     of = Path(root) / "origin"
                     try:
-                        raw = of.read_bytes().decode("utf-8", errors="ignore")
-                        if host_matches(raw):
+                        raw = of.read_bytes()
+                        text = (
+                            raw.decode("utf-8", errors="ignore")
+                            + " "
+                            + raw.decode("utf-16-le", errors="ignore")
+                            + " "
+                            + raw.decode("utf-16-be", errors="ignore")
+                        )
+                        if host_matches(text):
                             stats["origin_dirs"] += 1
                             if not dry_run:
-                                shutil.rmtree(root, ignore_errors=True)
+                                root_p = Path(root)
+                                parent_p = root_p.parent
+                                shutil.rmtree(root_p, ignore_errors=True)
+                                # If parent hash folder is now empty, remove it too
+                                try:
+                                    if parent_p.is_dir() and not any(parent_p.iterdir()):
+                                        parent_p.rmdir()
+                                except OSError:
+                                    pass
                             dirs[:] = []
                     except PermissionError:
                         stats["tcc_blocked"] = True
@@ -11859,22 +12073,66 @@ def clean_safari(home: Path, dry_run: bool) -> dict:
         except OSError:
             pass
 
-    hist = home / "Library" / "Safari" / "History.db"
-    if hist.exists():
+    # 5. Safari SQLite DBs: HTTPStorages, ResourceLoadStatistics, Cache.db, History.db
+    safari_dbs = [
+        (sc / "HTTPStorages" / "com.apple.Safari" / "httpstorages.sqlite", [
+            ("alt_services", ["host", "alternateHost", "partition"]),
+        ]),
+        (sc / "WebKit" / "WebsiteData" / "ResourceLoadStatistics" / "observations.db", [
+            ("ObservedDomains", ["registrableDomain"]),
+            ("TopLevelDomains", ["topLevelDomain"]),
+        ]),
+        (sc / "Caches" / "com.apple.Safari" / "Cache.db", [
+            ("cfurl_cache_response", ["request_key"]),
+        ]),
+        (home / "Library" / "Safari" / "History.db", [
+            ("history_items", ["url"]),
+        ]),
+    ]
+    for db_path, specs in safari_dbs:
+        if not db_path.exists():
+            continue
         try:
-            cnt, err = sqlite_clean_table(hist, [("history_items", ["url"])], dry_run)
+            cnt, err = sqlite_clean_table(db_path, specs, dry_run)
             stats["db_rows"] += cnt
-            if err and ("permission" in err.lower() or "unable to open" in err.lower()):
+            if err and ("permission" in err.lower() or "unable to open" in err.lower() or "authorization" in err.lower()):
                 stats["tcc_blocked"] = True
+            elif err:
+                stats["errors"].append(f"{db_path.name}: {err}")
             elif not dry_run and cnt > 0:
-                conn = sqlite3.connect(str(hist), timeout=5.0)
-                conn.execute("DELETE FROM history_visits WHERE history_item NOT IN (SELECT id FROM history_items)")
-                conn.commit()
-                conn.close()
+                if db_path.name == "History.db":
+                    conn = sqlite3.connect(str(db_path), timeout=5.0)
+                    conn.execute("DELETE FROM history_visits WHERE history_item NOT IN (SELECT id FROM history_items)")
+                    conn.commit()
+                    conn.close()
+                elif db_path.name == "Cache.db":
+                    conn = sqlite3.connect(str(db_path), timeout=5.0)
+                    conn.execute("DELETE FROM cfurl_cache_blob_data WHERE entry_ID NOT IN (SELECT entry_ID FROM cfurl_cache_response)")
+                    conn.execute("DELETE FROM cfurl_cache_receiver_data WHERE entry_ID NOT IN (SELECT entry_ID FROM cfurl_cache_response)")
+                    conn.commit()
+                    conn.close()
         except PermissionError:
             stats["tcc_blocked"] = True
         except Exception:
             pass
+
+    # 6. Clear Safari WebKitCache & fsCachedData (pure HTTP disk cache, zero impact on other logins)
+    if stats["cookies"] > 0 or stats["db_rows"] > 0 or stats["origin_dirs"] > 0:
+        for cdir in (
+            sc / "Caches" / "com.apple.Safari" / "WebKitCache",
+            sc / "Caches" / "com.apple.Safari" / "fsCachedData",
+        ):
+            if cdir.is_dir():
+                stats["caches_cleared"] += 1
+                if not dry_run:
+                    for child in list(cdir.iterdir()):
+                        try:
+                            if child.is_dir():
+                                shutil.rmtree(child, ignore_errors=True)
+                            else:
+                                child.unlink(missing_ok=True)
+                        except OSError:
+                            pass
 
     return stats
 
@@ -11968,10 +12226,10 @@ def main():
             if r["db_rows"] or r["origin_dirs"]:
                 any_browser_hit = True
                 print(f"    - {r['label']}：数据库记录 {r['db_rows']} 条，站点存储目录 {r['origin_dirs']} 个")
-        if safari_result and (safari_result["db_rows"] or safari_result["origin_dirs"] or safari_result["tcc_blocked"]):
+        if safari_result and (safari_result["cookies"] or safari_result["db_rows"] or safari_result["origin_dirs"] or safari_result["tcc_blocked"]):
             any_browser_hit = True
             tcc_note = "（部分目录受 macOS 隐私保护，需在终端授予完全磁盘访问权限或在 Safari 手动移除）" if safari_result["tcc_blocked"] else ""
-            print(f"    - Safari：历史记录 {safari_result['db_rows']} 条，站点数据 {safari_result['origin_dirs']} 项{tcc_note}")
+            print(f"    - Safari：登录 Cookies {safari_result['cookies']} 条，历史/缓存/HSTS 记录 {safari_result['db_rows']} 条，站点存储目录 {safari_result['origin_dirs']} 个{tcc_note}")
         if not any_browser_hit:
             print("    （未在主流浏览器中检测到相关痕迹）")
 
@@ -12013,13 +12271,17 @@ def main():
     deleted_kc = delete_keychain_items(kc_items, user)
 
     # 汇总报告
-    total_db_rows = sum(r["db_rows"] for r in chromium_results) + sum(r["db_rows"] for r in firefox_results) + (safari_result["db_rows"] if safari_result else 0)
+    total_db_rows = (
+        sum(r["db_rows"] for r in chromium_results)
+        + sum(r["db_rows"] for r in firefox_results)
+        + (safari_result["db_rows"] + safari_result["cookies"] if safari_result else 0)
+    )
     total_origin_dirs = sum(r["origin_dirs"] for r in chromium_results) + sum(r["origin_dirs"] for r in firefox_results) + (safari_result["origin_dirs"] if safari_result else 0)
     total_json = sum(r["json_entries"] for r in chromium_results)
-    total_caches = sum(r["caches_cleared"] for r in chromium_results) + sum(r["caches_cleared"] for r in firefox_results)
+    total_caches = sum(r["caches_cleared"] for r in chromium_results) + sum(r["caches_cleared"] for r in firefox_results) + (safari_result["caches_cleared"] if safari_result else 0)
     wiped_ls_cnt = sum(1 for r in chromium_results if r["ls_wiped"])
     browser_errs = []
-    for r in chromium_results + firefox_results:
+    for r in chromium_results + firefox_results + ([safari_result] if safari_result else []):
         for e in r.get("errors", []):
             browser_errs.append(f"{r['label']} -> {e}")
 
@@ -12107,7 +12369,7 @@ PY_CODEX_PURGE_ENGINE
     say_info "正在停止 Codex / ChatGPT 进程…"
     if [ "$os_name" = "Darwin" ]; then
         for app in "Codex" "ChatGPT" "ChatGPT Atlas"; do
-            osascript -e "tell application \"${app}\" to quit" >/dev/null 2>&1 || true
+            run_as_user "$user" "$(printf 'osascript -e %q >/dev/null 2>&1 || true' "tell application \"${app}\" to quit")"
         done
         # 卸载可能存在的 LaunchAgents
         for plist in "${home_dir}"/Library/LaunchAgents/*openai*.plist "${home_dir}"/Library/LaunchAgents/*codex*.plist "${home_dir}"/Library/LaunchAgents/*chatgpt*.plist; do
@@ -12118,12 +12380,17 @@ PY_CODEX_PURGE_ENGINE
     pkill -TERM -i 'Codex Helper|ChatGPT' >/dev/null 2>&1 || true
 
     if [ "$close_browsers" -eq 1 ]; then
-        say_info "正在优雅关闭运行中的浏览器以释放数据库锁…"
+        say_info "正在优雅关闭运行中的浏览器及网络/Cookie 守护进程以释放数据库锁…"
         if [ "$os_name" = "Darwin" ]; then
             for bapp in "Google Chrome" "Google Chrome Canary" "Google Chrome Beta" "Chromium" "Microsoft Edge" "Brave Browser" "Arc" "Vivaldi" "Opera" "Opera GX" "Dia" "Comet" "Firefox" "Zen" "LibreWolf" "Waterfox" "Safari"; do
-                osascript -e "tell application \"${bapp}\" to quit" >/dev/null 2>&1 || true
+                run_as_user "$user" "$(printf 'osascript -e %q >/dev/null 2>&1 || true' "tell application \"${bapp}\" to quit")"
             done
             sleep 2
+            # 确保 Safari 及 WebKit 网络进程与 nsurlstoraged（内存 Cookie 守护进程）完全退出，防止旧 Cookie 回写覆盖磁盘
+            pkill -TERM -u "$user" -x "Safari" >/dev/null 2>&1 || true
+            pkill -TERM -u "$user" -f "com\.apple\.WebKit\.(Networking|WebContent|GPU)" >/dev/null 2>&1 || true
+            pkill -TERM -u "$user" -x "nsurlstoraged" >/dev/null 2>&1 || true
+            sleep 1
         else
             for bproc in chrome chromium chromium-browser google-chrome msedge brave vivaldi opera firefox zen librewolf waterfox; do
                 pkill -TERM -x "$bproc" >/dev/null 2>&1 || true
