@@ -10349,53 +10349,74 @@ codex_install_quota_footer() {
     tmp="$(mktemp "$1/.box-quota.XXXXXX")" || return 1
     cat > "$tmp" <<'PY_BOX_QUOTA' || return 1
 """Box 的本地 Codex 状态栏，通过标准输入输出提供 MCP 资源。"""
-import datetime
 import json
+import os
+import select
+import subprocess
 import sys
 import time
-from pathlib import Path
 
 URI = "ui://box-quota/footer"
 TOOL = {"name": "quota", "title": "Box 额度", "description": "Codex 底部额度状态栏",
         "inputSchema": {"type": "object", "properties": {}},
         "_meta": {"openai/ui": {"entrypoints": [{"type": "statusline", "resourceUri": URI}]}}}
-cache = (0, {})
 
 
-def recent_limits(now):
-    # 仅在实时数据缺失时查看最近的额度事件，不传输或保存会话内容。
-    global cache
-    if now - cache[0] < 30:
-        return cache[1]
-    cache = (now, {})
-    root = Path(__file__).resolve().parent / "sessions"
+def rpc(proc, request_id, method, params, deadline):
+    request = {"id": request_id, "method": method, "params": params}
+    proc.stdin.write((json.dumps(request) + "\n").encode())
+    proc.stdin.flush()
+    buf = b""
+    while time.monotonic() < deadline:
+        if not select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+            break
+        chunk = os.read(proc.stdout.fileno(), 65536)
+        if not chunk:
+            break
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            reply = json.loads(line)
+            if reply.get("id") == request_id and "method" not in reply:
+                return reply.get("result") or {}
+    return {}
+
+
+def read_account_limits():
+    # Codex 状态栏读取上限为 5 秒。仅向本次启动的官方 CLI 查询，不读取登录凭据或历史会话。
+    deadline = time.monotonic() + 4
     try:
-        files = []
-        for stamp in (now, now - 1800):
-            day = datetime.datetime.utcfromtimestamp(stamp).strftime("%Y/%m/%d")
-            files.extend((root / day).glob("rollout-*.jsonl"))
-        for path in sorted(set(files), key=lambda p: p.stat().st_mtime, reverse=True)[:6]:
-            if path.stat().st_mtime < now - 1800:
-                break
-            with path.open("rb") as f:
-                f.seek(max(0, path.stat().st_size - 262144))
-                lines = f.read(262144).splitlines()
-            for line in reversed(lines):
-                if b'"token_count"' not in line or b'"rate_limits"' not in line:
-                    continue
+        with subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            try:
+                client = {"name": "box_quota", "version": "1.1"}
+                if not rpc(proc, 0, "initialize", {"clientInfo": client}, deadline):
+                    return {}
+                proc.stdin.write(b'{"method":"initialized"}\n')
+                for attempt in range(4):
+                    if time.monotonic() >= deadline:
+                        break
+                    reply = rpc(proc, attempt + 1, "account/rateLimits/read", {}, deadline)
+                    data = (reply.get("rateLimitsByLimitId") or {}).get("codex") or reply.get("rateLimits") or {}
+                    if data.get("limitId") == "codex" and (data.get("primary") or data.get("secondary")):
+                        windows = {}
+                        for name in ("primary", "secondary"):
+                            w = data.get(name) or {}
+                            windows[name + "_limit"] = {
+                                "window_minutes": w.get("windowDurationMins"),
+                                "used_percent": w.get("usedPercent"),
+                                "resets_at": w.get("resetsAt"),
+                            }
+                        return windows
+                    if attempt < 3:
+                        time.sleep(min(0.2 * (attempt + 1), max(0, deadline - time.monotonic())))
+            finally:
+                proc.terminate()
                 try:
-                    event = json.loads(line)
-                    data = event["payload"]
-                    limits = data.get("rate_limits") or {}
-                    if event["type"] != "event_msg" or data["type"] != "token_count" or limits.get("limit_id") != "codex":
-                        continue
-                    at = datetime.datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00"))
-                    if 0 <= now - at.timestamp() <= 1800:
-                        cache = (now, limits)
-                        return limits
-                except (ValueError, KeyError, AttributeError, TypeError):
-                    continue
-    except OSError:
+                    proc.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+    except (OSError, ValueError, AttributeError):
         pass
     return {}
 
@@ -10413,22 +10434,27 @@ def text(value, color):
 
 
 def render(state):
-    now = int(time.time())
     model = state.get("thread", {}).get("model", {})
     title = model.get("display_name") or model.get("id") or "Codex"
     parts = [text((title + " " + (model.get("reasoning_level") or "")).strip(), "cyan")]
     snapshots = state.get("account", {}).get("rate_limits", [])
     live = next((s for s in snapshots if s.get("limit_id") == "codex"), {})
-    cached = not (live.get("primary_limit") or live.get("secondary_limit"))
-    data = recent_limits(now) if cached else live
+    # 窗口缺失或过期时重新查询整组数据，避免混用两次账号响应。
+    valid = {w.get("window_minutes") for w in (live.get("primary_limit"), live.get("secondary_limit"))
+             if w and w.get("used_percent") is not None and (not w.get("resets_at") or w["resets_at"] > time.time())}
+    if not {300, 10080}.issubset(valid):
+        fresh = read_account_limits()
+        if fresh:
+            live = fresh
+    now = int(time.time())
     windows = {w.get("window_minutes"): w for w in
-               (data.get("primary_limit") or data.get("primary"), data.get("secondary_limit") or data.get("secondary")) if w}
+               (live.get("primary_limit"), live.get("secondary_limit")) if w}
     for duration, label in [(300, "5h"), (10080, "周")]:
         w = windows.get(duration, {})
         reset = w.get("resets_at")
         parts.append(text("|", "white"))
         if w.get("used_percent") is None or (reset and reset <= now):
-            parts.append(text(label + " 暂无数据", "yellow"))
+            parts.append(text(label + (" 等待刷新" if windows else " 重试中"), "yellow"))
             continue
         left = max(0, min(100, round(100 - w["used_percent"])))
         bg = "#81C995" if left > 30 else "#F1C66C" if left > 10 else "#F28B82"
@@ -10436,8 +10462,6 @@ def render(state):
                       "children": [text(f" {label}剩 {left}% ", "#202934")]})
         if reset:
             parts.append(text("重置 " + countdown(reset - now), "#F1C66C"))
-    if cached and windows:
-        parts.append(text("（本机缓存）", "yellow"))
     return {"type": "row", "props": {"gap": 1, "wrap": "wrap", "rowGap": 0}, "children": parts}
 
 
@@ -11122,7 +11146,7 @@ PY_UPDATE_CODEX_AGENTS
     [ -n "$selected_model" ] && echo "  - 默认模型：${selected_model}"
     [ -n "$selected_effort" ] && echo "  - 思考强度：${selected_effort}"
     echo "  - 底部状态栏：模型与思考强度、5 小时和每周剩余额度、重置倒计时"
-    echo "  - 重启 Codex 后生效。实时额度不可用时显示近 30 分钟的本机缓存，可能来自其他账号。"
+    echo "  - 重启 Codex 后生效。仅显示当前账号额度，实时读取失败自动重试，不使用历史会话。"
     echo "  - 工作中发消息：Enter 立即发送，Tab 排队"
     if [ -n "$selected_approval" ] || [ -n "$selected_sandbox" ]; then
         echo "  - 权限与沙盒：approval_policy=${selected_approval:-保持不变}, sandbox_mode=${selected_sandbox:-保持不变}"
