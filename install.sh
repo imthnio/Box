@@ -10365,7 +10365,8 @@ configure_codex_cli() {
     say_info "本项用于一键配置或更新 OpenAI Codex CLI（~/.codex/config.toml）："
     say_info "  - 自动检测并可选安装 / 更新最新版 Codex CLI（@openai/codex）"
     say_info "  - 登录与提供商：支持 OpenAI 官方账号 / API Key，或自定义第三方兼容中转站"
-    say_info "  - 默认模型与思考强度（model / model_reasoning_effort）"
+    say_info "  - 默认 GPT-6.3-Astra / medium，底部显示周限额和 5 小时限额"
+    say_info "  - 工作中按 Enter 立即发送，Tab 排队"
     say_info "  - 权限审批与沙盒策略（全自动免确认 / 工作区自动写入 / 标准安全 / 只读审查）"
     say_info "  - 可选写入 ~/.codex/AGENTS.md 常用规则与 CuaDriver 桌面操控 MCP"
     say_info "  - 修改前自动备份旧 config.toml，完整保留其他已有配置与 MCP"
@@ -10538,26 +10539,22 @@ PY_READ_CODEX_CFG
     # 4. 选择默认模型
     echo ""
     echo "请选择默认模型（当前：${cur_model:-系统默认}）："
-    echo "  1. gpt-5.3-codex（最新 Codex 专用主力模型）"
+    echo "  1. GPT-6.3-Astra（默认）"
     echo "  2. gpt-5.2-codex"
     echo "  3. gpt-5.4（通用旗舰模型）"
     echo "  4. o3（深度推理模型）"
     echo "  5. 自定义输入模型名称"
+    echo "  6. gpt-5.3-codex"
     echo "  0. 保持当前不变"
-    if [ "$is_update" -eq 1 ]; then
-        read -rp "请选择 [0-5，直接回车保持不变]: " choice || return 1
-        choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
-        [ -n "$choice" ] || choice="0"
-    else
-        read -rp "请选择 [0-5，默认 1]: " choice || return 1
-        choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
-        [ -n "$choice" ] || choice="1"
-    fi
+    read -rp "请选择 [0-6，默认 1]: " choice || return 1
+    choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
+    [ -n "$choice" ] || choice="1"
     case "$choice" in
-        1) selected_model="gpt-5.3-codex" ;;
+        1) selected_model="gpt-6.3-astra" ;;
         2) selected_model="gpt-5.2-codex" ;;
         3) selected_model="gpt-5.4" ;;
         4) selected_model="o3" ;;
+        6) selected_model="gpt-5.3-codex" ;;
         5)
             read -rp "请输入模型名称（例如 gpt-5.3-codex）: " custom_model || return 1
             selected_model="$(printf '%s' "$custom_model" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
@@ -10573,15 +10570,9 @@ PY_READ_CODEX_CFG
     echo "  3. high（深度思考）"
     echo "  4. xhigh（最高思考强度，部分模型支持）"
     echo "  0. 保持当前不变"
-    if [ "$is_update" -eq 1 ]; then
-        read -rp "请选择 [0-4，直接回车保持不变]: " choice || return 1
-        choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
-        [ -n "$choice" ] || choice="0"
-    else
-        read -rp "请选择 [0-4，默认 2]: " choice || return 1
-        choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
-        [ -n "$choice" ] || choice="2"
-    fi
+    read -rp "请选择 [0-4，默认 2]: " choice || return 1
+    choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
+    [ -n "$choice" ] || choice="2"
     case "$choice" in
         1) selected_effort="low" ;;
         2) selected_effort="medium" ;;
@@ -10753,6 +10744,33 @@ def upsert_table(tables: str, header: str, body_lines: list) -> str:
         tables += "\n"
     return tables + block
 
+def configure_tui(tables: str, header: str, settings: dict) -> str:
+    # 仅更新目标数组，保留主题、其他快捷键和自定义状态栏项目。
+    section = re.search(rf"(?m)^\s*{re.escape(header)}[ \t]*(?:#.*)?$", tables)
+    if not section:
+        return upsert_table(tables, header, [
+            f"{key} = {json.dumps(items)}" for key, items in settings.items()
+        ])
+    start = section.end()
+    following = re.search(r"(?m)^[ \t]*\[", tables[start:])
+    end = start + following.start() if following else len(tables)
+    body = tables[start:end]
+    for key, items in settings.items():
+        assignment = re.search(rf"(?m)^[ \t]*{key}[ \t]*=[ \t]*", body)
+        if not assignment:
+            body = body.rstrip() + f"\n{key} = {json.dumps(items)}\n\n"
+            continue
+        pos = assignment.end()
+        # 状态栏和按键名都是字符串，允许多行数组、尾逗号和注释。
+        array = re.compile(r'\[(?:[\s,]|#.*|"(?:[^"\\]|\\.)*"|\x27[^\x27]*\x27)*\]').match(body, pos)
+        if not array:
+            raise ValueError(f"无法解析 {header} {key}")
+        if key == "status_line":
+            existing = re.findall(r'["\x27]([^"\x27]+)["\x27]', re.sub(r"#.*", "", array.group()))
+            items = existing + [item for item in items if item not in existing]
+        body = body[:pos] + json.dumps(items) + body[array.end():]
+    return tables[:start] + body + tables[end:]
+
 existed = cfg_path.is_file()
 old_raw = cfg_path.read_text(encoding="utf-8") if existed else ""
 top, tables = split_top_and_tables(old_raw)
@@ -10790,6 +10808,13 @@ if cua_enable and cua_bin:
         f'env = {{ CUA_DRIVER_RS_HOME = {toml_str(cua_home)} }}',
     ]
     tables = upsert_table(tables, "[mcp_servers.cua-driver]", cua_lines)
+
+tables = configure_tui(tables, "[tui]", {
+    "status_line": ["weekly-limit", "five-hour-limit", "model-with-reasoning"],
+})
+tables = configure_tui(tables, "[tui.keymap.composer]", {
+    "submit": ["enter"], "queue": ["tab"],
+})
 
 if top and tables:
     if not top.endswith("\n"):
@@ -10953,6 +10978,8 @@ PY_UPDATE_CODEX_AGENTS
     [ -n "$auth_state" ] && echo "  - 密钥文件：${auth_file}（已${auth_state}，权限 600）"
     [ -n "$selected_model" ] && echo "  - 默认模型：${selected_model}"
     [ -n "$selected_effort" ] && echo "  - 思考强度：${selected_effort}"
+    echo "  - 底部状态栏：周限额、5 小时限额（账号返回额度时显示）、模型与思考强度"
+    echo "  - 工作中发消息：Enter 立即发送，Tab 排队"
     if [ -n "$selected_approval" ] || [ -n "$selected_sandbox" ]; then
         echo "  - 权限与沙盒：approval_policy=${selected_approval:-保持不变}, sandbox_mode=${selected_sandbox:-保持不变}"
     fi
