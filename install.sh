@@ -10344,6 +10344,137 @@ codex_install_or_update() {
     return 0
 }
 
+codex_install_quota_footer() {
+    local target="$1/box-quota.py" tmp=""
+    tmp="$(mktemp "$1/.box-quota.XXXXXX")" || return 1
+    cat > "$tmp" <<'PY_BOX_QUOTA' || return 1
+"""Box 的本地 Codex 状态栏，通过标准输入输出提供 MCP 资源。"""
+import datetime
+import json
+import sys
+import time
+from pathlib import Path
+
+URI = "ui://box-quota/footer"
+TOOL = {"name": "quota", "title": "Box 额度", "description": "Codex 底部额度状态栏",
+        "inputSchema": {"type": "object", "properties": {}},
+        "_meta": {"openai/ui": {"entrypoints": [{"type": "statusline", "resourceUri": URI}]}}}
+cache = (0, {})
+
+
+def recent_limits(now):
+    # 仅在实时数据缺失时查看最近的额度事件，不传输或保存会话内容。
+    global cache
+    if now - cache[0] < 30:
+        return cache[1]
+    cache = (now, {})
+    root = Path(__file__).resolve().parent / "sessions"
+    try:
+        files = []
+        for stamp in (now, now - 1800):
+            day = datetime.datetime.utcfromtimestamp(stamp).strftime("%Y/%m/%d")
+            files.extend((root / day).glob("rollout-*.jsonl"))
+        for path in sorted(set(files), key=lambda p: p.stat().st_mtime, reverse=True)[:6]:
+            if path.stat().st_mtime < now - 1800:
+                break
+            with path.open("rb") as f:
+                f.seek(max(0, path.stat().st_size - 262144))
+                lines = f.read(262144).splitlines()
+            for line in reversed(lines):
+                if b'"token_count"' not in line or b'"rate_limits"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                    data = event["payload"]
+                    limits = data.get("rate_limits") or {}
+                    if event["type"] != "event_msg" or data["type"] != "token_count" or limits.get("limit_id") != "codex":
+                        continue
+                    at = datetime.datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00"))
+                    if 0 <= now - at.timestamp() <= 1800:
+                        cache = (now, limits)
+                        return limits
+                except (ValueError, KeyError, AttributeError, TypeError):
+                    continue
+    except OSError:
+        pass
+    return {}
+
+
+def countdown(seconds):
+    minutes = (seconds + 59) // 60
+    hours, mins = divmod(minutes, 60)
+    if hours >= 24:
+        return f"{hours // 24}天{hours % 24}时"
+    return f"{hours}时{mins}分" if hours else f"{mins}分"
+
+
+def text(value, color):
+    return {"type": "text", "props": {"color": color, "weight": "bold"}, "children": [value]}
+
+
+def render(state):
+    now = int(time.time())
+    model = state.get("thread", {}).get("model", {})
+    title = model.get("display_name") or model.get("id") or "Codex"
+    parts = [text((title + " " + (model.get("reasoning_level") or "")).strip(), "cyan")]
+    snapshots = state.get("account", {}).get("rate_limits", [])
+    live = next((s for s in snapshots if s.get("limit_id") == "codex"), {})
+    cached = not (live.get("primary_limit") or live.get("secondary_limit"))
+    data = recent_limits(now) if cached else live
+    windows = {w.get("window_minutes"): w for w in
+               (data.get("primary_limit") or data.get("primary"), data.get("secondary_limit") or data.get("secondary")) if w}
+    for duration, label in [(300, "5h"), (10080, "周")]:
+        w = windows.get(duration, {})
+        reset = w.get("resets_at")
+        parts.append(text("|", "white"))
+        if w.get("used_percent") is None or (reset and reset <= now):
+            parts.append(text(label + " 暂无数据", "yellow"))
+            continue
+        left = max(0, min(100, round(100 - w["used_percent"])))
+        bg = "#81C995" if left > 30 else "#F1C66C" if left > 10 else "#F28B82"
+        parts.append({"type": "row", "props": {"gap": 0, "background": bg},
+                      "children": [text(f" {label}剩 {left}% ", "#202934")]})
+        if reset:
+            parts.append(text("重置 " + countdown(reset - now), "#F1C66C"))
+    if cached and windows:
+        parts.append(text("（本机缓存）", "yellow"))
+    return {"type": "row", "props": {"gap": 1, "wrap": "wrap", "rowGap": 0}, "children": parts}
+
+
+def handle(method, params):
+    if method == "initialize":
+        return {"protocolVersion": "2025-06-18", "serverInfo": {"name": "box-quota", "version": "1.0"},
+                "capabilities": {"tools": {}, "resources": {}}}
+    if method == "resources/read" and params.get("uri") == URI:
+        state = params.get("_meta", {}).get("com.openai/codex-statusline-state", {})
+        return {"contents": [{"uri": URI, "mimeType": "application/json", "text": json.dumps(render(state))}]}
+    if method == "tools/call" and params.get("name") == "quota":
+        return {"content": [{"type": "text", "text": URI}]}
+    return {"ping": {}, "tools/list": {"tools": [TOOL]}, "resources/templates/list": {"resourceTemplates": []},
+            "resources/list": {"resources": [{"uri": URI, "name": "footer", "mimeType": "application/json"}]}}[method]
+
+
+if __name__ == "__main__":
+    for line in sys.stdin.buffer:
+        reply = {"jsonrpc": "2.0", "id": None}
+        try:
+            request = json.loads(line)
+            if "id" not in request:
+                continue
+            reply["id"] = request["id"]
+            reply["result"] = handle(request["method"], request.get("params") or {})
+        except KeyError:
+            reply["error"] = {"code": -32601, "message": "Method not found"}
+        except (ValueError, AttributeError, TypeError):
+            reply["error"] = {"code": -32602, "message": "Invalid params"}
+        print(json.dumps(reply), flush=True)
+PY_BOX_QUOTA
+    if [ "$(id -u)" -eq 0 ]; then
+        chown "$2:$3" "$tmp" || return 1
+    fi
+    mv -f "$tmp" "$target"
+}
+
 configure_codex_cli() {
     local default_user="root" user="" home_dir="" group="" py_bin="" os_name=""
     local codex_bin="" codex_ver="" codex_dir="" config_file="" auth_file="" agents_file=""
@@ -10365,7 +10496,7 @@ configure_codex_cli() {
     say_info "本项用于一键配置或更新 OpenAI Codex CLI（~/.codex/config.toml）："
     say_info "  - 自动检测并可选安装 / 更新最新版 Codex CLI（@openai/codex）"
     say_info "  - 登录与提供商：支持 OpenAI 官方账号 / API Key，或自定义第三方兼容中转站"
-    say_info "  - 默认 GPT-6.3-Astra / medium，底部显示周限额和 5 小时限额"
+    say_info "  - 默认 GPT-6.3-Astra / medium，底部显示 5 小时和每周剩余额度及重置时间（本地 MCP）"
     say_info "  - 工作中按 Enter 立即发送，Tab 排队"
     say_info "  - 权限审批与沙盒策略（全自动免确认 / 工作区自动写入 / 标准安全 / 只读审查）"
     say_info "  - 可选写入 ~/.codex/AGENTS.md 常用规则与 CuaDriver 桌面操控 MCP"
@@ -10672,6 +10803,10 @@ PY_READ_CODEX_CFG
 
     # 9. 写入 ~/.codex/config.toml（保留注释与无关段，自动备份并用 tomllib 校验）
     mkdir -p "$codex_dir" || { say_err "无法创建目录：${codex_dir}"; return 1; }
+    codex_install_quota_footer "$codex_dir" "$user" "$group" || {
+        say_err "安装 Codex 本地额度状态栏失败。"
+        return 1
+    }
     cfg_out="$("$py_bin" - "$config_file" \
         "$provider_mode" "$prov_name" "$prov_url" "$prov_env_key" "$prov_wire_api" \
         "$selected_model" "$selected_effort" "$selected_approval" "$selected_sandbox" "$workspace_net" \
@@ -10745,11 +10880,11 @@ def upsert_table(tables: str, header: str, body_lines: list) -> str:
     return tables + block
 
 def configure_tui(tables: str, header: str, settings: dict) -> str:
-    # 仅更新目标数组，保留主题、其他快捷键和自定义状态栏项目。
+    # 仅更新指定项，保留主题、其他快捷键和内置状态栏项目。
     section = re.search(rf"(?m)^\s*{re.escape(header)}[ \t]*(?:#.*)?$", tables)
     if not section:
         return upsert_table(tables, header, [
-            f"{key} = {json.dumps(items)}" for key, items in settings.items()
+            f"{key} = {items if isinstance(items, str) else json.dumps(items)}" for key, items in settings.items()
         ])
     start = section.end()
     following = re.search(r"(?m)^[ \t]*\[", tables[start:])
@@ -10757,6 +10892,9 @@ def configure_tui(tables: str, header: str, settings: dict) -> str:
     body = tables[start:end]
     for key, items in settings.items():
         assignment = re.search(rf"(?m)^[ \t]*{key}[ \t]*=[ \t]*", body)
+        if isinstance(items, str):
+            body = set_top_key(body, key, items)
+            continue
         if not assignment:
             body = body.rstrip() + f"\n{key} = {json.dumps(items)}\n\n"
             continue
@@ -10809,7 +10947,12 @@ if cua_enable and cua_bin:
     ]
     tables = upsert_table(tables, "[mcp_servers.cua-driver]", cua_lines)
 
+tables = upsert_table(tables, "[mcp_servers.box-quota]", [
+    "command = " + toml_str(sys.executable),
+    "args = [" + toml_str(str(cfg_path.with_name("box-quota.py"))) + "]",
+])
 tables = configure_tui(tables, "[tui]", {
+    "status_line_provider": '{ server = "box-quota", tool = "quota" }',
     "status_line": ["weekly-limit", "five-hour-limit", "model-with-reasoning"],
 })
 tables = configure_tui(tables, "[tui.keymap.composer]", {
@@ -10978,7 +11121,8 @@ PY_UPDATE_CODEX_AGENTS
     [ -n "$auth_state" ] && echo "  - 密钥文件：${auth_file}（已${auth_state}，权限 600）"
     [ -n "$selected_model" ] && echo "  - 默认模型：${selected_model}"
     [ -n "$selected_effort" ] && echo "  - 思考强度：${selected_effort}"
-    echo "  - 底部状态栏：周限额、5 小时限额（账号返回额度时显示）、模型与思考强度"
+    echo "  - 底部状态栏：模型与思考强度、5 小时和每周剩余额度、重置倒计时"
+    echo "  - 重启 Codex 后生效。实时额度不可用时显示近 30 分钟的本机缓存，可能来自其他账号。"
     echo "  - 工作中发消息：Enter 立即发送，Tab 排队"
     if [ -n "$selected_approval" ] || [ -n "$selected_sandbox" ]; then
         echo "  - 权限与沙盒：approval_policy=${selected_approval:-保持不变}, sandbox_mode=${selected_sandbox:-保持不变}"
