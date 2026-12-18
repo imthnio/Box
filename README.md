@@ -31,3 +31,21 @@ fuwuqi dp --status --home /path  # 指定 DSH_HOME（默认 ~/.dsh 或环境变�
 - **安装位置**：写入 `$DSH_HOME/plugins/dsh-infinite-gen-n` 并登记到所选 profile 的依赖与 `dsh.profile.bundles`；更新前自动备份到 `$DSH_HOME/plugin-backups`，可回滚。
 - **全新机器**：本机没有 DeepSeek Harness 时，会尝试用 npm 自动安装 `@deepseek-ai/dsh@latest`（需要 Node.js >= 20 与 npm）并初始化 profile；已安装 DSH 的机器直接复用现有环境。
 - **环境变量**：`DSH_HOME` 指定 DeepSeek Harness 目录；`DP_INFINITE_NO_AUTO_UPDATE=1` 可跳过本次打开菜单时的自动更新。
+
+## 清理DSH聊天记录（菜单 14）
+
+「清理DSH聊天记录」用于清理本机 DeepSeek Harness（DSH）的工作区项目、聊天会话与留在本机的记忆，让 DSH 恢复到未聊过天的初始状态；同时严格保留已填写的 API 凭证与所有权限（如控制电脑权限、系统 TCC 权限、插件与桌面端设置）。
+
+在工具箱菜单输入 `14` 进入，也可以直接命令行：
+
+```sh
+fuwuqi dsh-clean                        # 交互式预览并确认后清理
+fuwuqi dsh-clean --dry-run              # 仅扫描预览将要清理和保留的内容，不实际删除
+fuwuqi dsh-clean --yes                  # 跳过交互确认直接执行清理
+fuwuqi dsh-clean --keep-workspace-files # 仅清空聊天/记忆与工作区列表，保留默认工作区里的项目文件
+fuwuqi dsh-clean --user <用户名>         # 指定目标用户（默认当前用户或 SUDO_USER）
+fuwuqi dsh-clean --home /path/to/.dsh   # 指定 DSH_HOME（默认 ~/.dsh 或环境变量 DSH_HOME）
+```
+
+- **清理范围**：`~/.dsh/sessions`、`~/.dsh/storages/session_projcache`、`session_auto_resume*`、`~/.dsh/attachments`、本机记忆目录（`memories` / `memory` / `memory_stores` / `MEMORY.md`）、`workspace.json` 及默认工作区 `~/Documents/deepseek-harness/` 内的项目文件（外部工作区目录仅移出 DSH 列表、不删除原磁盘文件），以及桌面端前端会话缓存（`Local Storage` / `Session Storage` / `blob_storage`）。
+- **严格保留**：`~/.dsh/.credentials.yaml`（API 密钥与凭证）、`~/.dsh/storages/cua_permissions*`（控制电脑权限）、`Computer Use` 助手与系统权限、`profiles` / `plugins`（含 dp无限N）/ `skills` / `AGENTS.md`，以及桌面端 `settings.json` / `Cookies`。

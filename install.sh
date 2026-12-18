@@ -17,6 +17,7 @@
 #  11. 配置 Codex CLI
 #  12. 彻底清理本机 Codex
 #  13. dp无限N（无限N代破甲插件：一键安装，自动跟随上游最新版）
+#  14. 清理DSH聊天记录（清理工作区项目、聊天会话与本机记忆；保留权限与 API 配置）
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -13727,6 +13728,625 @@ manage_dp_infinite_n() {
     esac
 }
 
+# ==================== 14. 清理DSH聊天记录 ====================
+dsh_clean_usage() {
+    cat <<'EOF'
+用法：fuwuqi dsh-clean [选项]
+  --dry-run, --scan, -n    仅扫描预览将要清理和保留的内容，不实际删除
+  --yes, -y                跳过交互确认，直接执行清理
+  --user <用户名>           指定目标用户（默认当前用户或 SUDO_USER）
+  --home <路径>             指定 DSH_HOME（默认自动探测或 ~/.dsh）
+  --keep-workspace-files   仅重置工作区列表，不删除默认工作区目录内的项目文件
+  -h, --help               显示本帮助
+EOF
+}
+
+clean_dsh_chats() {
+    local dry_run=0 auto_yes=0 keep_ws_files=0
+    local arg="" target_user="" dsh_arg="" default_user="root" user="" home_dir="" dsh_home=""
+    local os_name="" py_bin="" confirm=""
+
+    while [ $# -gt 0 ]; do
+        arg="$1"
+        shift
+        case "$arg" in
+            --dry-run|--scan|-n) dry_run=1 ;;
+            --yes|-y|--force) auto_yes=1 ;;
+            --keep-workspace-files) keep_ws_files=1 ;;
+            --user)
+                target_user="${1:-}"
+                shift || true
+                ;;
+            --user=*)
+                target_user="${arg#--user=}"
+                ;;
+            --home)
+                dsh_arg="${1:-}"
+                shift || true
+                ;;
+            --home=*)
+                dsh_arg="${arg#--home=}"
+                ;;
+            -h|--help|help)
+                dsh_clean_usage
+                return 0
+                ;;
+            *)
+                say_err "未知参数：${arg}"
+                dsh_clean_usage
+                return 2
+                ;;
+        esac
+    done
+
+    if [ "$dry_run" -eq 0 ] && [ "$auto_yes" -eq 0 ] && [ ! -t 0 ]; then
+        say_err "清理DSH聊天记录需要交互确认，不能用管道运行（仅扫描请加 --dry-run，直接执行请加 --yes）。"
+        return 1
+    fi
+
+    os_name="$(uname -s 2>/dev/null || echo "")"
+
+    say_info "本项用于清理本机 DeepSeek Harness（DSH）的工作区项目、聊天记录与本机记忆，让 DSH 恢复到未聊过天的初始状态："
+    say_info "  [将会清理]"
+    say_info "    1. 所有聊天会话与历史记录（sessions、session_projcache、session_auto_resume 等）"
+    say_info "    2. 留在本机的 DSH 记忆文件（memories / memory / memory_stores / MEMORY.md 等）"
+    say_info "    3. 工作区列表及默认工作区（~/Documents/deepseek-harness/）里的项目文件（外部目录仅移出列表、不删磁盘文件）"
+    say_info "    4. 聊天附件（attachments）与桌面端前端会话缓存（Local Storage / Session Storage / blob_storage）"
+    say_info "  [严格保留]"
+    say_info "    • API 填写与登录凭证（.credentials.yaml、桌面端 Cookies / settings.json）"
+    say_info "    • 所有权限设置（控制电脑 cua_permissions、Computer Use 助手与系统 TCC 权限）"
+    say_info "    • 已安装的插件、Skills、Profiles 与指令（如 dp无限N、AGENTS.md、profiles、plugins、skills）"
+    echo ""
+
+    if [ -n "$target_user" ]; then
+        user="$target_user"
+    else
+        if [ "$(id -u)" -ne 0 ]; then
+            default_user="$(id -un)"
+        elif [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && id "$SUDO_USER" >/dev/null 2>&1; then
+            default_user="$SUDO_USER"
+        fi
+        if [ "$dry_run" -eq 1 ] || [ "$auto_yes" -eq 1 ] || [ ! -t 0 ]; then
+            user="$default_user"
+        else
+            read -rp "要清理哪个用户下的 DeepSeek Harness？[默认 ${default_user}]: " user || return 1
+            user="$(printf '%s' "$user" | tr -d '[:space:]')"
+            [ -n "$user" ] || user="$default_user"
+        fi
+    fi
+
+    case "$user" in
+        *[!a-zA-Z0-9._-]*)
+            say_err "用户名不合法：${user}"
+            return 1
+            ;;
+    esac
+    if ! id "$user" >/dev/null 2>&1; then
+        say_err "没有这个用户：${user}"
+        return 1
+    fi
+
+    home_dir="$(user_home_dir "$user")"
+    if [ -z "$home_dir" ] || [ ! -d "$home_dir" ]; then
+        say_err "找不到用户 ${user} 的家目录：${home_dir:-空}"
+        return 1
+    fi
+
+    if [ -n "$dsh_arg" ]; then
+        dsh_home="$dsh_arg"
+    elif [ -n "${DSH_HOME:-}" ]; then
+        dsh_home="$DSH_HOME"
+    else
+        dsh_home="${home_dir}/.dsh"
+    fi
+
+    ensure_python3 || return 1
+    py_bin="$(command -v python3)"
+
+    local engine_py=""
+    engine_py="$(mktemp /tmp/box_dsh_clean.XXXXXX.py)" || { say_err "创建临时脚本失败"; return 1; }
+    ERR_FILE="$engine_py"
+
+    cat >"$engine_py" <<'PY_DSH_CLEAN_ENGINE'
+#!/usr/bin/env python3
+"""Surgical cleaner for DeepSeek Harness (DSH) chats, local memory, and workspace projects.
+
+Strictly preserves API credentials, computer-use / system permissions, profiles, plugins, and settings.
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import pwd
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import List, Tuple
+
+
+def fmt_bytes(n: int) -> str:
+    val = float(max(0, n))
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or unit == "GB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{n} B"
+
+
+def path_size(p: Path) -> int:
+    try:
+        if p.is_symlink() or p.is_file():
+            return p.lstat().st_size
+        if p.is_dir():
+            total = 0
+            for root, _dirs, files in os.walk(p, followlinks=False):
+                for name in files:
+                    fp = os.path.join(root, name)
+                    try:
+                        total += os.lstat(fp).st_size
+                    except OSError:
+                        pass
+            return total
+    except OSError:
+        return 0
+    return 0
+
+
+def dir_children(p: Path) -> List[Path]:
+    if not p.is_dir() or p.is_symlink():
+        return []
+    try:
+        return sorted(p.iterdir(), key=lambda x: x.name)
+    except OSError:
+        return []
+
+
+def is_within(child: Path, parent: Path) -> bool:
+    try:
+        c = child.resolve()
+        p = parent.resolve()
+        return c == p or p in c.parents
+    except OSError:
+        return False
+
+
+def safe_chown(path: Path, uid: int, gid: int) -> None:
+    if os.geteuid() != 0:
+        return
+    try:
+        os.chown(path, uid, gid)
+    except OSError:
+        pass
+
+
+def remove_target(path: Path) -> Tuple[bool, str]:
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+            return True, ""
+        if path.is_dir():
+            shutil.rmtree(path)
+            return True, ""
+        return False, "not found"
+    except OSError as exc:
+        return False, str(exc)
+
+
+def stop_dsh_processes(os_name: str, target_user: str) -> List[str]:
+    actions: List[str] = []
+    if os_name == "Darwin":
+        try:
+            res = subprocess.run(
+                ["pgrep", "-f", "DeepSeek Harness.app"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                check=False,
+            )
+            if res.stdout.strip():
+                subprocess.run(
+                    ["osascript", "-e", 'tell application "DeepSeek Harness" to quit'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+                actions.append("已请求退出 DeepSeek Harness 桌面端")
+                for _ in range(15):
+                    chk = subprocess.run(
+                        ["pgrep", "-f", "DeepSeek Harness.app"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        check=False,
+                    )
+                    if not chk.stdout.strip():
+                        break
+                    time.sleep(0.2)
+        except Exception:
+            pass
+
+    # Fallback gentle SIGTERM for lingering DSH processes owned by target_user
+    my_pids = {os.getpid(), os.getppid()}
+    patterns = [
+        "DeepSeek Harness.app/Contents/MacOS",
+        "dsh-desktop",
+        "@deepseek-ai/dsh",
+    ]
+    killed = 0
+    for pat in patterns:
+        try:
+            cmd = ["pgrep", "-u", target_user, "-f", pat]
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                check=False,
+            )
+            for line in res.stdout.splitlines():
+                line = line.strip()
+                if not line.isdigit():
+                    continue
+                pid = int(line)
+                if pid in my_pids:
+                    continue
+                try:
+                    os.kill(pid, 15)
+                    killed += 1
+                except OSError:
+                    pass
+        except Exception:
+            pass
+    if killed > 0:
+        time.sleep(0.5)
+        actions.append(f"已结束 {killed} 个残留的 DSH 进程")
+    return actions
+
+
+def collect_plan(
+    home_dir: Path,
+    dsh_home: Path,
+    os_name: str,
+    keep_ws_files: bool,
+) -> dict:
+    # Items: list of dicts {category, kind: "remove"|"clear_dir", path: Path, desc: str}
+    items: List[dict] = []
+    seen_paths = set()
+
+    def add_item(category: str, kind: str, path: Path, desc: str) -> None:
+        key = (kind, str(path))
+        if key in seen_paths:
+            return
+        if kind == "remove":
+            if not (path.exists() or path.is_symlink()):
+                return
+        elif kind == "clear_dir":
+            if not path.is_dir() or not dir_children(path):
+                return
+        seen_paths.add(key)
+        items.append({"category": category, "kind": kind, "path": path, "desc": desc})
+
+    # 1. Sessions & chat history
+    sessions_dir = dsh_home / "sessions"
+    if sessions_dir.is_dir():
+        add_item("聊天会话与缓存", "clear_dir", sessions_dir, "聊天会话记录目录")
+
+    storages_dir = dsh_home / "storages"
+    if storages_dir.is_dir():
+        add_item("聊天会话与缓存", "remove", storages_dir / "session_projcache", "会话索引缓存 (session_projcache)")
+        for pat in (
+            "session_auto_resume*",
+            "forge_panel_change_requests*",
+        ):
+            for hit in sorted(storages_dir.glob(pat)):
+                add_item("聊天会话与缓存", "remove", hit, f"会话状态 ({hit.name})")
+
+    for spill_name in ("spill", "spills"):
+        add_item("聊天会话与缓存", "remove", dsh_home / spill_name, f"长输出临时目录 ({spill_name})")
+
+    # Temp spill dirs owned by user in OS tmpdir
+    try:
+        tmp_root = Path(tempfile.gettempdir())
+        for hit in sorted(tmp_root.glob("dsh-spill*")):
+            add_item("聊天会话与缓存", "remove", hit, f"临时输出缓存 ({hit.name})")
+    except OSError:
+        pass
+
+    attachments_dir = dsh_home / "attachments"
+    if attachments_dir.is_dir():
+        add_item("聊天附件", "clear_dir", attachments_dir, "聊天附件存储目录")
+
+    # 2. Local DSH memory (never touches AGENTS.md or plugins)
+    for mem_name in ("memories", "memory", "memory_stores", "MEMORY.md"):
+        add_item("本机 DSH 记忆", "remove", dsh_home / mem_name, f"本机记忆 ({mem_name})")
+
+    if storages_dir.is_dir():
+        for hit in sorted(storages_dir.iterdir()):
+            lname = hit.name.lower()
+            if "memory" in lname or "memories" in lname:
+                add_item("本机 DSH 记忆", "remove", hit, f"记忆存储单元 ({hit.name})")
+
+    # 3. Workspace registry & workspace projects
+    default_ws_root = home_dir / "Documents" / "deepseek-harness"
+    default_ws_dir = default_ws_root / "default-workspace"
+    ws_json = storages_dir / "workspace.json"
+    external_workspaces: List[str] = []
+    registered_ws_paths: List[Path] = []
+
+    if ws_json.is_file():
+        try:
+            data = json.loads(ws_json.read_text(encoding="utf-8"))
+            ws_table = data.get("tables", {}).get("workspaces", {})
+            if isinstance(ws_table, dict):
+                for _ws_id, entry in ws_table.items():
+                    if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                        p = Path(entry["path"])
+                        registered_ws_paths.append(p)
+        except Exception:
+            pass
+        add_item("工作区配置与项目", "remove", ws_json, "工作区列表注册表 (workspace.json)")
+        for extra_name in ("workspace.json.bak", "workspace.lock"):
+            add_item("工作区配置与项目", "remove", storages_dir / extra_name, f"工作区锁/备份 ({extra_name})")
+
+    if not keep_ws_files:
+        # Clean default-workspace contents (keep the empty folder)
+        if default_ws_dir.is_dir():
+            add_item("工作区配置与项目", "clear_dir", default_ws_dir, "默认工作区项目文件 (default-workspace)")
+        # Clean any other sub-workspaces strictly inside ~/Documents/deepseek-harness/
+        if default_ws_root.is_dir():
+            for child in dir_children(default_ws_root):
+                if child == default_ws_dir:
+                    continue
+                add_item("工作区配置与项目", "remove", child, f"DSH 工作区项目 ({child.name})")
+        # Classify registered workspaces
+        for wp in registered_ws_paths:
+            if is_within(wp, default_ws_root):
+                if wp != default_ws_dir and wp.exists():
+                    add_item("工作区配置与项目", "remove", wp, f"已注册 DSH 工作区 ({wp.name})")
+            else:
+                external_workspaces.append(str(wp))
+    else:
+        for wp in registered_ws_paths:
+            if not is_within(wp, default_ws_root):
+                external_workspaces.append(str(wp))
+
+    # 4. Desktop app frontend conversation UI state (keeps Cookies / Preferences / settings.json / Computer Use)
+    desktop_dirs: List[Path] = []
+    if os_name == "Darwin":
+        desktop_dirs.append(home_dir / "Library" / "Application Support" / "@deepseek-ai" / "dsh-desktop")
+        logs_dir = home_dir / "Library" / "Logs" / "DeepSeek Harness"
+        if logs_dir.is_dir():
+            add_item("桌面端会话缓存", "clear_dir", logs_dir, "桌面端崩溃日志")
+    else:
+        desktop_dirs.append(home_dir / ".config" / "@deepseek-ai" / "dsh-desktop")
+        desktop_dirs.append(home_dir / ".config" / "DeepSeek Harness")
+
+    for ddir in desktop_dirs:
+        if not ddir.is_dir():
+            continue
+        for sub_name, desc in (
+            ("Local Storage", "前端会话界面缓存 (Local Storage，不含 API 密钥)"),
+            ("Session Storage", "前端临时会话状态 (Session Storage)"),
+            ("blob_storage", "前端聊天临时 Blob 缓存"),
+        ):
+            add_item("桌面端会话缓存", "remove", ddir / sub_name, desc)
+
+    # 5. Strictly preserved items inventory (for transparency)
+    preserved: List[Tuple[str, Path]] = []
+    for label, p in (
+        ("API 凭证与密钥", dsh_home / ".credentials.yaml"),
+        ("全局指令 (AGENTS.md)", dsh_home / "AGENTS.md"),
+        ("Profiles 配置", dsh_home / "profiles"),
+        ("已安装插件 (含 dp无限N)", dsh_home / "plugins"),
+        ("Skills", dsh_home / "skills"),
+        ("远程配置缓存", storages_dir / "remote_config"),
+    ):
+        if p.exists() or p.is_symlink():
+            preserved.append((label, p))
+    if storages_dir.is_dir():
+        for cua_p in sorted(storages_dir.glob("cua_permissions*")):
+            preserved.append(("控制电脑权限 (CUA Permissions)", cua_p))
+    if os_name == "Darwin":
+        cu_dir = home_dir / "Library" / "Application Support" / "DeepSeek Harness" / "Computer Use"
+        if cu_dir.exists():
+            preserved.append(("Computer Use 助手与系统权限", cu_dir))
+        desk_settings = home_dir / "Library" / "Application Support" / "@deepseek-ai" / "dsh-desktop" / "desktop" / "settings.json"
+        if desk_settings.exists():
+            preserved.append(("桌面端设置 (settings.json)", desk_settings))
+
+    total_bytes = 0
+    for it in items:
+        if it["kind"] == "clear_dir":
+            sz = sum(path_size(c) for c in dir_children(it["path"]))
+            it["count"] = len(dir_children(it["path"]))
+        else:
+            sz = path_size(it["path"])
+            it["count"] = 1
+        it["size"] = sz
+        total_bytes += sz
+
+    return {
+        "items": items,
+        "total_bytes": total_bytes,
+        "external_workspaces": external_workspaces,
+        "preserved": preserved,
+        "default_ws_dir": default_ws_dir,
+    }
+
+
+def main() -> int:
+    if len(sys.argv) < 6:
+        print("usage: engine.py <mode:scan|clean> <user> <home_dir> <dsh_home> <os_name> [keep_ws_files]", file=sys.stderr)
+        return 2
+
+    mode = sys.argv[1]
+    target_user = sys.argv[2]
+    home_dir = Path(sys.argv[3])
+    dsh_home = Path(sys.argv[4])
+    os_name = sys.argv[5]
+    keep_ws_files = (len(sys.argv) >= 7 and sys.argv[6] == "1")
+
+    pw = pwd.getpwnam(target_user)
+    uid, gid = pw.pw_uid, pw.pw_gid
+
+    plan = collect_plan(home_dir, dsh_home, os_name, keep_ws_files)
+    items = plan["items"]
+    total_bytes = plan["total_bytes"]
+    external_workspaces = plan["external_workspaces"]
+    preserved = plan["preserved"]
+
+    if mode == "scan":
+        print(f"目标用户：{target_user}")
+        print(f"DSH 目录：{dsh_home}")
+        print("")
+        if not items:
+            print("✓ 未检测到需要清理的 DSH 聊天记录、工作区项目或本机记忆，当前已是干净状态。")
+        else:
+            print(f"检测到 {len(items)} 项待清理内容（预计释放 {fmt_bytes(total_bytes)}）：")
+            last_cat = None
+            for it in items:
+                if it["category"] != last_cat:
+                    print(f"\n  [{it['category']}]")
+                    last_cat = it["category"]
+                extra = f"，含 {it['count']} 个子项" if it["kind"] == "clear_dir" else ""
+                print(f"    - {it['desc']} ({fmt_bytes(it['size'])}{extra})")
+                print(f"      路径：{it['path']}")
+
+        if external_workspaces:
+            print("\n  [仅从 DSH 列表移除、不删磁盘文件的外部工作区]")
+            for ew in external_workspaces:
+                print(f"    - {ew}")
+
+        if preserved:
+            print("\n  [以下重要配置与权限将严格保留]")
+            for label, p in preserved:
+                print(f"    ✓ {label}：{p}")
+
+        return 0 if items else 10
+
+    if mode == "clean":
+        if not items:
+            print("✓ 未检测到需要清理的内容，DSH 已是干净状态。")
+            return 0
+
+        stop_notes = stop_dsh_processes(os_name, target_user)
+        for note in stop_notes:
+            print(f"• {note}")
+
+        freed = 0
+        ok_count = 0
+        errors: List[str] = []
+
+        for it in items:
+            p: Path = it["path"]
+            if it["kind"] == "clear_dir":
+                children = dir_children(p)
+                for child in children:
+                    sz = path_size(child)
+                    ok, err = remove_target(child)
+                    if ok:
+                        freed += sz
+                        ok_count += 1
+                    else:
+                        errors.append(f"{child}: {err}")
+                safe_chown(p, uid, gid)
+            else:
+                sz = path_size(p)
+                ok, err = remove_target(p)
+                if ok:
+                    freed += sz
+                    ok_count += 1
+                else:
+                    errors.append(f"{p}: {err}")
+
+        # Ensure empty default-workspace exists if ~/Documents/deepseek-harness exists
+        default_ws_dir: Path = plan["default_ws_dir"]
+        if default_ws_dir.parent.is_dir() and not default_ws_dir.exists():
+            try:
+                default_ws_dir.mkdir(parents=True, exist_ok=True)
+                safe_chown(default_ws_dir, uid, gid)
+            except OSError:
+                pass
+
+        print("")
+        print(f"✓ 清理完成：共清理 {ok_count} 项，释放空间 {fmt_bytes(freed)}。")
+        if preserved:
+            print("✓ 已完整保留 API 凭证、控制电脑权限（CUA）、插件、Skills 与桌面端设置。")
+        if external_workspaces:
+            print("• 外部工作区已从 DSH 列表移除，原磁盘目录未做任何删除。")
+        if errors:
+            print("\n⚠ 以下项目清理失败（请确认 DeepSeek Harness 已完全退出后重试）：", file=sys.stderr)
+            for e in errors:
+                print(f"  - {e}", file=sys.stderr)
+            return 1
+        return 0
+
+    print(f"unknown mode: {mode}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PY_DSH_CLEAN_ENGINE
+
+    local scan_rc=0
+    "$py_bin" "$engine_py" scan "$user" "$home_dir" "$dsh_home" "$os_name" "$keep_ws_files" || scan_rc=$?
+
+    if [ "$scan_rc" -eq 10 ]; then
+        rm -f "$engine_py"
+        ERR_FILE=""
+        return 0
+    elif [ "$scan_rc" -ne 0 ]; then
+        rm -f "$engine_py"
+        ERR_FILE=""
+        say_err "扫描 DSH 数据失败。"
+        return "$scan_rc"
+    fi
+
+    if [ "$dry_run" -eq 1 ]; then
+        echo ""
+        say_info "以上为 --dry-run 预览，未删除任何文件。去掉 --dry-run 即可执行清理。"
+        rm -f "$engine_py"
+        ERR_FILE=""
+        return 0
+    fi
+
+    if [ "$auto_yes" -eq 0 ]; then
+        echo ""
+        read -rp "确认执行清理（保留权限与 API，清空聊天/记忆/工作区项目）？[y/N]: " confirm || {
+            rm -f "$engine_py"
+            ERR_FILE=""
+            return 1
+        }
+        confirm="$(printf '%s' "$confirm" | tr -d '[:space:]')"
+        case "$confirm" in
+            y|Y|yes|YES) ;;
+            *)
+                say_info "已取消清理。"
+                rm -f "$engine_py"
+                ERR_FILE=""
+                return 0
+                ;;
+        esac
+    fi
+
+    echo ""
+    say_info "正在清理 DeepSeek Harness 聊天记录、本机记忆与工作区项目…"
+    local clean_rc=0
+    "$py_bin" "$engine_py" clean "$user" "$home_dir" "$dsh_home" "$os_name" "$keep_ws_files" || clean_rc=$?
+    rm -f "$engine_py"
+    ERR_FILE=""
+    if [ "$clean_rc" -eq 0 ]; then
+        say_ok "DeepSeek Harness 已恢复到未聊过天的状态，重新打开即可使用。"
+    fi
+    return "$clean_rc"
+}
+
 # ==================== 主菜单 ====================
 show_menu() {
     local c=""
@@ -13747,9 +14367,10 @@ show_menu() {
         echo "11. 配置 Codex CLI"
         echo "12. 彻底清理本机 Codex"
         echo "13. dp无限N"
+        echo "14. 清理DSH聊天记录"
         echo " 0. 退出"
         echo "=================================="
-        read -rp "请选择 [0-13]: " c || { say_info "输入已结束，退出菜单"; return 0; }
+        read -rp "请选择 [0-14]: " c || { say_info "输入已结束，退出菜单"; return 0; }
         c="$(printf '%s' "$c" | tr -d '[:space:]')"
         case "$c" in
             1) check_server || true ;;
@@ -13765,8 +14386,9 @@ show_menu() {
             11) configure_codex_cli || true; pause || return 0 ;;
             12) purge_codex_all || true; pause || return 0 ;;
             13) manage_dp_infinite_n || true; pause || return 0 ;;
+            14) clean_dsh_chats || true; pause || return 0 ;;
             0) say_info "再见"; exit 0 ;;
-            *) say_err "请输入 0~13 的数字" ;;
+            *) say_err "请输入 0~14 的数字" ;;
         esac
     done
 }
@@ -13867,6 +14489,12 @@ main() {
             install_shortcut || true
             manage_dp_infinite_n "$@"
             ;;
+        dsh-clean|clean-dsh|dsh-reset|dsh)
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
+            install_shortcut || true
+            clean_dsh_chats "$@"
+            ;;
         ""|menu)
             self_update_if_installed "auto" "$@"
             if [ ! -t 0 ]; then
@@ -13879,7 +14507,7 @@ main() {
             show_menu
             ;;
         *)
-            say_err "未知参数：${action}（可用：check / password / agy / codex / codex-clean / dp / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / usb / oracle / ai-clean / update）"
+            say_err "未知参数：${action}（可用：check / password / agy / codex / codex-clean / dp / dsh-clean / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / usb / oracle / ai-clean / update）"
             exit 1
             ;;
     esac
