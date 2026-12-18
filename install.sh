@@ -10251,9 +10251,9 @@ manage_oracle_keepalive() {
 
 # ==================== 11. 配置 Codex CLI ====================
 codex_find_bin() {
-    local user="$1" home_dir="$2" found="" cand=""
+    local user="$1" home_dir="$2" found="" cand="" latest=""
     found="$(run_as_user "$user" 'command -v codex 2>/dev/null || true' | tail -n 1 | tr -d '\r')"
-    if [ -n "$found" ] && [ -x "$found" ]; then
+    if [ -n "$found" ] && [ -x "$found" ] && [ ! -d "$found" ]; then
         printf '%s\n' "$found"
         return 0
     fi
@@ -10263,46 +10263,256 @@ codex_find_bin() {
         "${home_dir}/.volta/bin/codex" \
         "${home_dir}/.bun/bin/codex" \
         "${home_dir}/.cargo/bin/codex" \
+        "${home_dir}/.local/share/pnpm/codex" \
+        "${home_dir}/.pnpm/codex" \
+        "${home_dir}/.codex/packages/standalone/current/bin/codex" \
         /opt/homebrew/bin/codex \
         /usr/local/bin/codex \
-        /usr/bin/codex \
-        "${home_dir}"/.nvm/versions/node/*/bin/codex \
-        "${home_dir}"/.fnm/node-versions/*/installation/bin/codex; do
+        /usr/bin/codex; do
         if [ -x "$cand" ] && [ ! -d "$cand" ]; then
             printf '%s\n' "$cand"
             return 0
         fi
     done
+    for cand in \
+        "${home_dir}"/.nvm/versions/node/*/bin/codex \
+        "${home_dir}"/.fnm/node-versions/*/installation/bin/codex \
+        "${home_dir}"/.asdf/installs/nodejs/*/bin/codex; do
+        if [ -x "$cand" ] && [ ! -d "$cand" ]; then
+            latest="$cand"
+        fi
+    done
+    if [ -n "$latest" ]; then
+        printf '%s\n' "$latest"
+        return 0
+    fi
     return 1
 }
 
+codex_find_tool() {
+    local user="$1" home_dir="$2" tool="$3" found="" cand="" latest=""
+    found="$(run_as_user "$user" "$(printf 'command -v %q 2>/dev/null || true' "$tool")" | tail -n 1 | tr -d '\r')"
+    if [ -n "$found" ] && [ -x "$found" ] && [ ! -d "$found" ]; then
+        printf '%s\n' "$found"
+        return 0
+    fi
+    for cand in \
+        "/opt/homebrew/bin/${tool}" \
+        "/usr/local/bin/${tool}" \
+        "/usr/bin/${tool}" \
+        "${home_dir}/.local/bin/${tool}" \
+        "${home_dir}/.volta/bin/${tool}" \
+        "${home_dir}/.bun/bin/${tool}"; do
+        if [ -x "$cand" ] && [ ! -d "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    for cand in \
+        "${home_dir}"/.nvm/versions/node/*/bin/"${tool}" \
+        "${home_dir}"/.fnm/node-versions/*/installation/bin/"${tool}" \
+        "${home_dir}"/.asdf/installs/nodejs/*/bin/"${tool}"; do
+        if [ -x "$cand" ] && [ ! -d "$cand" ]; then
+            latest="$cand"
+        fi
+    done
+    if [ -n "$latest" ]; then
+        printf '%s\n' "$latest"
+        return 0
+    fi
+    return 1
+}
+
+codex_node_major_ok() {
+    local user="$1" npm_bin="$2" npm_dir="" node_ver="" node_major=""
+    npm_dir="$(dirname "$npm_bin")"
+    node_ver="$(run_as_user "$user" "$(printf 'PATH=%q:"$PATH" node -v 2>/dev/null || true' "$npm_dir")" | tail -n 1 | tr -d '\r')"
+    node_major="${node_ver#v}"
+    node_major="${node_major%%.*}"
+    case "$node_major" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$node_major" -ge 18 ]
+}
+
+codex_install_via_npm() {
+    local user="$1" home_dir="$2" npm_bin="$3" npm_dir=""
+    npm_dir="$(dirname "$npm_bin")"
+    say_info "正在通过 npm 安装/更新 @openai/codex@latest…"
+    if run_as_user "$user" "$(printf 'PATH=%q:"$PATH" %q install -g @openai/codex@latest' "$npm_dir" "$npm_bin")"; then
+        codex_find_bin "$user" "$home_dir" >/dev/null 2>&1 && return 0
+    fi
+    if [ "$(id -u)" -eq 0 ] && PATH="${npm_dir}:${PATH}" "$npm_bin" install -g @openai/codex@latest; then
+        codex_find_bin "$user" "$home_dir" >/dev/null 2>&1 && return 0
+    fi
+    return 1
+}
+
+codex_install_via_brew() {
+    local user="$1" home_dir="$2" brew_bin="$3" brew_dir=""
+    brew_dir="$(dirname "$brew_bin")"
+    say_info "正在通过 Homebrew 安装/更新 Codex CLI…"
+    if run_as_user "$user" "$(printf 'PATH=%q:"$PATH" %q list --cask codex >/dev/null 2>&1' "$brew_dir" "$brew_bin")"; then
+        run_as_user "$user" "$(printf 'PATH=%q:"$PATH" %q upgrade --cask codex' "$brew_dir" "$brew_bin")" || return 1
+    else
+        run_as_user "$user" "$(printf 'PATH=%q:"$PATH" %q install --cask codex' "$brew_dir" "$brew_bin")" || return 1
+    fi
+    codex_find_bin "$user" "$home_dir" >/dev/null 2>&1
+}
+
+codex_install_from_github() {
+    local user="$1" home_dir="$2" group="$3"
+    local os_name="" arch_name="" target="" asset="" url="" tmp_dir="" archive="" extracted="" dest_dir="" dest_bin=""
+    os_name="$(uname -s 2>/dev/null || echo "")"
+    arch_name="$(uname -m 2>/dev/null || echo "")"
+
+    case "${os_name}:${arch_name}" in
+        Darwin:arm64|Darwin:aarch64)
+            target="codex-aarch64-apple-darwin"
+            ;;
+        Darwin:x86_64|Darwin:amd64)
+            target="codex-x86_64-apple-darwin"
+            ;;
+        Linux:x86_64|Linux:amd64)
+            target="codex-x86_64-unknown-linux-musl"
+            ;;
+        Linux:aarch64|Linux:arm64)
+            target="codex-aarch64-unknown-linux-musl"
+            ;;
+        *)
+            say_warn "当前系统/架构（${os_name}/${arch_name}）暂不支持预编译二进制自动下载。"
+            return 1
+            ;;
+    esac
+
+    if ! command -v tar >/dev/null 2>&1; then
+        say_warn "未检测到 tar，无法解压 Codex CLI 预编译包。"
+        return 1
+    fi
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+        say_warn "未检测到 curl 或 wget，无法下载 Codex CLI 预编译包。"
+        return 1
+    fi
+
+    asset="${target}.tar.gz"
+    url="https://github.com/openai/codex/releases/latest/download/${asset}"
+    tmp_dir="$(mktemp -d)" || return 1
+    archive="${tmp_dir}/${asset}"
+
+    say_info "正在从 GitHub Releases 自动下载官方预编译版 Codex CLI（${target}）…"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fSL --connect-timeout 15 --max-time 300 -o "$archive" "$url"
+    else
+        wget -O "$archive" -T 60 "$url"
+    fi
+    if [ $? -ne 0 ] || [ ! -s "$archive" ]; then
+        rm -rf "$tmp_dir"
+        say_warn "下载官方预编译版 Codex CLI 失败。"
+        return 1
+    fi
+
+    if ! tar -xzf "$archive" -C "$tmp_dir" 2>/dev/null; then
+        rm -rf "$tmp_dir"
+        say_warn "解压 Codex CLI 预编译包失败。"
+        return 1
+    fi
+
+    if [ -f "${tmp_dir}/${target}" ]; then
+        extracted="${tmp_dir}/${target}"
+    elif [ -f "${tmp_dir}/codex" ]; then
+        extracted="${tmp_dir}/codex"
+    else
+        extracted="$(find "$tmp_dir" -maxdepth 2 -type f \( -name "codex" -o -name "${target}" \) 2>/dev/null | head -n 1)"
+    fi
+    if [ -z "$extracted" ] || [ ! -s "$extracted" ]; then
+        rm -rf "$tmp_dir"
+        say_warn "预编译包中未找到 codex 可执行文件。"
+        return 1
+    fi
+
+    if [ "$(id -u)" -eq 0 ] && { [ -d /usr/local/bin ] || mkdir -p /usr/local/bin 2>/dev/null; }; then
+        dest_dir="/usr/local/bin"
+    elif [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
+        dest_dir="/usr/local/bin"
+    else
+        dest_dir="${home_dir}/.local/bin"
+        mkdir -p "$dest_dir" || { rm -rf "$tmp_dir"; return 1; }
+    fi
+    dest_bin="${dest_dir}/codex"
+
+    if ! mv -f "$extracted" "$dest_bin"; then
+        rm -rf "$tmp_dir"
+        say_warn "无法将 codex 写入 ${dest_bin}。"
+        return 1
+    fi
+    chmod 755 "$dest_bin" 2>/dev/null || true
+    if [ "$(id -u)" -eq 0 ] && [ "$dest_dir" = "${home_dir}/.local/bin" ]; then
+        chown "${user}:${group}" "$dest_dir" "$dest_bin" 2>/dev/null || true
+    fi
+    if [ "$os_name" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
+        xattr -d com.apple.quarantine "$dest_bin" 2>/dev/null || true
+    fi
+    rm -rf "$tmp_dir"
+
+    if ! run_as_user "$user" "$(printf '%q --version >/dev/null 2>&1' "$dest_bin")"; then
+        say_warn "已写入 ${dest_bin}，但校验运行失败。"
+        return 1
+    fi
+    say_ok "Codex CLI 已自动安装到：${dest_bin}"
+    if [ "$dest_dir" = "${home_dir}/.local/bin" ] && ! run_as_user "$user" 'command -v codex >/dev/null 2>&1'; then
+        say_info "提示：请确保 PATH 包含 ${dest_dir}，例如：export PATH=\"\$HOME/.local/bin:\$PATH\""
+    fi
+    return 0
+}
+
 codex_install_or_update() {
-    local user="$1" home_dir="$2" current_bin="$3"
-    local os_name="" has_npm=0 has_brew=0 install_choice=""
+    local user="$1" home_dir="$2" group="$3" current_bin="$4"
+    local os_name="" npm_bin="" brew_bin="" has_npm=0 has_brew=0 install_choice=""
     os_name="$(uname -s 2>/dev/null || echo "")"
 
-    if run_as_user "$user" 'command -v npm >/dev/null 2>&1'; then
+    npm_bin="$(codex_find_tool "$user" "$home_dir" npm || true)"
+    if [ -n "$npm_bin" ] && codex_node_major_ok "$user" "$npm_bin"; then
         has_npm=1
     fi
-    if [ "$os_name" = "Darwin" ] && run_as_user "$user" 'command -v brew >/dev/null 2>&1'; then
-        has_brew=1
+    if [ "$os_name" = "Darwin" ]; then
+        brew_bin="$(codex_find_tool "$user" "$home_dir" brew || true)"
+        [ -n "$brew_bin" ] && has_brew=1
     fi
 
-    if [ -n "$current_bin" ]; then
-        if ! ask_yes "是否顺便将 Codex CLI 更新到最新版本？[y/N]: " 0; then
+    # 本机尚未安装 Codex CLI：自动检测并安装最新版本（npm -> Homebrew -> GitHub 官方预编译二进制）
+    if [ -z "$current_bin" ]; then
+        say_info "本机尚未安装 Codex CLI，正在自动安装最新版本…"
+        if [ "$has_npm" -eq 1 ]; then
+            if codex_install_via_npm "$user" "$home_dir" "$npm_bin"; then
+                say_ok "Codex CLI 已通过 npm 自动安装完成。"
+                return 0
+            fi
+            say_warn "npm 安装失败，正在自动尝试其他安装方式…"
+        fi
+        if [ "$has_brew" -eq 1 ]; then
+            if codex_install_via_brew "$user" "$home_dir" "$brew_bin"; then
+                say_ok "Codex CLI 已通过 Homebrew 自动安装完成。"
+                return 0
+            fi
+            say_warn "Homebrew 安装失败，正在自动尝试官方预编译版…"
+        fi
+        if codex_install_from_github "$user" "$home_dir" "$group"; then
             return 0
         fi
-    else
-        if ! ask_yes "本机尚未安装 Codex CLI，是否现在自动安装最新版本？[Y/n]: " 1; then
-            say_info "已跳过安装，继续写入配置文件（装好 codex 后自动生效）。"
-            return 0
-        fi
+        say_warn "自动安装 Codex CLI 未成功（可能是网络问题），将继续写入配置文件（装好 codex 后自动生效）。"
+        say_info "也可手动安装：npm install -g @openai/codex@latest"
+        return 1
+    fi
+
+    # 已安装时仅可选更新
+    if ! ask_yes "是否顺便将 Codex CLI 更新到最新版本？[y/N]: " 0; then
+        return 0
     fi
 
     if [ "$has_npm" -eq 1 ] && [ "$has_brew" -eq 1 ]; then
-        echo "检测到本机同时有 npm 与 Homebrew，请选择安装/更新方式："
+        echo "检测到本机同时有 npm 与 Homebrew，请选择更新方式："
         echo "  1. npm install -g @openai/codex@latest（推荐，更新最快）"
-        echo "  2. brew install --cask codex / brew upgrade --cask codex"
+        echo "  2. brew upgrade --cask codex"
         read -rp "请选择 [1-2，默认 1]: " install_choice || return 0
         install_choice="$(printf '%s' "$install_choice" | tr -d '[:space:]')"
         [ -n "$install_choice" ] || install_choice="1"
@@ -10311,37 +10521,30 @@ codex_install_or_update() {
     elif [ "$has_brew" -eq 1 ]; then
         install_choice="2"
     else
-        say_warn "未检测到 npm 或 Homebrew，无法自动安装 Codex CLI。"
-        say_info "请先安装 Node.js (>=18) 后运行：npm install -g @openai/codex@latest"
-        return 1
+        install_choice="3"
     fi
 
     if [ "$install_choice" = "2" ]; then
-        say_info "正在通过 Homebrew 安装/更新 Codex…"
-        if run_as_user "$user" 'brew list --cask codex >/dev/null 2>&1'; then
-            run_as_user "$user" 'brew upgrade --cask codex' || {
-                say_warn "Homebrew 更新失败，将继续配置已有文件。"
-                return 1
-            }
-        else
-            run_as_user "$user" 'brew install --cask codex' || {
-                say_warn "Homebrew 安装失败，将继续配置已有文件。"
-                return 1
-            }
+        if codex_install_via_brew "$user" "$home_dir" "$brew_bin"; then
+            say_ok "Homebrew 更新 Codex CLI 完成。"
+            return 0
         fi
-        say_ok "Homebrew 安装/更新 Codex 完成。"
+        say_warn "Homebrew 更新失败，将继续配置已有文件。"
+        return 1
+    elif [ "$install_choice" = "3" ]; then
+        if codex_install_from_github "$user" "$home_dir" "$group"; then
+            return 0
+        fi
+        say_warn "更新 Codex CLI 失败，将继续配置已有文件。"
+        return 1
     else
-        say_info "正在通过 npm 安装/更新 @openai/codex@latest…"
-        if run_as_user "$user" 'npm install -g @openai/codex@latest'; then
-            say_ok "Codex CLI 已安装/更新完成。"
-        elif [ "$(id -u)" -eq 0 ] && command -v npm >/dev/null 2>&1 && npm install -g @openai/codex@latest; then
-            say_ok "Codex CLI 已安装/更新完成（全局）。"
-        else
-            say_warn "npm 安装/更新失败（可能是网络或目录权限问题），将继续写入配置文件。"
-            return 1
+        if codex_install_via_npm "$user" "$home_dir" "$npm_bin"; then
+            say_ok "Codex CLI 已更新完成。"
+            return 0
         fi
+        say_warn "npm 更新失败（可能是网络或目录权限问题），将继续写入配置文件。"
+        return 1
     fi
-    return 0
 }
 
 codex_install_quota_footer() {
@@ -10518,7 +10721,7 @@ configure_codex_cli() {
     os_name="$(uname -s 2>/dev/null || echo "")"
 
     say_info "本项用于一键配置或更新 OpenAI Codex CLI（~/.codex/config.toml）："
-    say_info "  - 自动检测并可选安装 / 更新最新版 Codex CLI（@openai/codex）"
+    say_info "  - 自动检测本机是否已安装 Codex CLI：未安装时自动安装最新版本，已安装时可选更新"
     say_info "  - 登录与提供商：支持 OpenAI 官方账号 / API Key，或自定义第三方兼容中转站"
     say_info "  - 默认 GPT-6.3-Astra / medium，底部显示 5 小时和每周剩余额度及重置时间（本地 MCP）"
     say_info "  - 工作中按 Enter 立即发送，Tab 排队"
@@ -10561,15 +10764,15 @@ configure_codex_cli() {
     auth_file="${codex_dir}/auth.json"
     agents_file="${codex_dir}/AGENTS.md"
 
-    # 1. 检测并可选安装/更新 Codex CLI
+    # 1. 自动检测 Codex CLI：未安装则自动安装，已安装则可选更新
     codex_bin="$(codex_find_bin "$user" "$home_dir" || true)"
     if [ -n "$codex_bin" ]; then
         codex_ver="$(run_as_user "$user" "$(printf '%q --version 2>/dev/null || true' "$codex_bin")" | head -n 1 | tr -d '\r')"
         say_ok "检测到 Codex CLI：${codex_bin}${codex_ver:+（${codex_ver}）}"
     else
-        say_warn "当前未检测到 codex 命令。"
+        say_warn "当前未检测到 codex 命令，准备自动安装最新版本。"
     fi
-    codex_install_or_update "$user" "$home_dir" "$codex_bin" || true
+    codex_install_or_update "$user" "$home_dir" "$group" "$codex_bin" || true
     codex_bin="$(codex_find_bin "$user" "$home_dir" || true)"
     if [ -n "$codex_bin" ]; then
         codex_ver="$(run_as_user "$user" "$(printf '%q --version 2>/dev/null || true' "$codex_bin")" | head -n 1 | tr -d '\r')"
