@@ -16,6 +16,7 @@
 #  10. 甲骨文保活
 #  11. 配置 Codex CLI
 #  12. 彻底清理本机 Codex
+#  13. dp无限N（无限N代破甲插件：一键安装，自动跟随上游最新版）
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -12869,9 +12870,867 @@ PY_CODEX_PURGE_ENGINE
     return 0
 }
 
+# ==================== 13. dp无限N（无限N代破甲插件） ====================
+# 上游：Minglink/dsh-infinite-gen-n（无限N代，DeepSeek Harness 插件）
+# 机制：跟随上游 main 分支。每次打开工具箱菜单 / 进入 dp无限N 时自动比对
+#       上游版本号 + main 提交，有更新就调用上游官方 install.sh 强制覆盖到最新版；
+#       安装前自动备份到 $DSH_HOME/plugin-backups，可随时回滚。
+DP_INFINITE_DISPLAY="dp无限N"
+DP_INFINITE_PLUGIN="dsh-infinite-gen-n"
+DP_INFINITE_DEFAULT_REPO="Minglink/dsh-infinite-gen-n"
+DP_INFINITE_DEFAULT_REF="main"
+
+dp_upstream_repo() {
+    printf '%s\n' "${DP_INFINITE_REPO:-$DP_INFINITE_DEFAULT_REPO}"
+}
+
+dp_upstream_ref() {
+    printf '%s\n' "${DP_INFINITE_REF:-$DP_INFINITE_DEFAULT_REF}"
+}
+
+# 上游文件源：GitHub raw 优先，jsDelivr 兜底
+dp_raw_bases() {
+    local repo ref
+    repo="$(dp_upstream_repo)"
+    ref="$(dp_upstream_ref)"
+    printf '%s\n' "https://raw.githubusercontent.com/${repo}/${ref}"
+    printf '%s\n' "https://cdn.jsdelivr.net/gh/${repo}@${ref}"
+}
+
+# 下载到文件：dp_curl_get <url> <输出文件> [最长秒数]
+dp_curl_get() {
+    local url="$1" out="$2" max="${3:-20}" conn=8
+    [ "$max" -lt "$conn" ] 2>/dev/null && conn="$max"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout "$conn" --max-time "$max" -o "$out" "$url" 2>/dev/null
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T "$max" -t 1 -O "$out" "$url" 2>/dev/null
+    else
+        return 127
+    fi
+}
+
+# 读取 package.json 里的版本号：dp_json_version <package.json>
+dp_json_version() {
+    local v=""
+    [ -f "$1" ] || return 1
+    v="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -n 1)"
+    [ -n "$v" ] || return 1
+    printf '%s\n' "$v"
+}
+
+# 上游 main 的最新版本号（package.json）
+dp_fetch_remote_version() {
+    local max="${1:-20}" tmp="" base="" v=""
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/dpn.XXXXXX")" || return 1
+    for base in $(dp_raw_bases); do
+        if dp_curl_get "$base/package.json" "$tmp/package.json" "$max" && [ -s "$tmp/package.json" ]; then
+            v="$(dp_json_version "$tmp/package.json" || true)"
+            case "$v" in
+                ''|*[!0-9A-Za-z._+-]*) : ;;
+                *) rm -rf "$tmp"; printf '%s\n' "$v"; return 0 ;;
+            esac
+        fi
+    done
+    rm -rf "$tmp"
+    return 1
+}
+
+# 上游 main 的最新提交 SHA（用于识别「版本号没变但代码已更新」）
+dp_fetch_remote_commit() {
+    local max="${1:-10}" repo="" ref="" tmp="" out=""
+    repo="$(dp_upstream_repo)"
+    ref="$(dp_upstream_ref)"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/dpn.XXXXXX")" || return 1
+    if dp_curl_get "https://api.github.com/repos/${repo}/commits/${ref}" "$tmp/commit.json" "$max" && [ -s "$tmp/commit.json" ]; then
+        out="$(sed -n 's/^[[:space:]]*"sha"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{40\}\)".*/\1/p' "$tmp/commit.json" | head -n 1)"
+    fi
+    if [ -z "$out" ] && command -v git >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+        out="$(GIT_TERMINAL_PROMPT=0 timeout "$max" git ls-remote "https://github.com/${repo}.git" "refs/heads/${ref}" 2>/dev/null | awk 'NR==1 {print $1}')"
+    fi
+    rm -rf "$tmp"
+    case "$out" in
+        ''|*[!0-9a-fA-F]*) return 1 ;;
+    esac
+    [ "${#out}" -eq 40 ] || return 1
+    printf '%s\n' "$out"
+}
+
+# 解析 DSH_HOME：--home / DP_DSH_HOME 优先，其次环境变量 DSH_HOME，再自动探测常见位置
+dp_default_dsh_home() {
+    local c=""
+    if [ -n "${DP_DSH_HOME:-}" ]; then
+        printf '%s\n' "$DP_DSH_HOME"
+        return 0
+    fi
+    if [ -n "${DSH_HOME:-}" ]; then
+        printf '%s\n' "$DSH_HOME"
+        return 0
+    fi
+    for c in "${HOME:-/root}/.dsh" /root/.dsh /home/*/.dsh /Users/*/.dsh; do
+        if [ -d "$c/profiles" ]; then
+            printf '%s\n' "$c"
+            return 0
+        fi
+    done
+    printf '%s\n' "${HOME:-/root}/.dsh"
+}
+
+dp_state_dir() {
+    printf '%s/dp-infinite-n\n' "$1"
+}
+
+# 读取 state 文件里的 KEY=VALUE
+dp_state_get() {
+    local key="$1" file="$2"
+    [ -f "$file" ] || return 0
+    sed -n "s/^${key}=//p" "$file" | tail -n 1
+}
+
+# 写入状态：dp_write_state <dsh_home> <已装版本> <上游版本> <上游提交> <profile> <结果>
+dp_write_state() {
+    local dsh="$1" ver="$2" rver="$3" rcommit="$4" profile="$5" result="$6"
+    local dir="" state="" now="" old_update="" tmp=""
+    dir="$(dp_state_dir "$dsh")"
+    mkdir -p "$dir" || return 1
+    state="$dir/state"
+    now="$(date +%s 2>/dev/null || echo 0)"
+    old_update="$(dp_state_get LAST_UPDATE "$state")"
+    case "$result" in
+        installed|updated|rolled-back|uninstalled) old_update="$now" ;;
+    esac
+    [ -n "$old_update" ] || old_update="0"
+    tmp="$dir/.state.tmp.$$"
+    {
+        printf 'PLUGIN=%s\n' "$DP_INFINITE_PLUGIN"
+        printf 'INSTALLED_VERSION=%s\n' "$ver"
+        printf 'UPSTREAM_VERSION=%s\n' "$rver"
+        printf 'UPSTREAM_COMMIT=%s\n' "$rcommit"
+        printf 'PROFILE=%s\n' "$profile"
+        printf 'LAST_CHECK=%s\n' "$now"
+        printf 'LAST_UPDATE=%s\n' "$old_update"
+        printf 'LAST_RESULT=%s\n' "$result"
+    } > "$tmp" && mv -f "$tmp" "$state"
+}
+
+# 列出 DSH_HOME 下已初始化的 profile
+dp_list_profiles() {
+    local dsh="$1" d=""
+    for d in "$dsh"/profiles/*; do
+        [ -d "$d" ] || continue
+        [ -f "$d/package.json" ] || continue
+        printf '%s\n' "${d##*/}"
+    done
+}
+
+# 某个 profile 是否已经装好本站插件（node_modules 里能读到 package.json）
+dp_profile_has_plugin() {
+    local dsh="$1" profile="$2" inst=""
+    [ -n "$profile" ] || return 1
+    inst="$dsh/profiles/$profile/node_modules/$DP_INFINITE_PLUGIN/package.json"
+    [ -f "$inst" ]
+}
+
+# 已安装版本：优先正式插件目录，其次 profile 的 node_modules
+dp_installed_version() {
+    local dsh="$1" profile="${2:-}" v=""
+    if [ -f "$dsh/plugins/$DP_INFINITE_PLUGIN/package.json" ]; then
+        v="$(dp_json_version "$dsh/plugins/$DP_INFINITE_PLUGIN/package.json" || true)"
+    fi
+    if [ -z "$v" ] && [ -n "$profile" ] && [ -f "$dsh/profiles/$profile/node_modules/$DP_INFINITE_PLUGIN/package.json" ]; then
+        v="$(dp_json_version "$dsh/profiles/$profile/node_modules/$DP_INFINITE_PLUGIN/package.json" || true)"
+    fi
+    [ -n "$v" ] || return 1
+    printf '%s\n' "$v"
+}
+
+# 选出要操作的 profile：显式指定 > state 记录 > 已装插件的 profile > desktop/web/headless/acp/tui > 第一个
+dp_resolve_profile() {
+    local dsh="$1" pref="${2:-}" state="" saved="" p=""
+    if [ -n "$pref" ]; then
+        if [ -f "$dsh/profiles/$pref/package.json" ]; then
+            printf '%s\n' "$pref"
+            return 0
+        fi
+        return 1
+    fi
+    state="$(dp_state_dir "$dsh")/state"
+    saved="$(dp_state_get PROFILE "$state")"
+    if [ -n "$saved" ] && [ -f "$dsh/profiles/$saved/package.json" ]; then
+        printf '%s\n' "$saved"
+        return 0
+    fi
+    for p in $(dp_list_profiles "$dsh"); do
+        if dp_profile_has_plugin "$dsh" "$p"; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    for p in desktop web headless acp tui cli; do
+        if [ -f "$dsh/profiles/$p/package.json" ]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    p="$(dp_list_profiles "$dsh" | head -n 1)"
+    if [ -n "$p" ]; then
+        printf '%s\n' "$p"
+        return 0
+    fi
+    return 1
+}
+
+# 查找 dsh 命令（真正的可执行文件）
+dp_find_dsh_bin() {
+    local found="" cand="" latest=""
+    found="$(command -v dsh 2>/dev/null || true)"
+    if [ -n "$found" ] && [ -x "$found" ] && [ ! -d "$found" ]; then
+        printf '%s\n' "$found"
+        return 0
+    fi
+    for cand in \
+        /usr/local/bin/dsh \
+        /opt/homebrew/bin/dsh \
+        /usr/bin/dsh \
+        "${HOME:-/root}/.local/bin/dsh" \
+        "${HOME:-/root}/.npm-global/bin/dsh" \
+        "${HOME:-/root}/.volta/bin/dsh" \
+        "${HOME:-/root}/.bun/bin/dsh" \
+        /root/.local/bin/dsh \
+        /root/.npm-global/bin/dsh; do
+        if [ -x "$cand" ] && [ ! -d "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    for cand in "${HOME:-/root}"/.nvm/versions/node/*/bin/dsh "${HOME:-/root}"/.local/share/pnpm/dsh; do
+        [ -x "$cand" ] && [ ! -d "$cand" ] && latest="$cand"
+    done
+    if [ -n "$latest" ]; then
+        printf '%s\n' "$latest"
+        return 0
+    fi
+    return 1
+}
+
+# 查找可用于安装 DSH 的 node（只认真正的 node，不认 Electron 壳）
+dp_find_node_bin() {
+    local found="" cand="" latest=""
+    found="$(command -v node 2>/dev/null || true)"
+    if [ -n "$found" ] && [ -x "$found" ] && [ ! -d "$found" ]; then
+        printf '%s\n' "$found"
+        return 0
+    fi
+    for cand in \
+        "${HOME:-/root}/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node" \
+        "${HOME:-/root}/.dsh/runtime/primary-runtime/dependencies/node/bin/node" \
+        /usr/local/bin/node \
+        /opt/homebrew/bin/node \
+        /usr/bin/node \
+        "${HOME:-/root}/.local/bin/node" \
+        "${HOME:-/root}/.volta/bin/node"; do
+        if [ -x "$cand" ] && [ ! -d "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    for cand in "${HOME:-/root}"/.nvm/versions/node/*/bin/node "${HOME:-/root}"/.fnm/node-versions/*/installation/bin/node "${HOME:-/root}"/.asdf/installs/nodejs/*/bin/node; do
+        [ -x "$cand" ] && [ ! -d "$cand" ] && latest="$cand"
+    done
+    if [ -n "$latest" ]; then
+        printf '%s\n' "$latest"
+        return 0
+    fi
+    return 1
+}
+
+dp_find_npm_bin() {
+    local node_bin="${1:-}" found="" cand="" latest=""
+    found="$(command -v npm 2>/dev/null || true)"
+    if [ -n "$found" ] && [ -x "$found" ] && [ ! -d "$found" ]; then
+        printf '%s\n' "$found"
+        return 0
+    fi
+    for cand in \
+        /usr/local/bin/npm \
+        /opt/homebrew/bin/npm \
+        /usr/bin/npm \
+        "${HOME:-/root}/.local/bin/npm" \
+        "${HOME:-/root}/.npm-global/bin/npm" \
+        "${HOME:-/root}/.volta/bin/npm"; do
+        if [ -x "$cand" ] && [ ! -d "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    if [ -n "$node_bin" ] && [ -x "$(dirname "$node_bin")/npm" ]; then
+        printf '%s\n' "$(dirname "$node_bin")/npm"
+        return 0
+    fi
+    for cand in "${HOME:-/root}"/.nvm/versions/node/*/bin/npm "${HOME:-/root}"/.fnm/node-versions/*/installation/bin/npm "${HOME:-/root}"/.asdf/installs/nodejs/*/bin/npm; do
+        [ -x "$cand" ] && [ ! -d "$cand" ] && latest="$cand"
+    done
+    if [ -n "$latest" ]; then
+        printf '%s\n' "$latest"
+        return 0
+    fi
+    return 1
+}
+
+dp_node_major_ok() {
+    local bin="$1" want="$2" ver="" major=""
+    [ -x "$bin" ] || return 1
+    ver="$("$bin" -v 2>/dev/null || true)"
+    ver="${ver#v}"
+    major="${ver%%.*}"
+    case "$major" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$major" -ge "$want" ]
+}
+
+# 本机完全没有 DSH 时：用 npm 自动装 DeepSeek Harness CLI 并初始化 profile
+dp_ensure_dsh() {
+    local dsh="$1" profile="$2" node_bin="" npm_bin="" npm_prefix="" js_dir="" ran=0
+    if [ -n "$(dp_list_profiles "$dsh")" ]; then
+        return 0
+    fi
+    say_warn "未检测到 DeepSeek Harness（${dsh}/profiles 为空），将先安装 DSH 运行环境…"
+    node_bin="$(dp_find_node_bin || true)"
+    npm_bin="$(dp_find_npm_bin "$node_bin" || true)"
+    if [ -z "$node_bin" ] || [ -z "$npm_bin" ]; then
+        say_err "本机没有可用的 Node.js / npm（需要 Node.js >= 20）。"
+        say_info "请先安装 Node.js 20+（自带 npm）后重试 dp无限N，或先在本机安装 DeepSeek Harness。"
+        return 1
+    fi
+    if ! dp_node_major_ok "$node_bin" 20; then
+        say_err "Node.js 版本过低（当前 $("$node_bin" -v 2>/dev/null)，需要 >= v20），请升级后重试。"
+        return 1
+    fi
+    export PATH="$(dirname "$node_bin"):$(dirname "$npm_bin"):$PATH"
+    say_info "正在通过 npm 安装 DeepSeek Harness CLI（@deepseek-ai/dsh@latest）…"
+    if ! "$npm_bin" install -g @deepseek-ai/dsh@latest; then
+        say_err "安装 DeepSeek Harness CLI 失败：npm install -g @deepseek-ai/dsh@latest"
+        return 1
+    fi
+    npm_prefix="$("$npm_bin" prefix -g 2>/dev/null || true)"
+    if [ -n "$npm_prefix" ] && [ -d "$npm_prefix/bin" ]; then
+        export PATH="$npm_prefix/bin:$PATH"
+    fi
+    if ! command -v pnpm >/dev/null 2>&1; then
+        say_info "正在安装 pnpm（DSH 插件管理依赖）…"
+        if ! "$npm_bin" install -g pnpm@latest; then
+            say_warn "pnpm 安装失败，DSH 注册插件时可能失败。"
+        fi
+    fi
+    mkdir -p "$dsh"
+    local dsh_bin=""
+    dsh_bin="$(dp_find_dsh_bin || true)"
+    if [ -z "$dsh_bin" ]; then
+        say_err "DeepSeek Harness CLI 安装后仍未找到 dsh 命令，请检查 npm 全局 bin 目录是否在 PATH 中。"
+        return 1
+    fi
+    export PATH="$(dirname "$dsh_bin"):$PATH"
+    say_info "正在初始化 DSH profile：${profile}"
+    DSH_HOME="$dsh" "$dsh_bin" plugin --profile "$profile" list >/dev/null 2>&1 || true
+    if [ ! -f "$dsh/profiles/$profile/package.json" ]; then
+        say_err "DSH 已安装，但初始化 profile「${profile}」失败。"
+        return 1
+    fi
+    say_ok "DeepSeek Harness CLI 已安装并初始化 profile：${profile}"
+    return 0
+}
+
+# 下载上游脚本（install.sh / uninstall.sh）
+dp_download_upstream_script() {
+    local name="$1" out="$2" base=""
+    : > "$out"
+    for base in $(dp_raw_bases); do
+        if dp_curl_get "$base/$name" "$out" 30 && [ -s "$out" ] && head -n 1 "$out" | grep -q '^#!'; then
+            if grep -q "$DP_INFINITE_PLUGIN" "$out"; then
+                return 0
+            fi
+        fi
+        : > "$out"
+    done
+    return 1
+}
+
+# 调上游官方安装器：dp_install_upstream <dsh_home> <profile> [expected_ver] [remote_commit]
+# 始终带 -N 强制覆盖最新 main，上游自己负责备份、pnpm 注册、哈希回读。
+dp_install_upstream() {
+    local dsh="$1" profile="$2" expected_ver="${3:-}" remote_commit="${4:-}"
+    local tmp="" logdir="" log="" rc=0 new_ver="" rver="" rcommit="" dsh_bin="" run_path="$PATH" repo="" ref=""
+    repo="$(dp_upstream_repo)"
+    ref="$(dp_upstream_ref)"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/dpn-install.XXXXXX")" || return 1
+    logdir="$(dp_state_dir "$dsh")"
+    mkdir -p "$logdir" || { rm -rf "$tmp"; return 1; }
+    log="$logdir/install.log"
+    if ! dp_download_upstream_script "install.sh" "$tmp/install.sh"; then
+        rm -rf "$tmp"
+        say_err "下载上游安装器失败：${repo}@${ref}（请检查网络后重试）"
+        return 1
+    fi
+    if ! bash -n "$tmp/install.sh" >/dev/null 2>&1; then
+        rm -rf "$tmp"
+        say_err "下载到的上游 install.sh 语法校验未通过，已中止（未改动本机任何文件）。"
+        return 1
+    fi
+    dsh_bin="$(dp_find_dsh_bin || true)"
+    [ -n "$dsh_bin" ] && run_path="$(dirname "$dsh_bin"):$run_path"
+    say_info "正在执行上游官方安装器（${repo}@${ref} → profile：${profile}）…"
+    env -u DSH_NODE_EXECUTABLE DSH_HOME="$dsh" GEN4_REPO="$repo" PATH="$run_path" bash "$tmp/install.sh" -p "$profile" -N 2>&1 | tee "$log"
+    rc=${PIPESTATUS[0]}
+    rm -rf "$tmp"
+    if [ "$rc" -ne 0 ]; then
+        say_err "上游安装器执行失败（退出码 ${rc}），完整日志：${log}"
+        return 1
+    fi
+    new_ver="$(dp_installed_version "$dsh" "$profile" || true)"
+    if [ -z "$new_ver" ] || [ ! -f "$dsh/plugins/$DP_INFINITE_PLUGIN/package.json" ]; then
+        say_err "安装器已结束，但未找到插件目录：${dsh}/plugins/${DP_INFINITE_PLUGIN}"
+        return 1
+    fi
+    if ! dp_profile_has_plugin "$dsh" "$profile"; then
+        say_warn "插件已写入 ${dsh}/plugins，但 profile「${profile}」的 node_modules 里还没看到它。"
+    fi
+    rver="$expected_ver"
+    [ -n "$rver" ] || rver="$(dp_fetch_remote_version 10 || true)"
+    [ -n "$rver" ] || rver="$new_ver"
+    rcommit="$remote_commit"
+    [ -n "$rcommit" ] || rcommit="$(dp_fetch_remote_commit 8 || true)"
+    dp_write_state "$dsh" "$new_ver" "$rver" "$rcommit" "$profile" "updated" || true
+    say_ok "${DP_INFINITE_DISPLAY} 已更新到最新版 v${new_ver}（profile：${profile}）"
+    say_info "重启 DeepSeek Harness 后生效：新建会话 → Agent 预设选「破甲模式」。"
+    return 0
+}
+
+# 检测并更新：mode=auto 仅在有更新/未安装时安装；mode=force 无视版本强制重装最新 main
+dp_action_update() {
+    local dsh="$1" pref="${2:-}" mode="${3:-auto}" profile="" state="" remote_ver="" remote_commit="" saved_commit="" local_ver="" active=0 prev_result=""
+    profile="$(dp_resolve_profile "$dsh" "$pref" || true)"
+    if [ -z "$profile" ]; then
+        if [ -n "$pref" ]; then
+            if [ -n "$(dp_list_profiles "$dsh")" ]; then
+                say_err "profile 不存在：${pref}（可用：$(dp_list_profiles "$dsh" | tr '\n' ' ')）"
+                return 1
+            fi
+            profile="$pref"
+        else
+            profile="web"
+        fi
+    fi
+    if [ -z "$(dp_list_profiles "$dsh")" ]; then
+        dp_ensure_dsh "$dsh" "$profile" || return 1
+    fi
+    if [ ! -f "$dsh/profiles/$profile/package.json" ]; then
+        say_err "profile 不存在：${profile}（可用：$(dp_list_profiles "$dsh" | tr '\n' ' ')）"
+        return 1
+    fi
+    state="$(dp_state_dir "$dsh")/state"
+    local_ver="$(dp_installed_version "$dsh" "$profile" || true)"
+    dp_profile_has_plugin "$dsh" "$profile" && active=1
+    saved_commit="$(dp_state_get UPSTREAM_COMMIT "$state")"
+    prev_result="$(dp_state_get LAST_RESULT "$state")"
+    # 手动回滚过：再次选择「安装 / 更新到最新版」时强制装回上游最新 main，恢复自动跟随
+    if [ "$mode" = "auto" ] && [ "$prev_result" = "rolled-back" ]; then
+        mode="force"
+    fi
+    if [ "$mode" = "force" ]; then
+        say_info "强制重装 ${DP_INFINITE_DISPLAY} 最新版（当前：${local_ver:-未安装}）…"
+        remote_ver="$(dp_fetch_remote_version 15 || true)"
+        remote_commit="$(dp_fetch_remote_commit 8 || true)"
+        dp_install_upstream "$dsh" "$profile" "$remote_ver" "$remote_commit"
+        return $?
+    fi
+    remote_ver="$(dp_fetch_remote_version 20 || true)"
+    if [ -z "$remote_ver" ]; then
+        say_err "检查上游更新失败：无法读取 $(dp_upstream_repo)@$(dp_upstream_ref) 的 package.json（请检查网络）"
+        return 1
+    fi
+    remote_commit="$(dp_fetch_remote_commit 8 || true)"
+    if [ "$active" -eq 1 ] && [ -n "$local_ver" ] && [ "$local_ver" = "$remote_ver" ] && { [ -z "$remote_commit" ] || [ "$remote_commit" = "$saved_commit" ]; }; then
+        say_ok "${DP_INFINITE_DISPLAY} 已是最新版本 v${local_ver}，无需更新。"
+        dp_write_state "$dsh" "$local_ver" "$remote_ver" "$remote_commit" "$profile" "up-to-date" || true
+        return 0
+    fi
+    if [ -n "$local_ver" ] && [ "$active" -eq 1 ]; then
+        if [ "$local_ver" != "$remote_ver" ]; then
+            say_info "发现上游新版本：v${local_ver} → v${remote_ver}，正在自动更新…"
+        else
+            say_info "上游同版本有新提交（${saved_commit:-未知} → ${remote_commit:-未知}），正在自动更新…"
+        fi
+    elif [ -n "$local_ver" ]; then
+        say_info "检测到已安装 v${local_ver}，正在为 profile「${profile}」安装最新版 v${remote_ver}…"
+    else
+        say_info "正在安装 ${DP_INFINITE_DISPLAY} 最新版 v${remote_ver}…"
+    fi
+    dp_install_upstream "$dsh" "$profile" "$remote_ver" "$remote_commit"
+}
+
+# 仅检查更新，不安装
+dp_action_check() {
+    local dsh="$1" pref="${2:-}" profile="" local_ver="" remote_ver="" remote_commit="" saved_commit="" state="" active=0
+    profile="$(dp_resolve_profile "$dsh" "$pref" || true)"
+    state="$(dp_state_dir "$dsh")/state"
+    local_ver="$(dp_installed_version "$dsh" "${profile:-}" || true)"
+    if [ -n "$profile" ] && dp_profile_has_plugin "$dsh" "$profile"; then
+        active=1
+    fi
+    remote_ver="$(dp_fetch_remote_version 20 || true)"
+    if [ -z "$remote_ver" ]; then
+        say_err "检查上游更新失败：无法读取 $(dp_upstream_repo)@$(dp_upstream_ref)（请检查网络）"
+        return 1
+    fi
+    remote_commit="$(dp_fetch_remote_commit 8 || true)"
+    saved_commit="$(dp_state_get UPSTREAM_COMMIT "$state")"
+    echo "上游仓库：$(dp_upstream_repo)@$(dp_upstream_ref)"
+    echo "上游最新：v${remote_ver}${remote_commit:+（${remote_commit}）}"
+    if [ -z "$local_ver" ] || [ "$active" -ne 1 ]; then
+        echo "本机状态：未安装${local_ver:+（存在旧文件 v${local_ver}）}"
+        echo "检查结果：可安装最新版 v${remote_ver}"
+        return 0
+    fi
+    echo "本机已装：v${local_ver}（profile：${profile}）"
+    if [ "$local_ver" = "$remote_ver" ] && { [ -z "$remote_commit" ] || [ "$remote_commit" = "$saved_commit" ]; }; then
+        say_ok "检查结果：已是最新版本。"
+    else
+        say_info "检查结果：上游有更新，可运行「安装 / 更新到最新版」。"
+    fi
+    return 0
+}
+
+# 展示状态
+dp_show_status() {
+    local dsh="$1" pref="${2:-}" profile="" local_ver="" prof_ver="" remote_ver="" remote_commit="" saved_commit="" state="" result="" last_update="" backups=0 active=0
+    profile="$(dp_resolve_profile "$dsh" "$pref" || true)"
+    state="$(dp_state_dir "$dsh")/state"
+    echo "========== ${DP_INFINITE_DISPLAY} 状态 =========="
+    echo "  DSH_HOME：${dsh}"
+    echo "  profile：${profile:-未检测到（需要先安装 DeepSeek Harness）}"
+    local_ver="$(dp_installed_version "$dsh" "${profile:-}" || true)"
+    if [ -n "$profile" ] && dp_profile_has_plugin "$dsh" "$profile"; then
+        active=1
+        prof_ver="$(dp_json_version "$dsh/profiles/$profile/node_modules/$DP_INFINITE_PLUGIN/package.json" || true)"
+    else
+        prof_ver=""
+    fi
+    if [ -z "$local_ver" ] && [ -z "$prof_ver" ]; then
+        echo "  安装状态：未安装"
+    elif [ "$active" -eq 1 ]; then
+        echo "  安装状态：已安装并登记到 profile"
+        echo "  插件版本：v${local_ver:-${prof_ver}}"
+        if [ -n "$local_ver" ] && [ -n "$prof_ver" ] && [ "$local_ver" != "$prof_ver" ]; then
+            echo "  [!] profile 内版本为 v${prof_ver}，与插件目录不一致，可执行「强制重装最新版」修复。"
+        fi
+    else
+        echo "  安装状态：未登记到 profile（插件目录版本：${local_ver:-无}）"
+    fi
+    saved_commit="$(dp_state_get UPSTREAM_COMMIT "$state")"
+    result="$(dp_state_get LAST_RESULT "$state")"
+    last_update="$(dp_state_get LAST_UPDATE "$state")"
+    echo "  上游仓库：$(dp_upstream_repo)@$(dp_upstream_ref)"
+    remote_ver="$(dp_fetch_remote_version 10 || true)"
+    remote_commit="$(dp_fetch_remote_commit 6 || true)"
+    if [ -n "$remote_ver" ]; then
+        echo "  上游最新：v${remote_ver}${remote_commit:+（${remote_commit}）}"
+        if [ "$active" -eq 1 ] && [ "$local_ver" = "$remote_ver" ] && { [ -z "$remote_commit" ] || [ "$remote_commit" = "$saved_commit" ]; }; then
+            echo "  更新状态：已是最新"
+        elif [ "$active" -eq 1 ]; then
+            echo "  更新状态：有更新可用（打开菜单会自动更新，或选「安装 / 更新到最新版」）"
+        else
+            echo "  更新状态：尚未安装"
+        fi
+    else
+        echo "  上游最新：暂时获取失败（网络不可用）"
+    fi
+    if [ -d "$dsh/plugin-backups" ]; then
+        backups="$(ls -1 "$dsh/plugin-backups" 2>/dev/null | wc -l | tr -d ' ')"
+        echo "  历史备份：${backups} 个（${dsh}/plugin-backups）"
+    fi
+    if [ -n "$result" ]; then
+        echo "  上次操作：${result}${last_update:+（时间戳 ${last_update}）}"
+    fi
+    if [ "$result" = "rolled-back" ]; then
+        echo "  提示：已手动回滚，自动更新暂停；选择「安装 / 更新到最新版」可恢复跟随上游。"
+    fi
+    echo "=============================================="
+}
+
+# 列出可回滚的备份
+dp_list_backups() {
+    local dsh="$1" d="" v="" n=0
+    echo "回滚点（${dsh}/plugin-backups）："
+    if [ -d "$dsh/plugin-backups" ]; then
+        for d in "$dsh"/plugin-backups/*; do
+            [ -d "$d" ] || continue
+            v=""
+            if [ -f "$d/plugins/$DP_INFINITE_PLUGIN/package.json" ]; then
+                v="$(dp_json_version "$d/plugins/$DP_INFINITE_PLUGIN/package.json" || true)"
+            fi
+            printf '  %s  v%s\n' "${d##*/}" "${v:-?}"
+            n=$((n + 1))
+        done
+    fi
+    if [ "$n" -eq 0 ]; then
+        echo "  （还没有回滚点：首次安装/更新时会自动备份）"
+    fi
+    return 0
+}
+
+# 回滚：dp_action_rollback <dsh_home> <pref> [stamp]
+dp_action_rollback() {
+    local dsh="$1" pref="${2:-}" stamp="${3:-}" profile="" tmp="" rc=0 logdir="" log="" new_ver="" state="" rver="" rcommit=""
+    profile="$(dp_resolve_profile "$dsh" "$pref" || true)"
+    if [ -z "$profile" ]; then
+        say_err "没有可回滚的 profile。"
+        return 1
+    fi
+    dp_list_backups "$dsh"
+    if [ -z "$stamp" ]; then
+        if [ ! -t 0 ]; then
+            say_err "非交互环境下请用：fuwuqi dp --rollback <回滚点>"
+            return 1
+        fi
+        read -rp "请输入要回滚的回滚点（直接回车取消）: " stamp || return 0
+        stamp="$(printf '%s' "$stamp" | tr -d '[:space:]')"
+        [ -n "$stamp" ] || return 0
+    fi
+    case "$stamp" in
+        *[!0-9-]*)
+            say_err "回滚点格式不对：${stamp}（应形如 20261218-103000）"
+            return 1
+            ;;
+    esac
+    if [ ! -d "$dsh/plugin-backups/$stamp" ]; then
+        say_err "回滚点不存在：${dsh}/plugin-backups/${stamp}"
+        return 1
+    fi
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/dpn-rollback.XXXXXX")" || return 1
+    if ! dp_download_upstream_script "install.sh" "$tmp/install.sh"; then
+        rm -rf "$tmp"
+        say_err "下载上游安装器失败（回滚需要它），请检查网络后重试。"
+        return 1
+    fi
+    if ! bash -n "$tmp/install.sh" >/dev/null 2>&1; then
+        rm -rf "$tmp"
+        say_err "上游 install.sh 语法校验未通过，已中止回滚。"
+        return 1
+    fi
+    logdir="$(dp_state_dir "$dsh")"
+    mkdir -p "$logdir" || true
+    log="$logdir/rollback.log"
+    env -u DSH_NODE_EXECUTABLE DSH_HOME="$dsh" bash "$tmp/install.sh" -p "$profile" -r "$stamp" 2>&1 | tee "$log"
+    rc=${PIPESTATUS[0]}
+    rm -rf "$tmp"
+    if [ "$rc" -ne 0 ]; then
+        say_err "回滚失败（退出码 ${rc}），完整日志：${log}"
+        return 1
+    fi
+    state="$logdir/state"
+    new_ver="$(dp_installed_version "$dsh" "$profile" || true)"
+    rver="$(dp_state_get UPSTREAM_VERSION "$state")"
+    rcommit="$(dp_state_get UPSTREAM_COMMIT "$state")"
+    dp_write_state "$dsh" "$new_ver" "$rver" "$rcommit" "$profile" "rolled-back" || true
+    say_ok "已回滚到 ${stamp}（当前版本：v${new_ver:-未知}）；自动更新已暂停，重新选择「安装 / 更新到最新版」可恢复。"
+    return 0
+}
+
+# 卸载：调用上游官方 uninstall.sh（清理插件目录、profile 依赖与 pnpm 锁文件；不删聊天记录）
+dp_action_uninstall() {
+    local dsh="$1" pref="${2:-}" profile="" tmp="" rc=0 logdir="" log="" state=""
+    profile="$(dp_resolve_profile "$dsh" "$pref" || true)"
+    if [ -z "$profile" ]; then
+        say_err "没有找到可卸载的 profile。"
+        return 1
+    fi
+    if [ "${DP_INFINITE_ASSUME_YES:-0}" != "1" ]; then
+        if [ ! -t 0 ]; then
+            say_err "卸载会删除插件并注销 profile 依赖；非交互环境请设置 DP_INFINITE_ASSUME_YES=1 再执行。"
+            return 1
+        fi
+        if ! ask_yes "确定卸载 ${DP_INFINITE_DISPLAY}（profile：${profile}）？备份会保留。[y/N]: " 0; then
+            say_info "已取消卸载。"
+            return 0
+        fi
+    fi
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/dpn-uninstall.XXXXXX")" || return 1
+    if ! dp_download_upstream_script "uninstall.sh" "$tmp/uninstall.sh"; then
+        rm -rf "$tmp"
+        say_err "下载上游卸载脚本失败，请检查网络后重试。"
+        return 1
+    fi
+    if ! bash -n "$tmp/uninstall.sh" >/dev/null 2>&1; then
+        rm -rf "$tmp"
+        say_err "上游 uninstall.sh 语法校验未通过，已中止卸载。"
+        return 1
+    fi
+    logdir="$(dp_state_dir "$dsh")"
+    mkdir -p "$logdir" || true
+    log="$logdir/uninstall.log"
+    env -u DSH_NODE_EXECUTABLE DSH_HOME="$dsh" bash "$tmp/uninstall.sh" -p "$profile" 2>&1 | tee "$log"
+    rc=${PIPESTATUS[0]}
+    rm -rf "$tmp"
+    if [ "$rc" -ne 0 ]; then
+        say_err "卸载脚本执行失败（退出码 ${rc}），完整日志：${log}"
+        return 1
+    fi
+    state="$logdir/state"
+    dp_write_state "$dsh" "" "$(dp_state_get UPSTREAM_VERSION "$state")" "$(dp_state_get UPSTREAM_COMMIT "$state")" "$profile" "uninstalled" || true
+    say_ok "${DP_INFINITE_DISPLAY} 已卸载（聊天记录与插件备份均保留）。"
+    return 0
+}
+
+# 菜单启动时的静默自动更新：只有已经装好 dp无限N 才检查；上游有新版本/新提交就更新到最新。
+dp_auto_update_if_installed() {
+    local dsh="" profile="" local_ver="" remote_ver="" remote_commit="" saved_commit="" state="" result=""
+    [ "${DP_INFINITE_NO_AUTO_UPDATE:-0}" = "1" ] && return 0
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+        return 0
+    fi
+    dsh="$(dp_default_dsh_home)"
+    [ -f "$dsh/plugins/$DP_INFINITE_PLUGIN/package.json" ] || return 0
+    profile="$(dp_resolve_profile "$dsh" "" || true)"
+    [ -n "$profile" ] || return 0
+    dp_profile_has_plugin "$dsh" "$profile" || return 0
+    state="$(dp_state_dir "$dsh")/state"
+    result="$(dp_state_get LAST_RESULT "$state")"
+    [ "$result" = "rolled-back" ] && return 0
+    local_ver="$(dp_json_version "$dsh/plugins/$DP_INFINITE_PLUGIN/package.json" || true)"
+    [ -n "$local_ver" ] || return 0
+    remote_ver="$(dp_fetch_remote_version 6 || true)"
+    [ -n "$remote_ver" ] || return 0
+    remote_commit="$(dp_fetch_remote_commit 5 || true)"
+    saved_commit="$(dp_state_get UPSTREAM_COMMIT "$state")"
+    if [ "$local_ver" = "$remote_ver" ] && { [ -z "$remote_commit" ] || [ "$remote_commit" = "$saved_commit" ]; }; then
+        dp_write_state "$dsh" "$local_ver" "$remote_ver" "$remote_commit" "$profile" "up-to-date" >/dev/null 2>&1 || true
+        return 0
+    fi
+    if [ "$local_ver" != "$remote_ver" ]; then
+        say_info "检测到 ${DP_INFINITE_DISPLAY} 上游有新版本（v${local_ver} → v${remote_ver}），正在自动更新…"
+    else
+        say_info "检测到 ${DP_INFINITE_DISPLAY} 上游有新提交（v${remote_ver}），正在自动更新…"
+    fi
+    dp_install_upstream "$dsh" "$profile" "$remote_ver" "$remote_commit"
+}
+
+dp_usage() {
+    cat <<'DP_HELP'
+dp无限N —— 无限N代（dsh-infinite-gen-n）安装 / 自动更新管理
+
+用法：
+  fuwuqi dp                         打开 dp无限N 管理菜单（交互）
+  fuwuqi dp --update               检查上游，有更新就更新到最新版；未安装则安装
+  fuwuqi dp --force                强制重装上游最新版（同版本也覆盖）
+  fuwuqi dp --check                只检查是否有更新，不安装
+  fuwuqi dp --status               查看本机安装状态与上游版本
+  fuwuqi dp --backups              列出可回滚的备份点
+  fuwuqi dp --rollback <时间戳>     回滚到指定备份点（回滚后暂停自动更新）
+  fuwuqi dp --uninstall            卸载 dp无限N（保留聊天记录与备份）
+选项：
+  -p, --profile <名字>             指定 DSH profile（默认自动探测，如 desktop / web）
+      --home <目录>                指定 DSH_HOME（默认自动探测，通常是 ~/.dsh）
+环境变量：
+  DP_INFINITE_REPO / DP_INFINITE_REF   覆盖上游仓库 / 分支（默认 Minglink/dsh-infinite-gen-n 的 main）
+  DP_INFINITE_NO_AUTO_UPDATE=1         本次不自动更新（打开菜单时）
+DP_HELP
+}
+
+# 入口：fuwuqi dp / 菜单 13
+manage_dp_infinite_n() {
+    local mode="menu" profile_pref="" dsh_arg="" rollback_stamp="" dsh="" c=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -p|--profile)
+                profile_pref="${2:-}"; shift 2 || { shift; break; } ;;
+            --profile=*)
+                profile_pref="${1#--profile=}"; shift ;;
+            --home)
+                dsh_arg="${2:-}"; shift 2 || { shift; break; } ;;
+            --home=*)
+                dsh_arg="${1#--home=}"; shift ;;
+            --update|update|install)
+                mode="update"; shift ;;
+            --force|-N|force)
+                mode="force"; shift ;;
+            --check|check)
+                mode="check"; shift ;;
+            --status|status)
+                mode="status"; shift ;;
+            --backups|--list-backups|backups)
+                mode="backups"; shift ;;
+            --rollback|rollback)
+                mode="rollback"; rollback_stamp="${2:-}"; shift 2 || { shift; break; } ;;
+            --uninstall|uninstall)
+                mode="uninstall"; shift ;;
+            -h|--help|help)
+                dp_usage; return 0 ;;
+            *)
+                say_err "未知参数：$1"
+                dp_usage
+                return 2 ;;
+        esac
+    done
+    [ -n "$dsh_arg" ] && dsh="$dsh_arg"
+    [ -n "$dsh" ] || dsh="$(dp_default_dsh_home)"
+
+    case "$mode" in
+        update) dp_action_update "$dsh" "$profile_pref" "auto" ;;
+        force) dp_action_update "$dsh" "$profile_pref" "force" ;;
+        check) dp_action_check "$dsh" "$profile_pref" ;;
+        status) dp_show_status "$dsh" "$profile_pref" ;;
+        backups) dp_list_backups "$dsh" ;;
+        rollback) dp_action_rollback "$dsh" "$profile_pref" "$rollback_stamp" ;;
+        uninstall) dp_action_uninstall "$dsh" "$profile_pref" ;;
+        menu)
+            if [ ! -t 0 ]; then
+                dp_action_update "$dsh" "$profile_pref" "auto"
+                return $?
+            fi
+            while true; do
+                echo ""
+                echo "========== ${DP_INFINITE_DISPLAY} =========="
+                echo " 上游：$(dp_upstream_repo)@$(dp_upstream_ref)（自动跟随最新）"
+                echo " 1. 安装 / 更新到最新版"
+                echo " 2. 强制重装最新版"
+                echo " 3. 检查更新"
+                echo " 4. 查看安装状态"
+                echo " 5. 查看备份 / 回滚"
+                echo " 6. 卸载 ${DP_INFINITE_DISPLAY}"
+                echo " 0. 返回"
+                echo "=================================="
+                read -rp "请选择 [0-6]: " c || return 0
+                c="$(printf '%s' "$c" | tr -d '[:space:]')"
+                case "$c" in
+                    1) dp_action_update "$dsh" "$profile_pref" "auto" || true; pause || return 0 ;;
+                    2) dp_action_update "$dsh" "$profile_pref" "force" || true; pause || return 0 ;;
+                    3) dp_action_check "$dsh" "$profile_pref" || true; pause || return 0 ;;
+                    4) dp_show_status "$dsh" "$profile_pref" || true; pause || return 0 ;;
+                    5)
+                        rollback_stamp=""
+                        dp_list_backups "$dsh"
+                        read -rp "输入要回滚的时间戳（直接回车取消）: " rollback_stamp || return 0
+                        rollback_stamp="$(printf '%s' "$rollback_stamp" | tr -d '[:space:]')"
+                        if [ -n "$rollback_stamp" ]; then
+                            dp_action_rollback "$dsh" "$profile_pref" "$rollback_stamp" || true
+                        fi
+                        pause || return 0
+                        ;;
+                    6) dp_action_uninstall "$dsh" "$profile_pref" || true; pause || return 0 ;;
+                    0|q|Q) return 0 ;;
+                    *) say_err "请输入 0~6 的数字" ;;
+                esac
+            done
+            ;;
+        *) return 2 ;;
+    esac
+}
+
 # ==================== 主菜单 ====================
 show_menu() {
     local c=""
+    dp_auto_update_if_installed || true
     while true; do
         echo ""
         echo "========== 服务器工具箱 =========="
@@ -12887,9 +13746,10 @@ show_menu() {
         echo "10. 甲骨文保活"
         echo "11. 配置 Codex CLI"
         echo "12. 彻底清理本机 Codex"
+        echo "13. dp无限N"
         echo " 0. 退出"
         echo "=================================="
-        read -rp "请选择 [0-12]: " c || { say_info "输入已结束，退出菜单"; return 0; }
+        read -rp "请选择 [0-13]: " c || { say_info "输入已结束，退出菜单"; return 0; }
         c="$(printf '%s' "$c" | tr -d '[:space:]')"
         case "$c" in
             1) check_server || true ;;
@@ -12904,8 +13764,9 @@ show_menu() {
             10) manage_oracle_keepalive || true ;;
             11) configure_codex_cli || true; pause || return 0 ;;
             12) purge_codex_all || true; pause || return 0 ;;
+            13) manage_dp_infinite_n || true; pause || return 0 ;;
             0) say_info "再见"; exit 0 ;;
-            *) say_err "请输入 0~12 的数字" ;;
+            *) say_err "请输入 0~13 的数字" ;;
         esac
     done
 }
@@ -13000,6 +13861,12 @@ main() {
             install_shortcut || true
             purge_codex_all "$@"
             ;;
+        dp|dpn|dp无限N|infinite|infinite-gen-n)
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
+            install_shortcut || true
+            manage_dp_infinite_n "$@"
+            ;;
         ""|menu)
             self_update_if_installed "auto" "$@"
             if [ ! -t 0 ]; then
@@ -13012,7 +13879,7 @@ main() {
             show_menu
             ;;
         *)
-            say_err "未知参数：${action}（可用：check / password / agy / codex / codex-clean / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / usb / oracle / ai-clean / update）"
+            say_err "未知参数：${action}（可用：check / password / agy / codex / codex-clean / dp / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / usb / oracle / ai-clean / update）"
             exit 1
             ;;
     esac
