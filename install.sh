@@ -10255,14 +10255,21 @@ manage_oracle_keepalive() {
 }
 
 # ==================== 11. 配置 Codex CLI ====================
-codex_find_bin() {
-    local user="$1" home_dir="$2" found="" cand="" latest=""
+# 以目标用户实际启动，排除缺少 Node、平台包损坏或同名的其他命令。
+codex_cli_version() {
+    local user="$1" bin="$2" version=""
+    version="$(run_as_user "$user" "$(printf '%q --version 2>/dev/null' "$bin")" </dev/null)" || return 1
+    version="$(printf '%s\n' "$version" | tr -d '\r' | tail -n 1)"
+    case "$version" in
+        "codex-cli "[0-9]*) printf '%s\n' "$version" ;;
+        *) return 1 ;;
+    esac
+}
+
+codex_bin_candidates() {
+    local user="$1" home_dir="$2" found="" cand=""
     found="$(run_as_user "$user" 'command -v codex 2>/dev/null || true' | tail -n 1 | tr -d '\r')"
-    if [ -n "$found" ] && [ -x "$found" ] && [ ! -d "$found" ]; then
-        printf '%s\n' "$found"
-        return 0
-    fi
-    for cand in \
+    for cand in "$found" \
         "${home_dir}/.local/bin/codex" \
         "${home_dir}/.npm-global/bin/codex" \
         "${home_dir}/.volta/bin/codex" \
@@ -10274,23 +10281,25 @@ codex_find_bin() {
         /opt/homebrew/bin/codex \
         /usr/local/bin/codex \
         /usr/bin/codex; do
-        if [ -x "$cand" ] && [ ! -d "$cand" ]; then
-            printf '%s\n' "$cand"
-            return 0
-        fi
+        [ -f "$cand" ] && [ -x "$cand" ] && printf '%s\n' "$cand"
     done
     for cand in \
         "${home_dir}"/.nvm/versions/node/*/bin/codex \
         "${home_dir}"/.fnm/node-versions/*/installation/bin/codex \
         "${home_dir}"/.asdf/installs/nodejs/*/bin/codex; do
-        if [ -x "$cand" ] && [ ! -d "$cand" ]; then
-            latest="$cand"
+        [ -f "$cand" ] && [ -x "$cand" ] && printf '%s\n' "$cand"
+    done | sort -r
+}
+
+codex_find_bin() {
+    local user="$1" home_dir="$2" mode="${3:-verify}" cand=""
+    while IFS= read -r cand; do
+        # 菜单 12 复检残留时不执行任何待清理的文件。
+        if [ "$mode" = "files-only" ] || codex_cli_version "$user" "$cand" >/dev/null; then
+            printf '%s\n' "$cand"
+            return 0
         fi
-    done
-    if [ -n "$latest" ]; then
-        printf '%s\n' "$latest"
-        return 0
-    fi
+    done < <(codex_bin_candidates "$user" "$home_dir" | awk '!seen[$0]++')
     return 1
 }
 
@@ -10340,6 +10349,31 @@ codex_node_major_ok() {
     [ "$node_major" -ge 18 ]
 }
 
+codex_install_standalone() {
+    local user="$1" home_dir="$2" installer="" login_shell="" cmd="" rc=1
+    local url="https://chatgpt.com/codex/install.sh"
+    installer="$(mktemp)" || return 1
+    say_info "正在为 ${user} 安装官方独立版 Codex CLI（无需 Node.js）…"
+    # 先完整下载，再用目标用户执行。通过 stdin 传递脚本，避免 sudo 下临时文件不可读。
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 10 --max-time 60 -o "$installer" "$url" && rc=0
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T 60 -t 1 -O "$installer" "$url" && rc=0
+    fi
+    if [ "$rc" -ne 0 ] || [ "$(head -n 1 "$installer")" != '#!/bin/sh' ]; then
+        rm -f "$installer"
+        return 1
+    fi
+    # 官方安装器按 SHELL 选择 PATH 配置文件，不能沿用 sudo 调用者的家目录或 shell。
+    login_shell="$(python3 -c 'import pwd,sys; print(pwd.getpwnam(sys.argv[1]).pw_shell)' "$user")"
+    cmd="$(printf 'HOME=%q SHELL=%q CODEX_HOME=%q CODEX_INSTALL_DIR=%q CODEX_NON_INTERACTIVE=1 sh -s' \
+        "$home_dir" "${login_shell:-/bin/sh}" "$home_dir/.codex" "$home_dir/.local/bin")"
+    run_as_user "$user" "$cmd" < "$installer"
+    rc=$?
+    rm -f "$installer"
+    [ "$rc" -eq 0 ] && codex_cli_version "$user" "$home_dir/.local/bin/codex" >/dev/null
+}
+
 codex_install_via_npm() {
     local user="$1" home_dir="$2" npm_bin="$3" npm_dir=""
     npm_dir="$(dirname "$npm_bin")"
@@ -10347,8 +10381,9 @@ codex_install_via_npm() {
     if run_as_user "$user" "$(printf 'PATH=%q:"$PATH" %q install -g @openai/codex@latest' "$npm_dir" "$npm_bin")"; then
         codex_find_bin "$user" "$home_dir" >/dev/null 2>&1 && return 0
     fi
-    if [ "$(id -u)" -eq 0 ] && PATH="${npm_dir}:${PATH}" "$npm_bin" install -g @openai/codex@latest; then
-        codex_find_bin "$user" "$home_dir" >/dev/null 2>&1 && return 0
+    # 全局目录不可写时仍以目标用户身份安装，避免用 root 执行用户目录中的 npm。
+    if run_as_user "$user" "$(printf 'PATH=%q:"$PATH" %q install -g --prefix %q @openai/codex@latest' "$npm_dir" "$npm_bin" "$home_dir/.local")"; then
+        codex_cli_version "$user" "$home_dir/.local/bin/codex" >/dev/null && return 0
     fi
     return 1
 }
@@ -10459,7 +10494,7 @@ codex_install_from_github() {
     fi
     rm -rf "$tmp_dir"
 
-    if ! run_as_user "$user" "$(printf '%q --version >/dev/null 2>&1' "$dest_bin")"; then
+    if ! codex_cli_version "$user" "$dest_bin" >/dev/null; then
         say_warn "已写入 ${dest_bin}，但校验运行失败。"
         return 1
     fi
@@ -10475,6 +10510,19 @@ codex_install_or_update() {
     local os_name="" npm_bin="" brew_bin="" has_npm=0 has_brew=0 install_choice=""
     os_name="$(uname -s 2>/dev/null || echo "")"
 
+    if [ -z "$current_bin" ]; then
+        if codex_install_standalone "$user" "$home_dir"; then
+            return 0
+        fi
+        say_warn "官方独立版安装或启动失败，正在尝试其他安装方式…"
+    elif ! ask_yes "是否顺便将 Codex CLI 更新到最新版本？[y/N]: " 0; then
+        return 0
+    elif [ "$current_bin" -ef "$home_dir/.codex/packages/standalone/current/bin/codex" ]; then
+        codex_install_standalone "$user" "$home_dir" && return 0
+        say_warn "独立版更新失败，将重新检查已有版本。"
+        return 1
+    fi
+
     npm_bin="$(codex_find_tool "$user" "$home_dir" npm || true)"
     if [ -n "$npm_bin" ] && codex_node_major_ok "$user" "$npm_bin"; then
         has_npm=1
@@ -10484,9 +10532,8 @@ codex_install_or_update() {
         [ -n "$brew_bin" ] && has_brew=1
     fi
 
-    # 本机尚未安装 Codex CLI：自动检测并安装最新版本（npm -> Homebrew -> GitHub 官方预编译二进制）
+    # 官方独立版不可用时依次尝试其他安装渠道。
     if [ -z "$current_bin" ]; then
-        say_info "本机尚未安装 Codex CLI，正在自动安装最新版本…"
         if [ "$has_npm" -eq 1 ]; then
             if codex_install_via_npm "$user" "$home_dir" "$npm_bin"; then
                 say_ok "Codex CLI 已通过 npm 自动安装完成。"
@@ -10504,14 +10551,7 @@ codex_install_or_update() {
         if codex_install_from_github "$user" "$home_dir" "$group"; then
             return 0
         fi
-        say_warn "自动安装 Codex CLI 未成功（可能是网络问题），将继续写入配置文件（装好 codex 后自动生效）。"
-        say_info "也可手动安装：npm install -g @openai/codex@latest"
         return 1
-    fi
-
-    # 已安装时仅可选更新
-    if ! ask_yes "是否顺便将 Codex CLI 更新到最新版本？[y/N]: " 0; then
-        return 0
     fi
 
     if [ "$has_npm" -eq 1 ] && [ "$has_brew" -eq 1 ]; then
@@ -10594,7 +10634,8 @@ def read_account_limits():
     # Codex 状态栏读取上限为 5 秒。仅向本次启动的官方 CLI 查询，不读取登录凭据或历史会话。
     deadline = time.monotonic() + 4
     try:
-        with subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE,
+        codex_bin = sys.argv[1] if len(sys.argv) > 1 else "codex"
+        with subprocess.Popen([codex_bin, "app-server"], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
             try:
                 client = {"name": "box_quota", "version": "1.1"}
@@ -10772,15 +10813,19 @@ configure_codex_cli() {
     # 1. 自动检测 Codex CLI：未安装则自动安装，已安装则可选更新
     codex_bin="$(codex_find_bin "$user" "$home_dir" || true)"
     if [ -n "$codex_bin" ]; then
-        codex_ver="$(run_as_user "$user" "$(printf '%q --version 2>/dev/null || true' "$codex_bin")" | head -n 1 | tr -d '\r')"
-        say_ok "检测到 Codex CLI：${codex_bin}${codex_ver:+（${codex_ver}）}"
+        say_ok "检测到可用的 Codex CLI：${codex_bin}"
     else
-        say_warn "当前未检测到 codex 命令，准备自动安装最新版本。"
+        say_info "未检测到可正常启动的 Codex CLI，准备自动安装最新版本。"
     fi
-    codex_install_or_update "$user" "$home_dir" "$group" "$codex_bin" || true
+    # 更新失败后仍可使用旧版。首次安装、更新和跳过更新都必须通过最终启动检查。
+    if ! codex_install_or_update "$user" "$home_dir" "$group" "$codex_bin"; then
+        say_warn "安装或更新未完成，正在检查是否有可用的 Codex CLI。"
+    fi
     codex_bin="$(codex_find_bin "$user" "$home_dir" || true)"
-    if [ -n "$codex_bin" ]; then
-        codex_ver="$(run_as_user "$user" "$(printf '%q --version 2>/dev/null || true' "$codex_bin")" | head -n 1 | tr -d '\r')"
+    if [ -z "$codex_bin" ] || ! codex_ver="$(codex_cli_version "$user" "$codex_bin")"; then
+        say_err "用户 ${user} 的 Codex CLI 安装或启动失败，已停止配置，未写入配置文件和密钥。"
+        say_info "请检查网络及安装目录权限，或手动安装后重试：npm install -g @openai/codex@latest"
+        return 1
     fi
 
     # 2. 读取已有 config.toml 状态
@@ -11042,7 +11087,7 @@ PY_READ_CODEX_CFG
     cfg_out="$("$py_bin" - "$config_file" \
         "$provider_mode" "$prov_name" "$prov_url" "$prov_env_key" "$prov_wire_api" \
         "$selected_model" "$selected_effort" "$selected_approval" "$selected_sandbox" "$workspace_net" \
-        "$cua_enable" "$cua_home" "$cua_bin" <<'PY_UPDATE_CODEX_TOML'
+        "$cua_enable" "$cua_home" "$cua_bin" "$codex_bin" <<'PY_UPDATE_CODEX_TOML'
 import datetime
 import json
 import os
@@ -11065,6 +11110,7 @@ workspace_net = sys.argv[11] == "1"
 cua_enable = sys.argv[12] == "1"
 cua_home = sys.argv[13]
 cua_bin = sys.argv[14]
+codex_bin = sys.argv[15]
 
 def toml_str(val: str) -> str:
     return json.dumps(val, ensure_ascii=False)
@@ -11181,7 +11227,7 @@ if cua_enable and cua_bin:
 
 tables = upsert_table(tables, "[mcp_servers.box-quota]", [
     "command = " + toml_str(sys.executable),
-    "args = [" + toml_str(str(cfg_path.with_name("box-quota.py"))) + "]",
+    "args = " + json.dumps([str(cfg_path.with_name("box-quota.py")), codex_bin], ensure_ascii=False),
 ])
 tables = configure_tui(tables, "[tui]", {
     "status_line_provider": '{ server = "box-quota", tool = "quota" }',
@@ -11336,14 +11382,17 @@ PY_UPDATE_CODEX_AGENTS
     [ -f "$auth_file" ] && chmod 600 "$auth_file" 2>/dev/null || true
     [ -f "$agents_file" ] && chmod 644 "$agents_file" 2>/dev/null || true
 
+    # --version 不读取配置，用只读子命令验证目标用户确实可以加载新配置。
+    if ! run_as_user "$user" "$(printf 'cd %q && CODEX_HOME=%q %q features list >/dev/null' "$home_dir" "$codex_dir" "$codex_bin")" </dev/null; then
+        say_err "已安装 Codex CLI，但加载配置失败，请检查 ${config_file} 及上方错误。"
+        [ -n "$cfg_backup" ] && echo "  - 旧配置备份：${cfg_backup}"
+        return 1
+    fi
+
     # 13. 总结输出
     echo ""
     say_ok "Codex CLI 配置完成："
-    if [ -n "$codex_bin" ]; then
-        echo "  - Codex CLI：${codex_bin}${codex_ver:+（${codex_ver}）}"
-    else
-        echo "  - Codex CLI：未安装（后续安装 npm install -g @openai/codex@latest 即可直接读取本配置）"
-    fi
+    echo "  - Codex CLI：${codex_bin}（${codex_ver}）"
     case "$cfg_state" in
         created)   echo "  - 配置文件：${config_file}（新建）" ;;
         updated)   echo "  - 配置文件：${config_file}（已更新）" ;;
@@ -11373,11 +11422,19 @@ PY_UPDATE_CODEX_AGENTS
     if [ "$cua_enable" -eq 1 ]; then
         echo "  - CuaDriver MCP：已写入 [mcp_servers.cua-driver]（${cua_bin}）"
     fi
-    if [ "$provider_mode" = "official" ] && [ -z "$prov_api_key" ] && [ ! -s "$auth_file" ] && [ -n "$codex_bin" ]; then
-        say_info "下一步：在终端运行 codex login 完成账号登录，然后运行 codex 开始使用。"
-    else
-        say_info "下一步：如当前已打开 codex，请退出重开使最新配置生效。"
+    local launch_cmd=""
+    printf -v launch_cmd '%q' "$codex_bin"
+    if ! run_as_user "$user" "$(printf '[ "$(command -v codex)" -ef %q ]' "$codex_bin")"; then
+        say_info "新装后请重新打开终端。当前终端可直接使用下方完整路径。"
+        printf '  当前终端切换到此版本：export PATH=%q:"$PATH"\n' "${codex_bin%/*}"
     fi
+    if [ -z "$prov_api_key" ] && [ ! -s "$auth_file" ] && {
+        [ "$provider_mode" = "official" ] ||
+        { [ "$provider_mode" = "keep" ] && [ "${cur_provider:-openai}" = "openai" ]; }
+    }; then
+        say_info "首次使用请以 ${user} 身份登录：${launch_cmd} login"
+    fi
+    say_info "以 ${user} 身份启动 Codex：${launch_cmd}"
     return 0
 }
 
@@ -12861,7 +12918,7 @@ PY_CODEX_PURGE_ENGINE
     # 第 7 步：清理后复检
     echo ""
     local leftover_bin=""
-    leftover_bin="$(codex_find_bin "$user" "$home_dir" || true)"
+    leftover_bin="$(codex_find_bin "$user" "$home_dir" files-only || true)"
     if [ -z "$leftover_bin" ] && [ ! -e "${home_dir}/.codex" ] && [ ! -e "/Applications/Codex.app" ] && [ ! -e "/Applications/ChatGPT.app" ]; then
         say_ok "复检通过：本机 Codex CLI、桌面客户端、本地配置与浏览器登录/缓存痕迹已彻底清理完毕。"
     else
