@@ -223,7 +223,7 @@ check "个性化偏好 preferences.json 逐字节保留" "cmp -s '$W/storage/use
 check "SOUL.md 与 wb-patcher-guard 脚本逐字节保留" "cmp -s '$W/user-demo-personal/SOUL.md' '$WORK/before/SOUL.md' && cmp -s '$W/wb-patcher-guard/wb_guard_hook.py' '$WORK/before/guard.py'"
 check "IDENTITY/USER/workspace-state/根 MEMORY/插件/Skills/外观/Cookies/LocalStorage/Preferences 保留" "[ -s '$W/user-demo-personal/IDENTITY.md' ] && [ -s '$W/user-demo-personal/USER.md' ] && [ -s '$W/user-demo-personal/workspace-state.json' ] && [ -s '$W/MEMORY.md' ] && [ -s '$W/plugins/installed_plugins.json' ] && [ -s '$W/skills/my-skill/SKILL.md' ] && [ -s '$W/appearance-resources/theme-demo/skin.css' ] && grep -q 'COOKIES_LOGIN_KEEP' '$W/app/session/Cookies' && grep -q 'LOCAL_STORAGE_PREF_KEEP' '$W/app/session/Local Storage/leveldb/KEEP' && grep -q 'SESSION_PREFS_KEEP' '$W/app/session/Preferences'"
 check "系统 Library 偏好、WorkBuddyPatcher 备份与应用本体在历史清理后仍保留" "grep -q 'PREFERENCE_KEEP' '$HOME/Library/Preferences/com.tencent.workbuddy.mac.plist' && grep -q 'patcher backup' '$HOME/Library/Application Support/WorkBuddyPatcher/backups/demo/bak.tpl' && [ -s '$ROOT/Applications/WorkBuddy.app/Contents/Info.plist' ]"
-check "ddy∞N 自身的徽标/缓存/状态在历史清理后保留" "grep -q 'DDY_CACHE_SHOULD_GO' '$HOME/.local/share/fuwuqi/ddy-infinite-n/cache.bin' && grep -q 'DDY_STATE_SHOULD_GO' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
+check "Workbuddy开启无限N 自身的徽标/缓存/状态在历史清理后保留" "grep -q 'DDY_CACHE_SHOULD_GO' '$HOME/.local/share/fuwuqi/ddy-infinite-n/cache.bin' && grep -q 'DDY_STATE_SHOULD_GO' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
 python3 - "$W/workbuddy.db" <<'PY' > "$WORK/db-after-history.txt"
 import sqlite3, sys
 conn = sqlite3.connect(sys.argv[1])
@@ -250,7 +250,7 @@ PYFIXTURE
 purge_workbuddy_all --dry-run > "$WORK/uninstall-dry.out" 2>&1
 UD_RC=$?
 check "彻底卸载 --dry-run 返回成功" "[ '$UD_RC' -eq 0 ]" "rc=$UD_RC"
-check "预演列出应用本体/WorkBuddy数据/项目/Library缓存/LaunchAgent" "grep -q '应用程序包.*WorkBuddy.app' '$WORK/uninstall-dry.out' && grep -q '用户目录 (.workbuddy)' '$WORK/uninstall-dry.out' && grep -q 'ddy∞N 后台自动更新 LaunchAgent' '$WORK/uninstall-dry.out' && grep -q 'WorkBuddyPatcher' '$WORK/uninstall-dry.out' && grep -q '应用缓存' '$WORK/uninstall-dry.out'"
+check "预演列出应用本体/WorkBuddy数据/项目/Library缓存/LaunchAgent" "grep -q '应用程序包.*WorkBuddy.app' '$WORK/uninstall-dry.out' && grep -q '用户目录 (.workbuddy)' '$WORK/uninstall-dry.out' && grep -q 'Workbuddy开启无限N 后台自动更新 LaunchAgent' '$WORK/uninstall-dry.out' && grep -q 'WorkBuddyPatcher' '$WORK/uninstall-dry.out' && grep -q '应用缓存' '$WORK/uninstall-dry.out'"
 check "预演列出外部目录但声明不删" "grep -q '安全提示' '$WORK/uninstall-dry.out' && grep -q '$ROOT/external-mycode' '$WORK/uninstall-dry.out'"
 check "预演不关闭客户端、不删任何内容" "[ '$CLOSE_CALLS' -eq '$CLOSE_BEFORE' ] && [ -s '$ROOT/Applications/WorkBuddy.app/Contents/Info.plist' ] && [ -s '$W/settings.json' ] && [ -s '$HOME/.local/share/fuwuqi/ddy-infinite-n/cache.bin' ]"
 purge_workbuddy_all </dev/null > "$WORK/uninstall-notty.out" 2>&1
@@ -260,7 +260,7 @@ echo "== 菜单16 彻底卸载：正式执行与复检 =="
 purge_workbuddy_all --yes > "$WORK/uninstall.out" 2>&1
 UN_RC=$?
 check "彻底卸载执行返回成功" "[ '$UN_RC' -eq 0 ]" "rc=$UN_RC"
-check "卸载前停止 WorkBuddy 并移除 ddy∞N 后台守护" "[ '$CLOSE_CALLS' -eq $((CLOSE_BEFORE + 1)) ] && [ '$WATCH_REMOVE_CALLS' -eq 1 ]"
+check "卸载前停止 WorkBuddy 并移除 Workbuddy开启无限N 后台守护" "[ '$CLOSE_CALLS' -eq $((CLOSE_BEFORE + 1)) ] && [ '$WATCH_REMOVE_CALLS' -eq 1 ]"
 check "输出删除统计与复检通过" "grep -q '已删除 .*WorkBuddy' '$WORK/uninstall.out' && grep -q '复检通过：未发现 WorkBuddy' '$WORK/uninstall.out'"
 check "应用本体、~/Applications 副本、废纸篓副本全部删除" "[ ! -e '$ROOT/Applications/WorkBuddy.app' ] && [ ! -e '$HOME/Applications/WorkBuddy AI.app' ] && [ ! -e '$HOME/.Trash/WorkBuddy.app' ]"
 check "~/.workbuddy*（含 API/auth/项目/设置）全部删除" "[ ! -e '$W' ] && [ ! -e '$HOME/.workbuddy-key-fallback' ] && [ ! -e '$HOME/.workbuddy-key-fallback-dir' ]"
@@ -269,7 +269,7 @@ for rel in "Application Support/com.tencent.workbuddy.mac" "Application Support/
     if [ ! -e "$HOME/Library/$rel" ]; then PASS=$((PASS + 1)); else bad "Library 残留: $rel"; fi
 done
 ok "~/Library 下 WorkBuddy/com.tencent.workbuddy*/WorkBuddyPatcher/最近文稿/LaunchAgent 全部删除"
-check "ddy∞N 工具缓存与状态在彻底卸载时删除" "[ ! -e '$HOME/.local/share/fuwuqi/ddy-infinite-n' ] && [ ! -e '$HOME/.local/state/fuwuqi/ddy-infinite-n' ]"
+check "Workbuddy开启无限N 工具缓存与状态在彻底卸载时删除" "[ ! -e '$HOME/.local/share/fuwuqi/ddy-infinite-n' ] && [ ! -e '$HOME/.local/state/fuwuqi/ddy-infinite-n' ]"
 check "临时套接字与 /Users/Shared 的 WorkBuddy 日志删除" "[ ! -e '$ROOT/tmp/workbuddy-sandbox-center-123' ] && [ ! -e '$ROOT/Users/Shared/WorkBuddyCrash.log' ]"
 check "无关应用/用户文件/外部原始代码/系统共享文件/临时文件完整保留" "grep -q 'OTHER_APP_KEEP' '$ROOT/Applications/Other.app/Contents/keep.txt' && grep -q 'UNRELATED_HOME_FILE_KEEP' '$HOME/notes.txt' && grep -q 'EXTERNAL_USER_CODE_KEEP' '$ROOT/external-mycode/keep.txt' && grep -q 'UNRELATED_PREFS_KEEP' '$HOME/Library/Preferences/com.apple.unrelated.plist' && grep -q 'SYSTEM_SHARED_UNRELATED_KEEP' '$ROOT/Users/Shared/unrelated.log' && grep -q 'UNRELATED_TEMP_KEEP' '$ROOT/tmp/keep.tmp'"
 check "外部目录保留在输出提示中" "grep -q '不属于 WorkBuddy 数据，按安全策略未删除' '$WORK/uninstall.out' && grep -q '$ROOT/external-mycode' '$WORK/uninstall.out'"

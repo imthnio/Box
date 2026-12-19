@@ -18,9 +18,9 @@
 #  12. 彻底清理本机 Codex
 #  13. dp无限N（无限N代破甲插件：一键安装，自动跟随上游最新版）
 #  14. 清理DSH聊天记录（清理工作区项目、聊天会话与本机记忆；保留权限与 API 配置）
-#  15. ddy无限N（WorkBuddy 全自动破甲：更新补丁器、注入校验并重启客户端）
+#  15. Workbuddy开启无限N（WorkBuddy 全自动破甲：更新补丁器、注入校验并重启客户端）
 #  16. 彻底卸载 WorkBuddy（应用本体、项目、数据、API/登录凭证、缓存、后台项全部删除）
-#  17. 清理 WorkBuddy 历史项目（清聊天/项目/会话缓存与记忆；保留个性化设置、API 与 ddy无限N）
+#  17. 清理 WorkBuddy 历史项目（清聊天/项目/会话缓存与记忆；保留个性化设置、API 与 Workbuddy开启无限N）
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -14444,13 +14444,13 @@ PY_DSH_CLEAN_ENGINE
     return "$clean_rc"
 }
 
-# ==================== 15. ddy无限N（WorkBuddy 全自动提示词破甲） ====================
+# ==================== 15. Workbuddy开启无限N（WorkBuddy 全自动提示词破甲） ====================
 # 上游：uernamezzj/WorkBuddy-Prompt-Patcher
-# 机制：工具箱在本机托管上游最新 main；选择 ddy无限N 后无需再选任何子菜单：
+# 机制：工具箱在本机托管上游最新 main；选择 Workbuddy开启无限N 后无需再选任何子菜单：
 #       检查并更新上游 → 自动退出 WorkBuddy → 备份并注入六轨+R7/R8/R9 →
 #       校验覆盖矩阵 → macOS 由上游自动 ad-hoc 重签名 → 自动重启 WorkBuddy。
 #       状态、日志与补丁器缓存均在当前桌面用户目录，避免 sudo 后写进 root 家目录。
-DDY_INFINITE_DISPLAY="ddy无限N"
+DDY_INFINITE_DISPLAY="Workbuddy开启无限N"
 DDY_INFINITE_DEFAULT_REPO="uernamezzj/WorkBuddy-Prompt-Patcher"
 DDY_INFINITE_DEFAULT_REF="main"
 
@@ -14897,11 +14897,11 @@ ddy_ensure_python() {
         printf '%s\n' "$py"
         return 0
     fi
-    printf '未检测到 Python 3.8+，正在自动安装（ddy无限N 上游补丁器需要）…\n' >&2
+    printf '未检测到 Python 3.8+，正在自动安装（Workbuddy开启无限N 上游补丁器需要）…\n' >&2
     ddy_install_python "$user" >&2 || true
     py="$(ddy_find_python "$user" || true)"
     if [ -z "$py" ]; then
-        printf '自动安装 Python 3 失败。请先安装 Python 3.8+，再重试 ddy无限N。\n' >&2
+        printf '自动安装 Python 3 失败。请先安装 Python 3.8+，再重试 Workbuddy开启无限N。\n' >&2
         return 1
     fi
     printf '%s\n' "$py"
@@ -15021,7 +15021,7 @@ ddy_preflight_workbuddy() {
     local home="$1" path=""
     path="$(ddy_workbuddy_app_path "$home" || true)"
     if [ -z "$path" ]; then
-        say_err "未在本机检测到桌面版 WorkBuddy（ddy无限N 需要 WorkBuddy 客户端已安装）。"
+        say_err "未在本机检测到桌面版 WorkBuddy（Workbuddy开启无限N 需要 WorkBuddy 客户端已安装）。"
         say_info "请先在安装 WorkBuddy 的 macOS 桌面机上使用；首次使用先启动并登录一次客户端。"
         return 1
     fi
@@ -15102,9 +15102,9 @@ ddy_show_status() {
             && { [ -z "$remote_commit" ] || [ "$saved_commit" = "$remote_commit" ]; }; then
             echo "  更新状态：已是最新"
         elif ddy_source_valid "$install_dir"; then
-            echo "  更新状态：有更新（下次选择 ddy无限N 会自动更新并执行）"
+            echo "  更新状态：有更新（下次选择 Workbuddy开启无限N 会自动更新并执行）"
         else
-            echo "  更新状态：尚未安装（选择 ddy无限N 会自动安装并执行）"
+            echo "  更新状态：尚未安装（选择 Workbuddy开启无限N 会自动安装并执行）"
         fi
     else
         echo "  上游最新：暂时获取失败（网络不可用，已有缓存仍可运行）"
@@ -15166,7 +15166,7 @@ except Exception as exc:
 DDY_REPORT_PY
 }
 
-# ---- ddy无限N 界面标识（注入到 WorkBuddy 的已解包 renderer runtime，由上游重签名一起封章） ----
+# ---- Workbuddy开启无限N 界面标识（注入到 WorkBuddy 的已解包 renderer runtime，由上游重签名一起封章） ----
 # 只改 app.asar.unpacked/renderer/assets/rolldown-runtime-*.js，不动 app.asar。
 # 用起止哨兵幂等追加/剥离，剥离后字节与原文件完全一致；非渲染进程（worker 等）由 JS 守卫直接跳过。
 ddy_prepare_badge_helper() {
@@ -15176,7 +15176,7 @@ ddy_prepare_badge_helper() {
     cat > "$tmp" <<'DDY_BADGE_PY'
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ddy无限N 的 WorkBuddy 可见状态徽标：幂等注入 / 剥离 / 探测。"""
+"""Workbuddy开启无限N 的 WorkBuddy 可见状态徽标：幂等注入 / 剥离 / 探测。"""
 import glob
 import hashlib
 import json
@@ -15194,7 +15194,7 @@ BADGE = r'''/*__DDY_INFINITE_N_BADGE_START__*/
   "use strict";
   if (typeof window === "undefined" || typeof document === "undefined") return;
   var ID = "ddy-infinite-n-badge";
-  var LABEL = "ddy无限N 已开启";
+  var LABEL = "Workbuddy开启无限N 已开启";
   var timer = null;
 
   function createBadge() {
@@ -15489,7 +15489,7 @@ if __name__ == "__main__":
 DDY_BADGE_PY
     if [ ! -s "$tmp" ]; then
         rm -f "$tmp"
-        say_err "写入 ddy无限N 界面标识助手失败：${state_dir}"
+        say_err "写入 Workbuddy开启无限N 界面标识助手失败：${state_dir}"
         return 1
     fi
     mv -f "$tmp" "$state_dir/ddy-badge.py" || { rm -f "$tmp"; return 1; }
@@ -15524,7 +15524,7 @@ ddy_badge_status_text() {
     if [ -z "$app" ]; then
         printf '%s\n' "未检测到 WorkBuddy 客户端"
     elif ddy_badge_active "$home"; then
-        printf '%s\n' "已显示（WorkBuddy 左侧栏「发现」下方常驻「ddy无限N 已开启」）"
+        printf '%s\n' "已显示（WorkBuddy 左侧栏「发现」下方常驻「Workbuddy开启无限N 已开启」）"
     elif [ -z "$(ddy_badge_assets_dir "$app" 2>/dev/null || true)" ]; then
         printf '%s\n' "当前客户端未找到可注入的 renderer 资源"
     else
@@ -15570,7 +15570,7 @@ ddy_resign_macos() {
     fi
 }
 
-# ---- ddy无限N 后台自动跟随上游（独立 nohup 守护进程，不注册 LaunchAgent / 登录项 / 后台活动） ----
+# ---- Workbuddy开启无限N 后台自动跟随上游（独立 nohup 守护进程，不注册 LaunchAgent / 登录项 / 后台活动） ----
 ddy_watch_label() {
     printf '%s\n' "com.fuwuqi.ddy-infinite-n"
 }
@@ -15651,7 +15651,7 @@ ddy_watch_install() {
     rm -f "$pidfile" "$state_dir/watch-runner.sh"
     cat > "$runner" <<'DDY_WATCH_LOOP'
 #!/bin/bash
-# ddy无限N 自动更新守护：普通后台进程，不向 LaunchServices/登录项注册任何条目。
+# Workbuddy开启无限N 自动更新守护：普通后台进程，不向 LaunchServices/登录项注册任何条目。
 printf "%s\n" "$$" > "$DDY_WATCH_PID" || exit 0
 export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export FUWUQI_NO_AUTO_UPDATE=1
@@ -15701,7 +15701,7 @@ DDY_WATCH_LOOP
         say_ok "已启用后台自动更新：每 ${interval} 秒比对上游（独立守护 PID ${newpid}，不注册登录项/后台活动）。"
         return 0
     fi
-    say_warn "后台自动更新守护未能启动；打开工具箱或选择 ddy无限N 时仍会检查上游。"
+    say_warn "后台自动更新守护未能启动；打开工具箱或选择 Workbuddy开启无限N 时仍会检查上游。"
     return 1
 }
 
@@ -15911,7 +15911,7 @@ ddy_action_autorun() {
         if [ "$rc" -eq 0 ]; then
             ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "restored" "" "$home" "" "paused" || true
             ddy_watch_remove "$user" "$home" "$state_dir" || true
-            say_ok "已恢复 WorkBuddy 官方原版并移除「ddy无限N 已开启」界面标识；后台自动更新已暂停。"
+            say_ok "已恢复 WorkBuddy 官方原版并移除「Workbuddy开启无限N 已开启」界面标识；后台自动更新已暂停。"
         else
             ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "failed" "$old_report" "$home" || true
             say_err "恢复失败（退出码 ${rc}），完整日志：${log}"
@@ -15960,7 +15960,7 @@ ddy_action_autorun() {
         ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "deployed" "$report" "$home" "$applied_rev" "$auto_state" || true
         say_ok "${DDY_INFINITE_DISPLAY} 部署完成：补丁已写入并校验通过。"
         if ddy_badge_active "$home"; then
-            say_ok "界面标识已显示：WorkBuddy 左侧栏「发现」与「最近」之间以原生状态条显示「ddy无限N 已开启」。"
+            say_ok "界面标识已显示：WorkBuddy 左侧栏「发现」与「最近」之间以原生状态条显示「Workbuddy开启无限N 已开启」。"
         elif [ "$badge_applied" -eq 1 ]; then
             say_warn "界面标识已写入但回读检测异常；请重启 WorkBuddy 后查看左侧栏「发现」下方。"
         fi
@@ -16088,7 +16088,7 @@ ddy_action_uninstall() {
 
 ddy_usage() {
     cat <<'DDY_HELP'
-ddy无限N —— WorkBuddy 全自动提示词破甲（uernamezzj/WorkBuddy-Prompt-Patcher）
+Workbuddy开启无限N —— WorkBuddy 全自动提示词破甲（uernamezzj/WorkBuddy-Prompt-Patcher）
 
 在工具箱主菜单输入 15，选中即全自动运行，不再询问任何子选项。
 
@@ -16238,10 +16238,10 @@ manage_ddy_infinite_n() {
 
 # ==================== 16/17. WorkBuddy 彻底卸载与历史项目清理 ====================
 # 16. 彻底卸载 WorkBuddy：应用本体、~/.workbuddy*、~/WorkBuddy 项目、Library 用户级数据、缓存、
-#     偏好、日志、临时文件、钥匙串凭证与本工具箱 ddy无限N 守护/缓存全部移除，并做删除后复检。
+#     偏好、日志、临时文件、钥匙串凭证与本工具箱 Workbuddy开启无限N 守护/缓存全部移除，并做删除后复检。
 # 17. 只清历史项目/会话：删除 projects/workspace/会话缓存/日志/对话记忆及 SQLite 会话、空间、
 #     工作区、自动化运行历史；保留 settings.json、auth/keychain、偏好、插件、Skills、SOUL/IDENTITY、
-#     ddy无限N 补丁与界面徽标，效果是“个性化配置都在，但像从未聊过天”。
+#     Workbuddy开启无限N 补丁与界面徽标，效果是“个性化配置都在，但像从未聊过天”。
 
 wbx_make_engine() {
     cat <<'PY_WORKBUDDY_MAINT'
@@ -16674,7 +16674,7 @@ def build_uninstall_plan(home: Path, os_name: str) -> dict:
         ".local/share/fuwuqi/ddy-infinite-n",
         ".local/state/fuwuqi/ddy-infinite-n",
     ):
-        add("ddy无限N 托管文件", home / rel, f"ddy无限N 工具文件 ({rel})")
+        add("Workbuddy开启无限N 托管文件", home / rel, f"Workbuddy开启无限N 工具文件 ({rel})")
     if os_name == "Linux":
         for base in (".config", ".cache", ".local/share", ".local/state"):
             scan_named_children(items, seen, "WorkBuddy 数据、项目与个人配置", home / base, "Linux 应用数据")
@@ -16701,8 +16701,8 @@ def build_uninstall_plan(home: Path, os_name: str) -> dict:
             scan_named_children(items, seen, "macOS Library 用户级数据", lib / base, prefix)
         shared = lib / "Application Support" / "com.apple.sharedfilelist" / "com.apple.LSSharedFileList.ApplicationRecentDocuments"
         scan_named_children(items, seen, "macOS 最近使用项目", shared, "最近文稿记录")
-        # WorkBuddy 的 ddy∞N 后台守护（名字不含 workbuddy，单独点名）
-        add("ddy无限N 托管文件", lib / "LaunchAgents" / "com.fuwuqi.ddy-infinite-n.plist", "ddy∞N 后台自动更新 LaunchAgent")
+        # WorkBuddy 的 Workbuddy开启无限N 后台守护（名字不含 workbuddy，单独点名）
+        add("Workbuddy开启无限N 托管文件", lib / "LaunchAgents" / "com.fuwuqi.ddy-infinite-n.plist", "Workbuddy开启无限N 后台自动更新 LaunchAgent")
         # 废纸篓中残留的 WorkBuddy 应用副本（只看 .Trash 顶层应用名）
         for trashed in sorted((home / ".Trash").glob("*.app")):
             if name_is_workbuddy(trashed.name):
@@ -17001,7 +17001,7 @@ def main() -> int:
             return 1
         print("")
         print(f"✓ 历史清理完成：移除了 {ok_count} 个会话/项目文件或缓存子项，清空 {rows} 行 SQLite 会话/项目记录，释放约 {fmt_bytes(freed)}。")
-        print("✓ 已保留：WorkBuddy 应用、settings.json、登录/API 凭证(auth/keychain)、个性化主题/偏好、已安装插件/Skills/Agents、ddy无限N 破甲设置与徽标。")
+        print("✓ 已保留：WorkBuddy 应用、settings.json、登录/API 凭证(auth/keychain)、个性化主题/偏好、已安装插件/Skills/Agents、Workbuddy开启无限N 破甲设置与徽标。")
         print("✓ 默认工作区目录仍保留为空目录；外部登记的原始代码目录没有被删除。")
         return 0
 
@@ -17100,7 +17100,7 @@ wbx_uninstall_usage() {
 会删除：WorkBuddy 应用本体（含废纸篓副本）、~/.workbuddy* 全部数据（含项目/聊天/API/登录）、~/WorkBuddy 项目、
         ~/Library 下 WorkBuddy/WorkBuddyPatcher/com.tencent.workbuddy* 偏好/缓存/日志/WebKit/HTTPStorage/容器、
         临时文件与套接字、系统级 WorkBuddy 残留、macOS 钥匙串 WorkBuddy 凭证、pkg 收据与 TCC 授权记录，
-        以及本工具箱的 ddy无限N 后台守护（含旧版 LaunchAgent）、缓存与状态。外部登记的非 WorkBuddy 原始代码目录只解除登记、不删。
+        以及本工具箱的 Workbuddy开启无限N 后台守护（含旧版 LaunchAgent）、缓存与状态。外部登记的非 WorkBuddy 原始代码目录只解除登记、不删。
 WBX_UNINSTALL_HELP
 }
 
@@ -17122,7 +17122,7 @@ wbx_clean_usage() {
         会话记忆 memory、附件暂存、编辑器备份、审计/运行日志、会话缓存与侧边栏列表快照、expert-history、
         SQLite 中 sessions/session_*/workspaces/spaces/space_*/automation_runs/automation_*运行状态/buddy_snapshots，
         以及 ~/WorkBuddy 默认工作区里的历史项目文件（可用 --keep-workspace-files 保留）。
-会保留：WorkBuddy 应用与 ddy无限N 补丁/徽标、settings.json、auth/login/keychain/API 凭证、主题/外观等
+会保留：WorkBuddy 应用与 Workbuddy开启无限N 补丁/徽标、settings.json、auth/login/keychain/API 凭证、主题/外观等
         个性化偏好、插件/Skills/Agents/SOUL/IDENTITY/USER/根 MEMORY.md、自动化定义与外部原始代码目录。
 WBX_CLEAN_HELP
 }
@@ -17207,7 +17207,7 @@ purge_workbuddy_all() {
     fi
 
     echo ""
-    say_info "正在停止 WorkBuddy、移除 ddy无限N 后台守护并执行彻底卸载…"
+    say_info "正在停止 WorkBuddy、移除 Workbuddy开启无限N 后台守护并执行彻底卸载…"
     ddy_watch_remove "$user" "$home_dir" "$(ddy_state_dir "$home_dir")" || true
     if ! ddy_close_workbuddy "$user"; then
         rm -f "$engine_py"; ERR_FILE=""
@@ -17325,7 +17325,7 @@ clean_workbuddy_history() {
     rc=$?
     rm -f "$engine_py"; ERR_FILE=""
     if [ "$rc" -eq 0 ]; then
-        say_ok "WorkBuddy 历史项目已清理：个性化设置、API 凭证与 ddy无限N 补丁保持不变。"
+        say_ok "WorkBuddy 历史项目已清理：个性化设置、API 凭证与 Workbuddy开启无限N 补丁保持不变。"
         if [ "$no_restart" -eq 0 ]; then
             ddy_launch_workbuddy "$user" "$home_dir" || true
         else
@@ -17359,7 +17359,7 @@ show_menu() {
         echo "12. 彻底清理本机 Codex"
         echo "13. dp无限N"
         echo "14. 清理DSH聊天记录"
-        echo "15. ddy无限N"
+        echo "15. Workbuddy开启无限N"
         echo "16. 彻底卸载 WorkBuddy"
         echo "17. 清理 WorkBuddy 历史项目"
         echo " 0. 退出"
@@ -17486,7 +17486,7 @@ main() {
             install_shortcut || true
             manage_dp_infinite_n "$@"
             ;;
-        ddy|ddy无限N|ddy-infinite|ddy-infinite-n|ddy∞N)
+        ddy|Workbuddy开启无限N|ddy无限N|ddy∞N|ddy-infinite|ddy-infinite-n)
             shift || true
             self_update_if_installed "auto" "$action" "$@"
             install_shortcut || true

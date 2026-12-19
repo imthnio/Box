@@ -1,5 +1,5 @@
 #!/bin/bash
-# ddy无限N 回归测试：不联网、不触碰真实 WorkBuddy，仅用假上游 + 假补丁器验证完整编排。
+# Workbuddy开启无限N 回归测试：不联网、不触碰真实 WorkBuddy，仅用假上游 + 假补丁器验证完整编排。
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,9 +24,9 @@ unset DDY_INFINITE_HOME DDY_INFINITE_STATE DDY_INFINITE_PYTHON DDY_INFINITE_ASSU
 source "$SOURCE_FILE"
 
 echo "== 静态接线与解析 =="
-check "菜单包含 15. ddy无限N" "grep -q 'echo \"15\\. ddy无限N\"' '$SOURCE_FILE'"
+check "菜单包含 15. Workbuddy开启无限N" "grep -q 'echo \"15\\. Workbuddy开启无限N\"' '$SOURCE_FILE'"
 check "菜单 case 15 直接调用 manage_ddy_infinite_n" "grep -q '^            15) manage_ddy_infinite_n' '$SOURCE_FILE'"
-check "命令分发包含 ddy 别名" "grep -q '^        ddy|ddy无限N|' '$SOURCE_FILE'"
+check "命令分发包含 ddy 别名" "grep -q '^        ddy|Workbuddy开启无限N|' '$SOURCE_FILE'"
 check "macOS 重启 WorkBuddy 前清除 ELECTRON_RUN_AS_NODE/NODE_OPTIONS" "grep -q 'env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS open' '$SOURCE_FILE'"
 check "数组下标切片兼容 bash 3.2（无 mapfile/关联数组）" "! grep -qE 'declare -A|mapfile|readarray' '$SOURCE_FILE'"
 check "版本解析失败返回非零" "! ddy_source_version /nonexistent-ddy-dir >/dev/null 2>&1"
@@ -69,7 +69,7 @@ ddy_prepare_badge_helper "$BADGE_HELPER_STATE"
 check "徽标助手已写入状态目录" "[ -s '$BADGE_HELPER_STATE/ddy-badge.py' ]"
 check "未注入时 status=off" "[ \"\$(python3 '$BADGE_HELPER_STATE/ddy-badge.py' status '$BADGE_ASSETS')\" = off ]"
 python3 "$BADGE_HELPER_STATE/ddy-badge.py" apply "$BADGE_ASSETS" > /dev/null
-check "注入后状态目录外 runtime 含开始/结束哨兵与中文标识" "grep -q '__DDY_INFINITE_N_BADGE_START__' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q '__DDY_INFINITE_N_BADGE_END__' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'ddy无限N 已开启' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
+check "注入后状态目录外 runtime 含开始/结束哨兵与中文标识" "grep -q '__DDY_INFINITE_N_BADGE_START__' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q '__DDY_INFINITE_N_BADGE_END__' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'Workbuddy开启无限N 已开启' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
 check "徽标不拦截鼠标点击" "grep -q 'setProperty(\"pointer-events\", \"none\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
 check "徽标模仿 dp∞N：浅绿半透明底/绿边/6px圆角/11px字/绿色6px圆点" "grep -q 'rgba(34, 197, 94, 0.1)' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'rgba(34, 197, 94, 0.4)' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"border-radius\", \"6px\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"font-size\", \"11px\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"width\", \"6px\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q '#22c55e' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
 check "徽标作为 conversation-list-tabs 的原生 flex 子项插在发现下方、参与排版不覆盖 UI" "grep -q 'conversation-list-tabs' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"order\", \"100\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"position\", \"static\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'host.appendChild(el)' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && ! grep -q 'setProperty(\"position\", \"fixed\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
@@ -116,7 +116,7 @@ ddy_workbuddy_app_path() { printf '%s\n' "$WORK/FakeWorkBuddy.app"; }
 ddy_prepare_badge_helper() { return 0; }
 ddy_badge_active() { [ "$BADGE_ACTIVE" -eq 1 ]; }
 ddy_badge_status_text() {
-    if [ "$BADGE_ACTIVE" -eq 1 ]; then printf '%s\n' '已显示（WorkBuddy 左侧栏「最近」上方的标注位置常驻「ddy无限N 已开启」）'; else printf '%s\n' '未显示（尚未部署或已还原）'; fi
+    if [ "$BADGE_ACTIVE" -eq 1 ]; then printf '%s\n' '已显示（WorkBuddy 左侧栏「最近」上方的标注位置常驻「Workbuddy开启无限N 已开启」）'; else printf '%s\n' '未显示（尚未部署或已还原）'; fi
 }
 ddy_badge_apply() {
     BADGE_APPLY_CALLS=$((BADGE_APPLY_CALLS + 1))
@@ -336,7 +336,7 @@ check "restore 自动关闭并重启" "[ '$CLOSE_CALLS' -eq $((BEFORE_CLOSE + 1)
 check "restore 状态为 restored 且清空旧报告路径" "grep -q '^LAST_RESULT=restored$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state' && grep -q '^REPORT_PATH=$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
 check "restore 移除界面标识并恢复原字节" "[ '$BADGE_REMOVE_CALLS' -eq $((BEFORE_BADGE_REMOVE + 1)) ] && [ '$BADGE_ACTIVE' -eq 0 ]"
 check "restore 暂停自动更新并移除后台守护" "grep -q '^AUTO_UPDATE=paused$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state' && grep -q '^DEPLOYED_REV=$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state' && [ '$WATCH_REMOVE_CALLS' -eq $((BEFORE_WATCH_REMOVE + 1)) ]"
-check "restore 输出已移除界面标识与暂停自动更新" "grep -q '移除「ddy无限N 已开启」界面标识' '$WORK/restore.out' && grep -q '后台自动更新已暂停' '$WORK/restore.out'"
+check "restore 输出已移除界面标识与暂停自动更新" "grep -q '移除「Workbuddy开启无限N 已开启」界面标识' '$WORK/restore.out' && grep -q '后台自动更新已暂停' '$WORK/restore.out'"
 
 echo "== 先恢复后巡检：暂停期间上游再更新也不自动重装 =="
 REMOTE_COMMIT="ffffffffffffffffffffffffffffffffffffffff"
@@ -352,7 +352,7 @@ BEFORE_DL=$DOWNLOAD_CALLS
 manage_ddy_infinite_n --force --no-restart > "$WORK/force.out" 2>&1
 FORCE_RC=$?
 check "--force 即使同提交也重下载并全自动运行" "[ '$FORCE_RC' -eq 0 ] && [ '$DOWNLOAD_CALLS' -eq $((BEFORE_DL + 1)) ]"
-check "强制重装日志提示" "grep -q '强制重装 ddy无限N 补丁器最新版' '$WORK/force.out'"
+check "强制重装日志提示" "grep -q '强制重装 Workbuddy开启无限N 补丁器最新版' '$WORK/force.out'"
 check "重新全自动运行会恢复界面标识、后台守护与自动更新状态" "[ '$BADGE_ACTIVE' -eq 1 ] && grep -q '^AUTO_UPDATE=active$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state' && grep -q '^DEPLOYED_REV=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
 unset DDY_INFINITE_NO_RESTART 2>/dev/null || true
 manage_ddy_infinite_n --check > "$WORK/check.out" 2>&1
