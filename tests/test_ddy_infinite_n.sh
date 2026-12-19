@@ -38,18 +38,55 @@ check "HOME 被尊重为当前用户家目录" "[ \"\$(ddy_target_home \"\$(id -
 
 echo "== 界面徽标注入助手（隔离夹具） =="
 BADGE_HELPER_STATE="$WORK/badge-helper-state"
-BADGE_ASSETS="$WORK/renderer-assets"
+BADGE_ASSETS="$WORK/FakeWorkBuddy.app/Contents/Resources/app.asar.unpacked/renderer/assets"
 mkdir -p "$BADGE_ASSETS"
-printf '%s' 'var ddyFixture=1;' > "$BADGE_ASSETS/rolldown-runtime-TEST.js"
+python3 - "$BADGE_ASSETS/rolldown-runtime-TEST.js" <<'PYRUNTIME'
+import sys
+open(sys.argv[1], "wb").write((b"var ddyFixture=1;").ljust(1413, b" "))
+PYRUNTIME
 cp "$BADGE_ASSETS/rolldown-runtime-TEST.js" "$WORK/badge-original.js"
 printf '%s' 'leave me alone' > "$BADGE_ASSETS/other-file.js"
 cp "$BADGE_ASSETS/other-file.js" "$WORK/other-original.js"
+# 合成最小 Electron ASAR + Info.plist：验证只改外部 runtime 不够，helper 必须同步 header size/SHA256 与 Info.plist 头部哈希。
+python3 - "$BADGE_ASSETS" <<'PYASAR'
+import hashlib, json, os, plistlib, struct, sys
+assets = sys.argv[1]
+runtime = os.path.join(assets, "rolldown-runtime-TEST.js")
+data = open(runtime, "rb").read(); digest = hashlib.sha256(data).hexdigest()
+header = {"files": {"renderer": {"files": {"assets": {"files": {"rolldown-runtime-TEST.js": {"size": len(data), "unpacked": True, "integrity": {"algorithm": "SHA256", "hash": digest, "blockSize": 4194304, "blocks": [digest]}}}}}}, "dummy.txt": {"size": 9, "offset": "0"}}}
+raw = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+res = os.path.dirname(os.path.dirname(os.path.dirname(assets)))
+asar = os.path.join(res, "app.asar")
+with open(asar, "wb") as fh:
+    fh.write(struct.pack("<IIII", 4, len(raw) + 8, len(raw) + 4, len(raw))); fh.write(raw); fh.write(b"PACKED_OK")
+info = os.path.join(os.path.dirname(res), "Info.plist")
+with open(info, "wb") as fh:
+    plistlib.dump({"CFBundleIdentifier": "com.test.fake", "ElectronAsarIntegrity": {"Resources/app.asar": {"algorithm": "SHA256", "hash": hashlib.sha256(raw).hexdigest()}}}, fh, fmt=plistlib.FMT_BINARY, sort_keys=False)
+PYASAR
+cp "$WORK/FakeWorkBuddy.app/Contents/Resources/app.asar" "$WORK/asar-original.bin"
+cp "$WORK/FakeWorkBuddy.app/Contents/Info.plist" "$WORK/info-original.plist"
 ddy_prepare_badge_helper "$BADGE_HELPER_STATE"
 check "徽标助手已写入状态目录" "[ -s '$BADGE_HELPER_STATE/ddy-badge.py' ]"
 check "未注入时 status=off" "[ \"\$(python3 '$BADGE_HELPER_STATE/ddy-badge.py' status '$BADGE_ASSETS')\" = off ]"
 python3 "$BADGE_HELPER_STATE/ddy-badge.py" apply "$BADGE_ASSETS" > /dev/null
 check "注入后状态目录外 runtime 含开始/结束哨兵与中文标识" "grep -q '__DDY_INFINITE_N_BADGE_START__' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q '__DDY_INFINITE_N_BADGE_END__' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'ddy无限N 已开启' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
 check "徽标用固定定位且不拦截鼠标点击" "grep -q 'setProperty(\"position\", \"fixed\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"pointer-events\", \"none\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
+check "徽标模仿 dp∞N：浅绿半透明底/绿边/6px圆角/11px字/绿色6px圆点" "grep -q 'rgba(34, 197, 94, 0.1)' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'rgba(34, 197, 94, 0.4)' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"border-radius\", \"6px\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"font-size\", \"11px\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"width\", \"6px\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q '#22c55e' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
+check "徽标定位锚定左侧栏最近标题/conversation-list-content" "grep -q 'conversation-section-label-text' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'conversation-list-content' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'r.top - 31' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
+python3 - "$BADGE_ASSETS" "$WORK/badge-original.js" <<'PYASARCHECK'
+import hashlib, json, os, plistlib, struct, sys
+assets, orig = sys.argv[1:]
+res = os.path.dirname(os.path.dirname(os.path.dirname(assets))); asar = os.path.join(res, "app.asar"); info = os.path.join(os.path.dirname(res), "Info.plist")
+data = open(os.path.join(assets, "rolldown-runtime-TEST.js"), "rb").read(); digest = hashlib.sha256(data).hexdigest()
+with open(asar, "rb") as fh:
+    first = fh.read(16); a, hp, pl, js = struct.unpack("<IIII", first); raw = fh.read(js); packed = fh.read()
+header = json.loads(raw); entry = header["files"]["renderer"]["files"]["assets"]["files"]["rolldown-runtime-TEST.js"]
+assert entry["size"] == len(data) and entry["integrity"]["hash"] == digest and entry["integrity"]["blocks"] == [digest], entry
+assert packed == b"PACKED_OK"
+assert plistlib.load(open(info, "rb"))["ElectronAsarIntegrity"]["Resources/app.asar"]["hash"] == hashlib.sha256(raw).hexdigest()
+assert len(first + raw) - 16 == js, "header JSON must stay same length"
+PYASARCHECK
+check "注入后 app.asar 头部 size/SHA256/blocks 与实际 runtime 一致、Info.plist header 哈希同步、packed 数据未动" "[ $? -eq 0 ]"
 check "注入后 status=on" "[ \"\$(python3 '$BADGE_HELPER_STATE/ddy-badge.py' status '$BADGE_ASSETS')\" = on ]"
 check "同目录其他资源未被改动" "cmp -s '$BADGE_ASSETS/other-file.js' '$WORK/other-original.js'"
 BADGE_SIZE_ONE="$(wc -c < "$BADGE_ASSETS/rolldown-runtime-TEST.js" | tr -d ' ')"
@@ -58,6 +95,7 @@ BADGE_SIZE_TWO="$(wc -c < "$BADGE_ASSETS/rolldown-runtime-TEST.js" | tr -d ' ')"
 check "重复注入幂等：字节数与哨兵数量不变" "[ '$BADGE_SIZE_ONE' -eq '$BADGE_SIZE_TWO' ] && [ \"\$(grep -o '__DDY_INFINITE_N_BADGE_START__' '$BADGE_ASSETS/rolldown-runtime-TEST.js' | wc -l | tr -d ' ')\" = 1 ]"
 python3 "$BADGE_HELPER_STATE/ddy-badge.py" remove "$BADGE_ASSETS" > /dev/null
 check "移除后逐字节还原原 runtime" "cmp -s '$BADGE_ASSETS/rolldown-runtime-TEST.js' '$WORK/badge-original.js'"
+check "移除后 app.asar header 与 Info.plist 均恢复原始哈希/大小（含 packed 数据整文件一致）" "cmp -s '$WORK/FakeWorkBuddy.app/Contents/Resources/app.asar' '$WORK/asar-original.bin' && cmp -s '$WORK/FakeWorkBuddy.app/Contents/Info.plist' '$WORK/info-original.plist'"
 check "移除后 status=off" "[ \"\$(python3 '$BADGE_HELPER_STATE/ddy-badge.py' status '$BADGE_ASSETS')\" = off ]"
 python3 "$BADGE_HELPER_STATE/ddy-badge.py" remove "$BADGE_ASSETS" > /dev/null
 check "重复移除不破坏原文件" "cmp -s '$BADGE_ASSETS/rolldown-runtime-TEST.js' '$WORK/badge-original.js'"
@@ -78,7 +116,7 @@ ddy_workbuddy_app_path() { printf '%s\n' "$WORK/FakeWorkBuddy.app"; }
 ddy_prepare_badge_helper() { return 0; }
 ddy_badge_active() { [ "$BADGE_ACTIVE" -eq 1 ]; }
 ddy_badge_status_text() {
-    if [ "$BADGE_ACTIVE" -eq 1 ]; then printf '%s\n' '已显示（WorkBuddy 界面右上角常驻「ddy无限N 已开启」）'; else printf '%s\n' '未显示（尚未部署或已还原）'; fi
+    if [ "$BADGE_ACTIVE" -eq 1 ]; then printf '%s\n' '已显示（WorkBuddy 左侧栏「最近」上方的标注位置常驻「ddy无限N 已开启」）'; else printf '%s\n' '未显示（尚未部署或已还原）'; fi
 }
 ddy_badge_apply() {
     BADGE_APPLY_CALLS=$((BADGE_APPLY_CALLS + 1))
@@ -192,7 +230,7 @@ check "JSON 校验报告落盘" "[ -s '$HOME/.local/state/fuwuqi/ddy-infinite-n/
 check "运行日志落盘" "[ -s '$HOME/.local/state/fuwuqi/ddy-infinite-n/run.log' ]"
 check "成功输出下一步提示" "grep -q '新建会话' '$WORK/first.out'"
 check "首次注入 WorkBuddy 界面徽标一次" "[ '$BADGE_APPLY_CALLS' -eq 1 ] && [ '$BADGE_ACTIVE' -eq 1 ]"
-check "成功输出界面标识已显示" "grep -q '界面标识已显示：WorkBuddy 窗口右上角常驻' '$WORK/first.out'"
+check "成功输出界面标识已显示" "grep -q '界面标识已显示：WorkBuddy 左侧栏「最近」上方已常驻' '$WORK/first.out'"
 check "状态记录已部署版本 DEPLOYED_REV" "grep -q '^DEPLOYED_REV=$REMOTE_COMMIT$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
 check "状态记录 AUTO_UPDATE=active" "grep -q '^AUTO_UPDATE=active$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
 check "成功部署后安装后台自动更新守护一次" "[ '$WATCH_INSTALL_CALLS' -eq 1 ]"

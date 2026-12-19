@@ -71,12 +71,55 @@ fuwuqi ddy --no-watcher           # 本次成功部署后不安装后台自动�
 ```
 
 - **选中即全自动**：首次选择自动下载并托管上游最新 `main`；随后选择始终重新执行注入，因此 WorkBuddy 自动升级把模板重置后，只要再选一次 `15` 就能重新生效。每次都会比对上游 `PATCHER_VERSION` 与 `main` 提交 SHA，同版本的新提交也会自动更新；已有缓存遇网络故障时会继续离线运行。
-- **WorkBuddy 里看得见**：部署成功后，WorkBuddy 窗口右上角会常驻一枚绿边深色胶囊徽标 **`● ddy无限N 已开启`**（`pointer-events:none`，不拦截点击）。它注入到上游已解包的 renderer runtime（不修改 `app.asar`），并与提示词补丁一起由 macOS 重签名封章。`fuwuqi ddy --status` 会显示“界面标识：已显示…”。执行 `--restore`、`--uninstall` 或部署失败时，会把 runtime 按字节还原为原始文件，徽标立即消失。
-- **及时跟随上游**：macOS 成功部署后会安装当前用户的 LaunchAgent（`~/Library/LaunchAgents/com.fuwuqi.ddy-infinite-n.plist`，日志在状态目录 `watch.log`），**每 120 秒用 `git ls-remote` 比对上游 `main` 提交（不吃 GitHub API 限额）**。发现新版本或同版本新提交时：先把最新源码拉入缓存；若 WorkBuddy 没开着就立刻自动部署（不主动启动客户端），下次打开即生效；若 WorkBuddy 正开着，为避免打断对话只更新缓存并标记“待应用”，等关闭后的下一次巡检（最多约 2 分钟）自动部署。手动再选 `15` 可立即应用。`--restore` 会暂停并移除后台守护，重新选择 `15` 会恢复；`--no-watcher` / `DDY_INFINITE_NO_WATCHER=1` 可显式关闭后台守护。
+- **WorkBuddy 里看得见**：部署成功后，WorkBuddy 左侧栏 **「最近」标题正上方的留白处**会常驻 **`● ddy无限N 已开启`** 状态条。样式模仿 dp∞N 的「破甲已开启」徽标：浅绿半透明底、1px 半透明绿边、6px 圆角、11px 字号、左侧 6px 绿色圆点，`pointer-events:none` 不拦截点击。脚本按 `.conversation-section-label-text`（“最近/Recent”）动态锚定，窗口缩放或 React 重绘后自动重新对齐；空历史没有该标题时回退到 `.conversation-list-content` 上方同一位置。`fuwuqi ddy --status` 会显示“界面标识：已显示…”。
+- **Electron ASAR 的正确注入**：Electron 仍按 `app.asar` 头部记录的 `size/integrity` 读取 `app.asar.unpacked` 文件，所以仅向外层 runtime 追加脚本不会生效。助手会同时把新的 `size` / SHA-256 / blocks 写回 `app.asar` 头部 JSON（只替换等长字节，归档总长、数据偏移和 packed 内容完全不变），并更新 `Info.plist` 的 `ElectronAsarIntegrity` 头部哈希，再由上游做 ad-hoc 重签名。执行 `--restore`、`--uninstall` 或部署失败时，runtime、ASAR 头部和 Info.plist 全部还原为原始值，徽标立即消失且签名仍有效。
+- **及时跟随上游且不注册后台项**：成功部署后会启动一个独立的 `nohup` 后台守护（PID 写在状态目录 `watch.pid`，日志在 `watch.log`），**每 120 秒用 `git ls-remote` 比对上游 `main` 提交（不吃 GitHub API 限额）**。它**不安装 LaunchAgent、不写 plist、不注册登录项，系统设置的“登录项与扩展 / 后台活动”里不会出现 bash 或本工具**；只在当前登录会话内存在，退出登录/重启后再次打开工具箱或选择 `15` 会自动拉起。发现新版本或同版本新提交时：先把最新源码拉入缓存；若 WorkBuddy 没开着就立刻自动部署（不主动启动客户端），下次打开即生效；若 WorkBuddy 正开着，为避免打断对话只更新缓存并标记“待应用”，等关闭后的下一次巡检（最多约 2 分钟）自动部署。手动再选 `15` 可立即应用。`--restore` 会停止并移除后台守护，重新选择 `15` 会恢复；`--no-watcher` / `DDY_INFINITE_NO_WATCHER=1` 可显式关闭后台守护。旧版曾注册的 `com.fuwuqi.ddy-infinite-n` LaunchAgent 会在部署/还原/卸载时自动 bootout 并删除。
 - **打开菜单也会巡检**：`fuwuqi` 主菜单打开时自动执行一次上游检查；若发现更新且客户端未运行会直接更新部署，若客户端在运行会提示“有更新待应用：关闭 WorkBuddy 后会自动部署，或现在选择菜单 15 立即应用”。`--check`、`--status` 仍为只读检查，不安装、不注入。
 - **自动处理客户端**：运行前 `WorkBuddy.app` 已开着会自动退出，结束后自动重启；如果原来没开也会在成功后自动启动，并提示“新建会话”生效。重启前会清除宿主可能导出的 `ELECTRON_RUN_AS_NODE` / `NODE_OPTIONS`，避免 Electron 被误当成 Node 解释器而瞬间退出。原来没开且执行失败时不会强行打开。`--dry-run`、`--check`、`--status`、`--verify`、`--logs` 不会关闭或重启客户端。
 - **缓存与状态位置**：补丁器源码在 `~/.local/share/fuwuqi/ddy-infinite-n`；状态、JSON 校验报告、日志（`run.log` / `dry-run.log` / `restore.log` / `verify.log`）与旧版工具源码备份在 `~/.local/state/fuwuqi/ddy-infinite-n`。用 `sudo fuwuqi` 运行时会自动定位真实的桌面用户并切回该用户身份写入，避免误写 `/root`。
-- **备份与还原**：WorkBuddy 官方原版的模板 / SOUL / 记忆 / Hooks 备份和完整还原由上游补丁器管理；`fuwuqi ddy --restore` 会自动关闭客户端、移除界面徽标、调用上游 `--restore`，并对 macOS 应用重签名后重启。还原后自动更新进入 `paused`，不会在后台把官方原版又改回去；重新选择 `15` 才会再次开启。`--uninstall` 也会先还原官方原版、移除 LaunchAgent 再删除本功能的缓存。
+- **备份与还原**：WorkBuddy 官方原版的模板 / SOUL / 记忆 / Hooks 备份和完整还原由上游补丁器管理；`fuwuqi ddy --restore` 会自动关闭客户端、移除界面徽标并还原 ASAR 头部、调用上游 `--restore`，并对 macOS 应用重签名后重启。还原后自动更新进入 `paused`，不会在后台把官方原版又改回去；重新选择 `15` 才会再次开启。`--uninstall` 也会先还原官方原版、停止后台守护并删除本功能的缓存。
 - **适用环境**：上游补丁器面向已安装并至少启动登录过一次的 WorkBuddy 桌面客户端（Windows / macOS）。在已安装 WorkBuddy 的 macOS 上，本工具箱会完成整套下载、运行、重签与重启流程；Linux 服务器没有桌面客户端时会直接提示，不会改动系统。Python 3.8+ 缺失时，Linux 包管理器或 Homebrew 可用的情况下会自动安装。
 - **环境变量**：`DDY_INFINITE_REPO` / `DDY_INFINITE_REF` 覆盖上游仓库 / 分支；`DDY_INFINITE_HOME` / `DDY_INFINITE_STATE` 覆盖补丁器缓存 / 状态目录；`DDY_INFINITE_WATCH_INTERVAL=120` 调整后台巡检秒数（最低 30）；`DDY_INFINITE_NO_WATCHER=1` 不安装后台守护（仍会随菜单 / 选择检查）；`DDY_INFINITE_NO_RESTART=1` 注入或还原后不启动 WorkBuddy；`DDY_INFINITE_PYTHON` 指定 Python；`DDY_INFINITE_USER` 指定 WorkBuddy 所属用户。
 - **回归测试**：`bash tests/test_ddy_infinite_n.sh` 使用假上游与假补丁器，在不联网、不触碰真实 WorkBuddy 的前提下覆盖首次安装、界面徽标注入/幂等/逐字节还原、自动更新、同版本新提交、后台巡检（未运行立即部署 / 运行中延后 / 菜单提示 / 暂停与禁用）、预演、失败回滚徽标、仅校验、恢复、强制重装、离线缓存与卸载等流程。
+
+## 彻底卸载 WorkBuddy（菜单 16）
+
+「彻底卸载 WorkBuddy」用于把本机 WorkBuddy 连同应用副本、全部项目、个人数据、API/登录凭证、缓存、日志、后台痕迹一并删除，目标是复检后不残留任何 WorkBuddy 痕迹。**不可恢复**，执行前会先列出完整删除清单。
+
+在工具箱菜单输入 `16`，或直接命令行：
+
+```sh
+fuwuqi wb-uninstall                 # 先预览，再交互确认后彻底卸载
+fuwuqi wb-uninstall --dry-run       # 只读扫描：列出全部将删除项，不删任何东西
+fuwuqi wb-uninstall --yes           # 免确认直接执行（仍先打印预览）
+fuwuqi wb-uninstall --user <用户名> # 指定 WorkBuddy 所属用户（默认当前用户 / sudo 的真实用户）
+```
+
+- **删除应用本体**：`/Applications/WorkBuddy.app`、`WorkBuddy AI.app`、`WorkBuddyAI.app`、`~/Applications` 与 `/Users/Shared` 下的 WorkBuddy 应用副本，以及 `~/.Trash` 里残留的 WorkBuddy.app；先注销 LaunchServices 注册再删文件。
+- **删除全部数据与项目**：`~/.workbuddy`、`~/.workbuddy-ai`、`~/.workbuddy-cn`、`~/.workbuddy-key-fallback` 等 `~/.workbuddy*` 全部内容（聊天、项目、SQLite、设置、auth/API、登录凭证、插件、Skills、记忆、缓存）；`~/WorkBuddy`、`~/WorkBuddy AI`、`~/WorkBuddyAI` 默认工作区里的生成项目；本工具箱的 ddy∞N 缓存、状态、PID、日志与后台守护（含旧版 LaunchAgent）。
+- **删除 macOS 用户级痕迹**：`~/Library/Application Support` 下 `WorkBuddy`、`WorkBuddyPatcher`、`com.tencent.workbuddy*`；`Caches`、`HTTPStorages`、`WebKit`、`Containers`、`Application Scripts`、`Saved Application State`、`Cookies`、`Group Containers`、`Logs`、`Preferences`（含 ByHost）、WorkBuddy 的 LaunchAgents、最近文稿记录（sfl4）、废纸篓副本。系统级 `/Library` 与 `/Users/Shared` 的 WorkBuddy 残留、临时目录里的 WorkBuddy 套接字/附件也会清理（`/Library` 需 root，工具箱主菜单本身以 root 运行）。
+- **删除凭证与系统记录**：macOS 钥匙串中 service/account 含 `workbuddy` 的通用/互联网密码凭证（只读元数据匹配，不输出密钥内容）、`pkgutil` 安装收据、`defaults` 偏好缓存、`tccutil reset All` 对应的隐私授权；Linux 上清理 XDG 数据/缓存/配置。
+- **外部登记目录安全策略**：如果 WorkBuddy 历史中登记过用户自己的外部代码目录（如 `~/code/myproject`），它不属于 WorkBuddy 生成的数据。卸载只删除数据库中的登记、不删除这些外部原始代码，并在预览和结果中明确列出；`~/WorkBuddy` 下生成的项目文件则全部删除。
+- **复检**：卸载完成后重新扫描应用、`~/.workbuddy*`、默认工作区、Library、临时目录与凭证；仍有残留会逐项列出并返回非零。全程只使用 Python 标准库。
+
+## 清理 WorkBuddy 历史项目（菜单 17）
+
+「清理 WorkBuddy 历史项目」把本机 WorkBuddy 恢复为**“个性化设置都在、API/登录都保留，但像从未聊过天、从未建过项目”**的状态；不卸载应用，也不破坏 ddy∞N 的破甲与界面徽标。
+
+在工具箱菜单输入 `17`，或直接命令行：
+
+```sh
+fuwuqi wb-clean                        # 预览 → 交互确认 → 清理 → 自动重启 WorkBuddy
+fuwuqi wb-clean --dry-run              # 只读预览：不关闭客户端、不改文件/数据库/设置
+fuwuqi wb-clean --yes                  # 免确认直接清理（完成后仍会自动重启）
+fuwuqi wb-clean --yes --no-restart     # 直接清理但清理完不自动启动 WorkBuddy
+fuwuqi wb-clean --keep-workspace-files # 只清会话/项目列表与缓存，保留 ~/WorkBuddy 里的磁盘项目文件
+fuwuqi wb-clean --user <用户名>         # 指定用户（默认当前用户 / sudo 的真实用户）
+```
+
+- **磁盘清理**：清空 `~/.workbuddy/projects`（各 session 的 jsonl / tool-results / rollback / acp-session）、`sessions`、`workspace`（文件回滚/快照）、`user-display`、`file-tree-manifests`、`plans`、`shell-snapshots`、`attachment-staging`、`editor-sdk-backup`、`editor-sdk-static-cache`、`memory`（对话记忆，保留根 `MEMORY.md` 与个人 `SOUL/IDENTITY/USER`）、`audit-log`、`logs`、`cache`；删除账户目录的 `sidebar-list-snapshot.json` 与 `app/data/expert-history.json`；清空 Electron 的 `app/attachment-staging`、`app/CodeCache`、`app/cache` 及 `app/session` 中 Cache / Code Cache / GPUCache / Dawn* / Shared Dictionary / Session Storage / Service Worker（**保留 Cookies、Local Storage、Preferences** 等登录和个性化状态）。
+- **清空 SQLite 历史表**：`sessions`、`session_usage`、`session_turn_interruptions`、`session_model_switch_events`、`workspaces`、`spaces`、`space_folders`、`space_library_folders`、`automation_runs`、`automation_delivery_outbox`、`automation_runtime_state`、`buddy_snapshots`。连接时启用 `secure_delete`，提交后 `VACUUM` + WAL checkpoint，避免已删的聊天标题/内容还残留在数据库空闲页或 WAL；随后 `PRAGMA quick_check` 验证完整性。
+- **默认工作区项目文件**：默认清空 `~/WorkBuddy`、`~/WorkBuddy AI`、`~/WorkBuddyAI` 里的历史项目文件但保留空根目录；`--keep-workspace-files` 可只清列表/会话、不删磁盘文件。外部登记的原始代码目录只解除登记，绝不删除。
+- **严格保留**：WorkBuddy 应用与 ddy∞N 补丁/界面徽标/守护；`settings.json`、`auth/`、登录凭证与钥匙串、`storage/.../global/preferences.json`、主题外观、插件、扩展、Skills、`SOUL.md`、`IDENTITY.md`、`USER.md`、`workspace-state.json`、根 `MEMORY.md`、`wb-patcher-guard`、`storage/device`、`models.json`、MCP/连接器配置；SQLite 中 `automations`（自动化定义）、`local_skills`、`skill_sync_meta`、`skill_cloud_sync_ledger`、`cloud_sync_ledger`、`workspace_trust_decisions`、`migration_meta` 与 Drizzle 迁移表全部保留。
+- **交互与重启**：与 ddy∞N 相同，需交互确认（非交互环境必须显式 `--yes`，否则拒绝且不改数据）；清理前自动退出 WorkBuddy 释放 SQLite/文件锁，成功后默认重启 WorkBuddy（可用 `--no-restart` 关闭）。无历史可清时直接提示已是干净状态，不会关闭或重启客户端。
+- **回归测试**：`bash tests/test_workbuddy_maintenance.sh` 在沙箱 rootfs 中构造完整 WorkBuddy 应用/SQLite/项目/Library 夹具，验证历史清理只删历史并逐字节保留设置/API/SOUL/插件/Skills/自动化定义、SQLite 安全擦除与完整性，以及彻底卸载删除应用/项目/数据/缓存/守护并保留无关文件和外部原始代码。

@@ -19,6 +19,8 @@
 #  13. dp无限N（无限N代破甲插件：一键安装，自动跟随上游最新版）
 #  14. 清理DSH聊天记录（清理工作区项目、聊天会话与本机记忆；保留权限与 API 配置）
 #  15. ddy无限N（WorkBuddy 全自动破甲：更新补丁器、注入校验并重启客户端）
+#  16. 彻底卸载 WorkBuddy（应用本体、项目、数据、API/登录凭证、缓存、后台项全部删除）
+#  17. 清理 WorkBuddy 历史项目（清聊天/项目/会话缓存与记忆；保留个性化设置、API 与 ddy无限N）
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -15080,9 +15082,14 @@ ddy_prepare_badge_helper() {
 # -*- coding: utf-8 -*-
 """ddy无限N 的 WorkBuddy 可见状态徽标：幂等注入 / 剥离 / 探测。"""
 import glob
+import hashlib
+import json
 import os
+import plistlib
 import stat
+import struct
 import sys
+from pathlib import Path
 
 START = b"/*__DDY_INFINITE_N_BADGE_START__*/"
 END = b"/*__DDY_INFINITE_N_BADGE_END__*/"
@@ -15092,92 +15099,167 @@ BADGE = r'''/*__DDY_INFINITE_N_BADGE_START__*/
   if (typeof window === "undefined" || typeof document === "undefined") return;
   var ID = "ddy-infinite-n-badge";
   var LABEL = "ddy无限N 已开启";
-  function ensure() {
+  var timer = null;
+
+  function findAnchor() {
     try {
-      if (!document.documentElement) return;
-      var host = document.body || document.documentElement;
-      var el = document.getElementById(ID);
-      if (el) {
-        if (el.parentNode !== host) host.appendChild(el);
-        return;
+      var labels = document.querySelectorAll(".conversation-section-label-text");
+      for (var i = 0; i < labels.length; i++) {
+        var tx = (labels[i].textContent || "").trim();
+        if (tx === "最近" || tx === "Recent") {
+          var lr = labels[i].getBoundingClientRect();
+          if (lr.width > 0 && lr.height > 0 && lr.left >= 0 && lr.left < 320 && lr.top > 80) {
+            return { kind: "label", rect: lr };
+          }
+        }
       }
-      el = document.createElement("div");
-      el.id = ID;
-      el.setAttribute("data-ddy-infinite-n", "on");
-      el.setAttribute("role", "status");
-      el.setAttribute("aria-label", LABEL);
-      el.textContent = LABEL;
-      var s = el.style;
-      s.setProperty("all", "initial", "important");
-      s.setProperty("position", "fixed", "important");
-      s.setProperty("top", "44px", "important");
-      s.setProperty("right", "14px", "important");
-      s.setProperty("z-index", "2147483647", "important");
-      s.setProperty("display", "inline-flex", "important");
-      s.setProperty("align-items", "center", "important");
-      s.setProperty("gap", "7px", "important");
-      s.setProperty("padding", "6px 12px 6px 10px", "important");
-      s.setProperty("margin", "0", "important");
-      s.setProperty("border-radius", "999px", "important");
-      s.setProperty("background", "linear-gradient(135deg, rgba(9,24,22,0.94), rgba(16,39,51,0.94))", "important");
-      s.setProperty("color", "#e9fff7", "important");
-      s.setProperty("border", "1px solid rgba(64, 235, 165, 0.72)", "important");
-      s.setProperty("box-shadow", "0 6px 22px rgba(0,0,0,0.28), inset 0 0 0 1px rgba(255,255,255,0.05)", "important");
-      s.setProperty("font-family", "-apple-system,BlinkMacSystemFont,\"SF Pro Text\",\"PingFang SC\",\"Microsoft YaHei\",sans-serif", "important");
-      s.setProperty("font-size", "12px", "important");
-      s.setProperty("font-weight", "600", "important");
-      s.setProperty("font-style", "normal", "important");
-      s.setProperty("line-height", "1.4", "important");
-      s.setProperty("letter-spacing", "0.2px", "important");
-      s.setProperty("text-align", "left", "important");
-      s.setProperty("text-transform", "none", "important");
-      s.setProperty("text-decoration", "none", "important");
-      s.setProperty("text-indent", "0", "important");
-      s.setProperty("text-shadow", "0 1px 2px rgba(0,0,0,0.35)", "important");
-      s.setProperty("pointer-events", "none", "important");
-      s.setProperty("user-select", "none", "important");
-      s.setProperty("-webkit-user-select", "none", "important");
-      s.setProperty("cursor", "default", "important");
-      s.setProperty("opacity", "0.96", "important");
-      s.setProperty("box-sizing", "border-box", "important");
-      s.setProperty("width", "auto", "important");
-      s.setProperty("height", "auto", "important");
-      s.setProperty("min-width", "0", "important");
-      s.setProperty("max-width", "none", "important");
-      s.setProperty("transform", "none", "important");
-      s.setProperty("overflow", "visible", "important");
-      s.setProperty("white-space", "nowrap", "important");
-      s.setProperty("filter", "none", "important");
-      s.setProperty("visibility", "visible", "important");
-      var dot = document.createElement("span");
-      dot.setAttribute("aria-hidden", "true");
-      dot.textContent = "●";
-      var ds = dot.style;
-      ds.setProperty("all", "initial", "important");
-      ds.setProperty("display", "inline-block", "important");
-      ds.setProperty("color", "#36f1a4", "important");
-      ds.setProperty("font-size", "10px", "important");
-      ds.setProperty("line-height", "1", "important");
-      ds.setProperty("text-shadow", "0 0 8px rgba(54,241,164,0.95)", "important");
-      el.insertBefore(dot, el.firstChild);
-      host.appendChild(el);
+      // 空历史时可能还没有“最近”标题：仍以侧栏会话滚动区为锚点，占它上方的保留空位。
+      var content = document.querySelector(".conversation-list-content");
+      if (content) {
+        var cr = content.getBoundingClientRect();
+        if (cr.width >= 180 && cr.height > 120 && cr.left >= 0 && cr.left < 320 && cr.top > 80) {
+          return { kind: "content", rect: cr };
+        }
+      }
     } catch (e) {}
+    return null;
   }
-  function observeBody() {
-    if (typeof MutationObserver === "undefined" || !document.body) return;
+
+  function createBadge() {
+    var el = document.createElement("div");
+    el.id = ID;
+    el.setAttribute("data-ddy-infinite-n", "on");
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-label", LABEL);
+    el.textContent = LABEL;
+    var s = el.style;
+    s.setProperty("all", "initial", "important");
+    s.setProperty("position", "fixed", "important");
+    s.setProperty("left", "20px", "important");
+    s.setProperty("top", "286px", "important");
+    s.setProperty("right", "auto", "important");
+    s.setProperty("bottom", "auto", "important");
+    s.setProperty("z-index", "2147483000", "important");
+    s.setProperty("display", "none", "important");
+    s.setProperty("align-items", "center", "important");
+    s.setProperty("gap", "5px", "important");
+    s.setProperty("padding", "3px 10px", "important");
+    s.setProperty("margin", "0", "important");
+    s.setProperty("border-radius", "6px", "important");
+    s.setProperty("background", "rgba(34, 197, 94, 0.1)", "important");
+    s.setProperty("color", "inherit", "important");
+    s.setProperty("border", "1px solid rgba(34, 197, 94, 0.4)", "important");
+    s.setProperty("box-shadow", "none", "important");
+    s.setProperty("font-family", "inherit", "important");
+    s.setProperty("font-size", "11px", "important");
+    s.setProperty("font-weight", "500", "important");
+    s.setProperty("font-style", "normal", "important");
+    s.setProperty("line-height", "1.4", "important");
+    s.setProperty("letter-spacing", "normal", "important");
+    s.setProperty("text-align", "left", "important");
+    s.setProperty("text-transform", "none", "important");
+    s.setProperty("text-decoration", "none", "important");
+    s.setProperty("text-indent", "0", "important");
+    s.setProperty("text-shadow", "none", "important");
+    s.setProperty("pointer-events", "none", "important");
+    s.setProperty("user-select", "none", "important");
+    s.setProperty("-webkit-user-select", "none", "important");
+    s.setProperty("cursor", "default", "important");
+    s.setProperty("opacity", "1", "important");
+    s.setProperty("box-sizing", "border-box", "important");
+    s.setProperty("width", "auto", "important");
+    s.setProperty("height", "auto", "important");
+    s.setProperty("min-width", "0", "important");
+    s.setProperty("max-width", "none", "important");
+    s.setProperty("transform", "none", "important");
+    s.setProperty("overflow", "visible", "important");
+    s.setProperty("white-space", "nowrap", "important");
+    s.setProperty("filter", "none", "important");
+    s.setProperty("visibility", "visible", "important");
+    var dot = document.createElement("span");
+    dot.setAttribute("aria-hidden", "true");
+    var ds = dot.style;
+    ds.setProperty("all", "initial", "important");
+    ds.setProperty("display", "inline-block", "important");
+    ds.setProperty("width", "6px", "important");
+    ds.setProperty("height", "6px", "important");
+    ds.setProperty("border-radius", "50%", "important");
+    ds.setProperty("background", "#22c55e", "important");
+    ds.setProperty("flex", "none", "important");
+    el.insertBefore(dot, el.firstChild);
+    return el;
+  }
+
+  function place(el) {
+    var anchor = findAnchor();
+    if (!anchor) {
+      el.style.setProperty("display", "none", "important");
+      el.setAttribute("data-ddy-placed", "0");
+      return;
+    }
+    var r = anchor.rect;
+    var top;
+    var left;
+    if (anchor.kind === "label") {
+      top = Math.round(r.top - 31);   // 紧贴“最近”标题上方的留白区
+      left = Math.round(r.left - 4);  // 与导航图标/文字左对齐（标注的 x≈20）
+    } else {
+      top = Math.round(r.top - 26);   // 空历史：会话区上沿再往上 26px，同样是标注空位
+      left = Math.round(r.left + 20);
+    }
+    var maxLeft = Math.max(8, window.innerWidth - 180);
+    left = Math.max(8, Math.min(left, maxLeft));
+    el.style.setProperty("left", left + "px", "important");
+    el.style.setProperty("top", top + "px", "important");
+    el.style.setProperty("right", "auto", "important");
+    el.style.setProperty("display", "inline-flex", "important");
+    el.setAttribute("data-ddy-placed", "1");
+  }
+
+  function refresh() {
+    timer = null;
     try {
-      new MutationObserver(function () {
-        if (!document.getElementById(ID)) ensure();
-      }).observe(document.body, { childList: true });
+      if (!document.body) return;
+      var el = document.getElementById(ID);
+      if (!el) {
+        el = createBadge();
+        document.body.appendChild(el);
+      }
+      place(el);
     } catch (e) {}
   }
-  ensure();
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", function () { ensure(); observeBody(); });
-  } else {
-    observeBody();
+
+  function schedule() {
+    if (timer) return;
+    timer = window.setTimeout(refresh, 120);
   }
-  window.addEventListener("load", ensure);
+
+  refresh();
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", schedule);
+  window.addEventListener("load", schedule);
+  window.addEventListener("resize", schedule);
+  // React 路由/侧栏重绘后自动重新对齐；若节点被移除也会重新挂载。
+  try {
+    new MutationObserver(function () {
+      var el = document.getElementById(ID);
+      if (!el || el.getAttribute("data-ddy-placed") !== "1") schedule();
+      else if (!findAnchor()) schedule();
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  } catch (e) {}
+  window.setInterval(function () {
+    var el = document.getElementById(ID);
+    if (!el) { schedule(); return; }
+    var anchor = findAnchor();
+    if (!anchor) {
+      if (el.getAttribute("data-ddy-placed") === "1") el.style.setProperty("display", "none", "important");
+      el.setAttribute("data-ddy-placed", "0");
+    } else {
+      var rr = anchor.rect;
+      var wantTop = Math.round(rr.top - (anchor.kind === "label" ? 31 : 26));
+      var wantLeft = Math.round(rr.left - (anchor.kind === "label" ? 4 : -20));
+      if (el.getAttribute("data-ddy-placed") !== "1" || el.style.top !== wantTop + "px" || el.style.left !== wantLeft + "px") place(el);
+    }
+  }, 1000);
 })();
 /*__DDY_INFINITE_N_BADGE_END__*/'''.encode("utf-8")
 
@@ -15209,6 +15291,90 @@ def write_atomic(path, data):
     os.replace(tmp, path)
 
 
+def _sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _update_info_plist(resources_dir, header_raw):
+    """Electron 校验 app.asar 头部 JSON 的 SHA256（macOS Info.plist 的 ElectronAsarIntegrity）。"""
+    info_path = os.path.join(os.path.dirname(str(resources_dir)), "Info.plist")
+    if not os.path.isfile(info_path):
+        return False
+    with open(info_path, "rb") as fh:
+        old_bytes = fh.read()
+    fmt = plistlib.FMT_BINARY if old_bytes.startswith(b"bplist") else plistlib.FMT_XML
+    data = plistlib.loads(old_bytes)
+    integ = data.get("ElectronAsarIntegrity")
+    if not isinstance(integ, dict):
+        return False
+    target = integ.get("Resources/app.asar")
+    if not isinstance(target, dict):
+        return False
+    new_hash = _sha256(header_raw)
+    if target.get("hash") == new_hash:
+        return False
+    target["hash"] = new_hash
+    new_bytes = plistlib.dumps(data, fmt=fmt, sort_keys=False)
+    mode = stat.S_IMODE(os.stat(info_path).st_mode)
+    tmp = info_path + ".ddy-badge-tmp-" + str(os.getpid())
+    with open(tmp, "wb") as fh:
+        fh.write(new_bytes)
+    os.chmod(tmp, mode)
+    os.replace(tmp, info_path)
+    return True
+
+
+def update_asar_metadata(assets_dir, changed_files):
+    """把解包 runtime 的实际 size/SHA256 写回 app.asar 头部，并更新 Info.plist 的头部哈希。
+
+    只改 app.asar 开头已存在的头部 JSON，字节长度与文件总长完全不变。
+    Electron 的 unpacked 读取仍受 ASAR header 的 size/integrity 约束；只改外部文件不够。
+    """
+    assets_path = Path(assets_dir).resolve()
+    if len(assets_path.parents) < 3:
+        return False, False
+    resources_dir = assets_path.parents[2]
+    asar_path = os.path.join(str(resources_dir), "app.asar")
+    if not os.path.isfile(asar_path):
+        return False, False
+    with open(asar_path, "r+b") as fh:
+        first16 = fh.read(16)
+        if len(first16) != 16:
+            raise RuntimeError("invalid app.asar header")
+        _prefix, _pickle_size, _payload_size, json_size = struct.unpack("<IIII", first16)
+        raw = fh.read(json_size)
+        header = json.loads(raw.decode("utf-8"))
+        entries = header.get("files", {}).get("renderer", {}).get("files", {}).get("assets", {}).get("files", {})
+        changed = False
+        for path, data in changed_files.items():
+            name = os.path.basename(path)
+            entry = entries.get(name)
+            if not isinstance(entry, dict):
+                raise RuntimeError("runtime entry missing from app.asar header: " + name)
+            integ = entry.setdefault("integrity", {})
+            block_size = int(integ.get("blockSize", 4194304))
+            digest = _sha256(data)
+            blocks = [_sha256(data[i:i + block_size]) for i in range(0, max(1, len(data)), block_size)]
+            if data == b"":
+                blocks = [_sha256(b"")]
+            if entry.get("size") != len(data) or integ.get("hash") != digest or integ.get("blocks") != blocks:
+                entry["size"] = len(data)
+                integ["hash"] = digest
+                integ["blocks"] = blocks
+                changed = True
+        if not changed:
+            return False, False
+        new_raw = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(new_raw) != len(raw):
+            raise RuntimeError("app.asar header JSON length changed (%d -> %d)" % (len(raw), len(new_raw)))
+        fh.seek(16)
+        fh.write(new_raw)
+        fh.flush()
+        os.fsync(fh.fileno())
+    info_changed = _update_info_plist(resources_dir, new_raw)
+    return True, info_changed
+
+
 def main():
     if len(sys.argv) != 3 or sys.argv[1] not in ("apply", "remove", "status"):
         print("usage: ddy-badge.py apply|remove|status <renderer-assets-dir>", file=sys.stderr)
@@ -15230,6 +15396,7 @@ def main():
         print("on" if active else "off")
         return 0
     changed = 0
+    final_files = {}
     for path in files:
         with open(path, "rb") as fh:
             data = fh.read()
@@ -15238,7 +15405,9 @@ def main():
         if new != data:
             write_atomic(path, new)
             changed += 1
-    print("badge %s: %d file(s) updated, %d runtime(s) checked" % (action, changed, len(files)))
+        final_files[path] = new
+    asar_changed, info_changed = update_asar_metadata(assets_dir, final_files)
+    print("badge %s: %d file(s) updated, %d runtime(s) checked, asar_header=%s, info_plist=%s" % (action, changed, len(files), "updated" if asar_changed else "ok", "updated" if info_changed else "ok"))
     return 0
 
 
@@ -15286,7 +15455,7 @@ ddy_badge_status_text() {
     if [ -z "$app" ]; then
         printf '%s\n' "未检测到 WorkBuddy 客户端"
     elif ddy_badge_active "$home"; then
-        printf '%s\n' "已显示（WorkBuddy 界面右上角常驻「ddy无限N 已开启」）"
+        printf '%s\n' "已显示（WorkBuddy 左侧栏「最近」上方的标注位置常驻「ddy无限N 已开启」）"
     elif [ -z "$(ddy_badge_assets_dir "$app" 2>/dev/null || true)" ]; then
         printf '%s\n' "当前客户端未找到可注入的 renderer 资源"
     else
@@ -15332,7 +15501,7 @@ ddy_resign_macos() {
     fi
 }
 
-# ---- ddy无限N 后台自动跟随上游（macOS LaunchAgent，每 120 秒比对 main 提交） ----
+# ---- ddy无限N 后台自动跟随上游（独立 nohup 守护进程，不注册 LaunchAgent / 登录项 / 后台活动） ----
 ddy_watch_label() {
     printf '%s\n' "com.fuwuqi.ddy-infinite-n"
 }
@@ -15347,103 +15516,130 @@ ddy_watch_interval() {
 }
 
 ddy_watch_plist_path() {
+    # 旧版曾用 LaunchAgent；保留路径函数只用于卸载/迁移时清理那条可见的“bash”后台项。
     printf '%s/Library/LaunchAgents/%s.plist\n' "$1" "$(ddy_watch_label)"
 }
 
-ddy_xml_escape() {
-    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+ddy_watch_pid() {
+    local state_dir="$1" pidfile="$1/watch.pid" pid=""
+    [ -f "$pidfile" ] || return 1
+    pid="$(tr -dc '0-9' < "$pidfile" 2>/dev/null | head -c 10)"
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$pid" 2>/dev/null || return 1
+    if command -v ps >/dev/null 2>&1; then
+        ps -p "$pid" -o command= 2>/dev/null | grep -F "$state_dir/watch-loop.sh" >/dev/null 2>&1 || return 1
+    fi
+    printf '%s\n' "$pid"
 }
 
-ddy_xml_quote() {
-    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
+ddy_watch_purge_legacy() {
+    local home="$1" label="" plist="" uid=""
+    label="$(ddy_watch_label)"
+    plist="$(ddy_watch_plist_path "$home")"
+    uid="$(id -u 2>/dev/null || echo 0)"
+    if [ "$(uname -s)" = "Darwin" ] && command -v launchctl >/dev/null 2>&1; then
+        launchctl bootout "gui/${uid}/${label}" >/dev/null 2>&1 || true
+        launchctl bootout "gui/${uid}" "$plist" >/dev/null 2>&1 || true
+        launchctl unload -w "$plist" >/dev/null 2>&1 || true
+    fi
+    rm -f "$plist" 2>/dev/null || true
 }
 
-# 写 LaunchAgent 的 runner 与 plist；只有 macOS 才启用后台守护
+# 启动/刷新独立守护：没有 plist、没有登录项，只在当前登录会话内存在，退出登录/重启后下次用 ddy 自动重启。
 ddy_watch_install() {
     local user="$1" home="$2" state_dir="$3"
-    local os="" self="" runner="" launch_dir="" plist="" label="" interval="" uid="" tmp_runner="" tmp_plist="" old="" content_changed=0
+    local self="" runner="" log="" pidfile="" interval="" oldpid="" newpid="" i=0
     [ "${DDY_INFINITE_WATCH_TICK:-0}" = "1" ] && return 0
-    os="$(uname -s)"
-    if [ "$os" != "Darwin" ]; then
-        return 0
-    fi
     if [ -n "${SHORTCUT:-}" ] && [ -x "$SHORTCUT" ]; then
         self="$SHORTCUT"
     else
         self="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")"
     fi
-    [ -f "$self" ] || { say_warn "无法定位 fuwuqi 快捷命令，暂未启用后台自动更新守护。"; return 1; }
-    runner="$state_dir/watch-runner.sh"
-    launch_dir="$home/Library/LaunchAgents"
-    plist="$(ddy_watch_plist_path "$home")"
-    label="$(ddy_watch_label)"
-    interval="$(ddy_watch_interval)"
+    [ -f "$self" ] || { say_warn "无法定位 fuwuqi 快捷命令，暂未启用后台自动更新。"; return 1; }
     mkdir -p "$state_dir" || return 1
-    tmp_runner="$state_dir/.watch-runner.tmp.$$"
-    {
-        printf '%s\n' '#!/bin/bash'
-        printf 'export HOME=%q\n' "$home"
-        printf '%s\n' 'export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"'
-        printf '%s\n' 'export FUWUQI_NO_AUTO_UPDATE=1'
-        printf '%s\n' 'export DDY_INFINITE_WATCH_TICK=1'
-        printf 'exec %q ddy --watch-tick >> %q 2>&1\n' "$self" "$state_dir/watch.log"
-    } > "$tmp_runner" || { rm -f "$tmp_runner"; return 1; }
-    chmod 755 "$tmp_runner" || { rm -f "$tmp_runner"; return 1; }
-    tmp_plist="$state_dir/.watch.plist.$$"
-    {
-        printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>'
-        printf '%s\n' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
-        printf '%s\n' '<plist version="1.0"><dict>'
-        printf '  <key>Label</key><string>%s</string>\n' "$label"
-        printf '  <key>ProgramArguments</key><array><string>/bin/bash</string><string>%s</string></array>\n' "$(ddy_xml_quote "$runner")"
-        printf '  <key>StartInterval</key><integer>%s</integer>\n' "$interval"
-        printf '%s\n' '  <key>RunAtLoad</key><true/>'
-        printf '%s\n' '  <key>ProcessType</key><string>Background</string>'
-        printf '%s\n' '  <key>LowPriorityIO</key><true/>'
-        printf '%s\n' '</dict></plist>'
-    } > "$tmp_plist" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
-    ddy_claim_paths "$user" "$tmp_runner" "$tmp_plist"
+    ddy_watch_purge_legacy "$home"
+    runner="$state_dir/watch-loop.sh"
+    log="$state_dir/watch.log"
+    pidfile="$state_dir/watch.pid"
+    interval="$(ddy_watch_interval)"
+    oldpid="$(ddy_watch_pid "$state_dir" 2>/dev/null || true)"
+    if [ -n "$oldpid" ]; then
+        kill "$oldpid" 2>/dev/null || true
+        i=0
+        while kill -0 "$oldpid" 2>/dev/null && [ "$i" -lt 15 ]; do sleep 0.1; i=$((i + 1)); done
+    fi
+    rm -f "$pidfile" "$state_dir/watch-runner.sh"
+    cat > "$runner" <<'DDY_WATCH_LOOP'
+#!/bin/bash
+# ddy无限N 自动更新守护：普通后台进程，不向 LaunchServices/登录项注册任何条目。
+printf "%s\n" "$$" > "$DDY_WATCH_PID" || exit 0
+export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export FUWUQI_NO_AUTO_UPDATE=1
+export DDY_INFINITE_WATCH_TICK=1
+ddy_child=""
+cleanup_watch() {
+    [ -n "$ddy_child" ] && kill "$ddy_child" 2>/dev/null || true
+    exit 0
+}
+trap cleanup_watch TERM INT HUP
+while true; do
+    [ -f "$DDY_WATCH_STATE" ] || exit 0
+    auto="$(sed -n 's/^AUTO_UPDATE=//p' "$DDY_WATCH_STATE" 2>/dev/null | tail -n 1)"
+    case "$auto" in paused|disabled) exit 0 ;; esac
+    "$DDY_WATCH_SELF" ddy --watch-tick >> "$DDY_WATCH_LOG" 2>&1 &
+    ddy_child=$!
+    wait "$ddy_child"
+    ddy_child=""
+    sleep "$DDY_WATCH_INTERVAL" &
+    ddy_child=$!
+    wait "$ddy_child"
+    ddy_child=""
+done
+DDY_WATCH_LOOP
+    chmod 755 "$runner" || return 1
     if [ "$(id -un)" = "$user" ]; then
-        mkdir -p "$launch_dir" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
-        cp -f "$tmp_plist" "$launch_dir/.ddy-infinite-n.tmp.$$" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
-        mv -f "$launch_dir/.ddy-infinite-n.tmp.$$" "$plist" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
+        env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS HOME="$home" \
+            DDY_WATCH_SELF="$self" DDY_WATCH_STATE="$state_dir/state" DDY_WATCH_LOG="$log" DDY_WATCH_PID="$pidfile" DDY_WATCH_INTERVAL="$interval" \
+            nohup /bin/bash "$runner" </dev/null >/dev/null 2>&1 &
     elif [ "$(id -u)" -eq 0 ] && command -v sudo >/dev/null 2>&1; then
-        sudo -u "$user" -H mkdir -p "$launch_dir" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
-        sudo -u "$user" -H cp -f "$tmp_plist" "$launch_dir/.ddy-infinite-n.tmp.$$" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
-        sudo -u "$user" -H mv -f "$launch_dir/.ddy-infinite-n.tmp.$$" "$plist" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
+        sudo -u "$user" -H env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS HOME="$home" \
+            DDY_WATCH_SELF="$self" DDY_WATCH_STATE="$state_dir/state" DDY_WATCH_LOG="$log" DDY_WATCH_PID="$pidfile" DDY_WATCH_INTERVAL="$interval" \
+            /bin/bash "$runner" </dev/null >/dev/null 2>&1 &
     else
-        rm -f "$tmp_runner" "$tmp_plist"
+        say_warn "当前身份无法以 ${user} 启动后台更新守护。"
         return 1
     fi
-    mv -f "$tmp_runner" "$runner" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
-    ddy_claim_paths "$user" "$state_dir" "$plist"
-    uid="$(id -u "$user" 2>/dev/null || id -u)"
-    launchctl bootout "gui/${uid}/${label}" >/dev/null 2>&1 || true
-    if ! launchctl bootstrap "gui/${uid}" "$plist" >/dev/null 2>&1; then
-        launchctl load -w "$plist" >/dev/null 2>&1 || true
-    fi
-    if launchctl print "gui/${uid}/${label}" >/dev/null 2>&1; then
-        say_ok "已启用后台自动更新：每 ${interval} 秒比对上游；有新版本且 WorkBuddy 未运行时自动部署。"
+    i=0
+    while [ "$i" -lt 30 ]; do
+        newpid="$(ddy_watch_pid "$state_dir" 2>/dev/null || true)"
+        [ -n "$newpid" ] && break
+        sleep 0.1
+        i=$((i + 1))
+    done
+    ddy_claim_paths "$user" "$state_dir"
+    if [ -n "$newpid" ]; then
+        say_ok "已启用后台自动更新：每 ${interval} 秒比对上游（独立守护 PID ${newpid}，不注册登录项/后台活动）。"
         return 0
     fi
-    say_warn "已写入自动更新配置，但本次未能加载 LaunchAgent：${plist}"
+    say_warn "后台自动更新守护未能启动；打开工具箱或选择 ddy无限N 时仍会检查上游。"
     return 1
 }
 
 ddy_watch_remove() {
-    local user="$1" home="$2" state_dir="$3" label="" plist="" uid=""
-    [ "$(uname -s)" = "Darwin" ] || return 0
-    label="$(ddy_watch_label)"
-    plist="$(ddy_watch_plist_path "$home")"
-    uid="$(id -u "$user" 2>/dev/null || id -u)"
-    launchctl bootout "gui/${uid}/${label}" >/dev/null 2>&1 || true
-    launchctl unload "$plist" >/dev/null 2>&1 || true
-    rm -f "$plist" "$state_dir/watch-runner.sh" 2>/dev/null || true
+    local user="$1" home="$2" state_dir="$3" pid="" i=0
+    ddy_watch_purge_legacy "$home"
+    pid="$(ddy_watch_pid "$state_dir" 2>/dev/null || true)"
+    if [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null || true
+        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do sleep 0.1; i=$((i + 1)); done
+        if kill -0 "$pid" 2>/dev/null; then kill -9 "$pid" 2>/dev/null || true; fi
+    fi
+    rm -f "$state_dir/watch.pid" "$state_dir/watch-loop.sh" "$state_dir/watch-runner.sh" 2>/dev/null || true
     return 0
 }
 
 ddy_watch_status_text() {
-    local user="$1" home="$2" state_dir="$3" label="" plist="" uid="" auto="" state=""
+    local user="$1" home="$2" state_dir="$3" auto="" pid=""
     auto="$(ddy_state_get AUTO_UPDATE "$state_dir/state")"
     if [ -z "$auto" ] && [ "$(ddy_state_get LAST_RESULT "$state_dir/state")" = "restored" ]; then
         auto="paused"
@@ -15457,17 +15653,11 @@ ddy_watch_status_text() {
         printf '%s\n' "已关闭（DDY_INFINITE_NO_WATCHER=1）"
         return 0
     fi
-    if [ "$(uname -s)" != "Darwin" ]; then
-        printf '%s\n' "已开启（打开工具箱 / 选择 ddy无限N 时自动检查上游）"
-        return 0
-    fi
-    label="$(ddy_watch_label)"
-    plist="$(ddy_watch_plist_path "$home")"
-    uid="$(id -u "$user" 2>/dev/null || id -u)"
-    if [ -f "$plist" ] && launchctl print "gui/${uid}/${label}" >/dev/null 2>&1; then
-        printf '%s\n' "已开启（macOS 后台守护每 $(ddy_watch_interval) 秒检查上游）"
+    pid="$(ddy_watch_pid "$state_dir" 2>/dev/null || true)"
+    if [ -n "$pid" ]; then
+        printf '%s\n' "已开启（独立后台守护 PID ${pid}，每 $(ddy_watch_interval) 秒检查上游；不注册登录项）"
     else
-        printf '%s\n' "未启用后台守护（下次成功部署时会自动安装；仍会随菜单/选择检查更新）"
+        printf '%s\n' "未启用后台守护（下次成功部署时会自动启动；仍会随菜单/选择检查更新）"
     fi
 }
 
@@ -15537,13 +15727,17 @@ ddy_watch_tick() {
 # 打开工具箱主菜单时静默巡检：未装/已暂停/无更新时不打扰；有新版本时按 ddy_watch_tick 规则处理。
 ddy_auto_update_if_installed() {
     [ "${DDY_INFINITE_NO_AUTO_UPDATE:-0}" = "1" ] && return 0
-    local user="" home="" state_dir="" install_dir=""
+    local user="" home="" state_dir="" install_dir="" auto=""
     user="$(ddy_target_user)"
     home="$(ddy_target_home "$user")"
     state_dir="$(ddy_state_dir "$home")"
     install_dir="$(ddy_install_dir "$home")"
     [ -f "$state_dir/state" ] || return 0
     ddy_watch_tick "$user" "$home" "$state_dir" "$install_dir" 1 || true
+    auto="$(ddy_state_get AUTO_UPDATE "$state_dir/state")"
+    if [ "$auto" = "active" ] && [ -z "$(ddy_watch_pid "$state_dir" 2>/dev/null || true)" ]; then
+        ddy_watch_install "$user" "$home" "$state_dir" || true
+    fi
 }
 
 # 核心一键动作：run=全自动注入；dry-run=只读预演；restore=无损还原；verify=只读校验
@@ -15685,9 +15879,9 @@ ddy_action_autorun() {
         ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "deployed" "$report" "$home" "$applied_rev" "$auto_state" || true
         say_ok "${DDY_INFINITE_DISPLAY} 部署完成：补丁已写入并校验通过。"
         if ddy_badge_active "$home"; then
-            say_ok "界面标识已显示：WorkBuddy 窗口右上角常驻「ddy无限N 已开启」。"
+            say_ok "界面标识已显示：WorkBuddy 左侧栏「最近」上方已常驻「ddy无限N 已开启」。"
         elif [ "$badge_applied" -eq 1 ]; then
-            say_warn "界面标识已写入但回读检测异常；请重启 WorkBuddy 后查看右上角。"
+            say_warn "界面标识已写入但回读检测异常；请重启 WorkBuddy 后查看左侧栏「最近」上方。"
         fi
         if [ "${DDY_INFINITE_WATCH_TICK:-0}" = "1" ]; then
             :
@@ -15950,6 +16144,1107 @@ manage_ddy_infinite_n() {
     esac
 }
 
+# ==================== 16/17. WorkBuddy 彻底卸载与历史项目清理 ====================
+# 16. 彻底卸载 WorkBuddy：应用本体、~/.workbuddy*、~/WorkBuddy 项目、Library 用户级数据、缓存、
+#     偏好、日志、临时文件、钥匙串凭证与本工具箱 ddy无限N 守护/缓存全部移除，并做删除后复检。
+# 17. 只清历史项目/会话：删除 projects/workspace/会话缓存/日志/对话记忆及 SQLite 会话、空间、
+#     工作区、自动化运行历史；保留 settings.json、auth/keychain、偏好、插件、Skills、SOUL/IDENTITY、
+#     ddy无限N 补丁与界面徽标，效果是“个性化配置都在，但像从未聊过天”。
+
+wbx_make_engine() {
+    cat <<'PY_WORKBUDDY_MAINT'
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""WorkBuddy 维护引擎：彻底卸载 / 只清历史项目与本机聊天痕迹（保留个性化设置与 API 凭证）。"""
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import pwd
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+TEST_ROOT = os.environ.get("BOX_WORKBUDDY_TEST_ROOT", "").strip()
+WORKBUDDY_TOKEN = "workbuddy"
+
+# 这些表属于会话、项目/空间、自动化运行历史与 Buddy 快照，清理历史时只删行/清空；
+# automations、local_skills、skill_sync_meta、workspace_trust_decisions、迁移表与个性化/API 设置保留。
+HISTORY_TABLES = [
+    "session_model_switch_events",
+    "session_turn_interruptions",
+    "session_usage",
+    "sessions",
+    "space_library_folders",
+    "space_folders",
+    "spaces",
+    "workspaces",
+    "automation_delivery_outbox",
+    "automation_runs",
+    "automation_runtime_state",
+    "buddy_snapshots",
+]
+
+
+def fmt_bytes(n: int) -> str:
+    val = float(max(0, n))
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or unit == "GB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{n} B"
+
+
+def path_size(p: Path) -> int:
+    try:
+        if p.is_symlink() or p.is_file():
+            return p.lstat().st_size
+        if p.is_dir():
+            total = 0
+            for root, _dirs, files in os.walk(str(p), followlinks=False):
+                for name in files:
+                    fp = os.path.join(root, name)
+                    try:
+                        total += os.lstat(fp).st_size
+                    except OSError:
+                        pass
+            return total
+    except OSError:
+        pass
+    return 0
+
+
+def dir_children(p: Path) -> List[Path]:
+    if not p.is_dir() or p.is_symlink():
+        return []
+    try:
+        return sorted(p.iterdir(), key=lambda x: x.name)
+    except OSError:
+        return []
+
+
+def is_within(child: Path, parent: Path) -> bool:
+    try:
+        c = str(child.resolve())
+        p = str(parent.resolve())
+        return c == p or c.startswith(p.rstrip(os.sep) + os.sep)
+    except OSError:
+        return False
+
+
+def safe_chown(path: Path, uid: int, gid: int) -> None:
+    if os.geteuid() != 0:
+        return
+    try:
+        os.chown(str(path), uid, gid)
+    except OSError:
+        pass
+
+
+def remove_target(path: Path) -> Tuple[bool, str]:
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+            return True, ""
+        if path.is_dir():
+            def _onerror(func, p, _exc):
+                try:
+                    os.chmod(p, stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
+                    func(p)
+                except Exception:
+                    pass
+            shutil.rmtree(str(path), onerror=_onerror)
+            return True, ""
+        return False, "not found"
+    except Exception as exc:  # noqa: BLE001 - 逐项收集错误，不中断其它清理
+        return False, str(exc)
+
+
+def name_is_workbuddy(name: str) -> bool:
+    low = name.lower()
+    return WORKBUDDY_TOKEN in low or low.startswith(".workbuddy")
+
+
+def add_path_item(items: List[dict], seen: set, category: str, path: Path, desc: str, kind: str = "remove") -> None:
+    try:
+        key = str(path)
+        if key in seen:
+            return
+        if kind == "remove" and not (path.exists() or path.is_symlink()):
+            return
+        if kind == "clear_dir":
+            if not path.is_dir() or path.is_symlink() or not dir_children(path):
+                return
+        seen.add(key)
+        items.append({"category": category, "kind": kind, "path": path, "desc": desc})
+    except OSError:
+        pass
+
+
+def scan_named_children(items: List[dict], seen: set, category: str, directory: Path, desc_prefix: str, predicate=None) -> None:
+    for child in dir_children(directory):
+        ok = predicate(child.name) if predicate else name_is_workbuddy(child.name)
+        if ok:
+            add_path_item(items, seen, category, child, f"{desc_prefix} ({child.name})")
+
+
+def sqlite_tables(db_path: Path) -> List[str]:
+    if not db_path.is_file():
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3)
+        try:
+            rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            return [r[0] for r in rows]
+        finally:
+            conn.close()
+    except Exception:
+        return []
+
+
+def db_history_counts(db_path: Path) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    tables = set(sqlite_tables(db_path))
+    if not tables:
+        return out
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3)
+        try:
+            for table in HISTORY_TABLES:
+                if table in tables:
+                    try:
+                        out[table] = int(conn.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0])
+                    except Exception:
+                        pass
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return out
+
+
+def registered_workspaces(db_path: Path) -> List[Path]:
+    tables = set(sqlite_tables(db_path))
+    out: List[Path] = []
+    if "workspaces" in tables:
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3)
+            try:
+                for row in conn.execute("SELECT path FROM workspaces"):
+                    if row and isinstance(row[0], str) and row[0].strip():
+                        out.append(Path(row[0]).expanduser())
+            finally:
+                conn.close()
+        except Exception:
+            pass
+    if "sessions" in tables:
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3)
+            try:
+                for row in conn.execute("SELECT DISTINCT cwd FROM sessions WHERE cwd IS NOT NULL"):
+                    if row and isinstance(row[0], str) and row[0].strip():
+                        p = Path(row[0]).expanduser()
+                        if p not in out:
+                            out.append(p)
+            finally:
+                conn.close()
+        except Exception:
+            pass
+    return out
+
+
+def workbuddy_data_roots(home: Path) -> List[Path]:
+    roots = []
+    for name in (".workbuddy", ".workbuddy-ai", ".workbuddy-cn"):
+        p = home / name
+        if p.is_dir() and not p.is_symlink():
+            roots.append(p)
+    return roots
+
+
+def build_history_plan(home: Path, keep_files: bool) -> dict:
+    items: List[dict] = []
+    seen: set = set()
+    external: List[str] = []
+    db_reports: List[Tuple[Path, Dict[str, int]]] = []
+
+    def clear(root: Path, rel: str, desc: str, category: str = "聊天会话、记忆与缓存") -> None:
+        add_path_item(items, seen, category, root / rel, desc, "clear_dir")
+
+    for w in workbuddy_data_roots(home):
+        for rel, desc in (
+            ("projects", "会话记录与项目对话 (.workbuddy/projects)"),
+            ("sessions", "会话索引/状态 (.workbuddy/sessions)"),
+            ("workspace", "会话工作区快照与回滚 (.workbuddy/workspace)"),
+            ("user-display", "会话列表展示缓存 (.workbuddy/user-display)"),
+            ("file-tree-manifests", "会话文件树清单 (.workbuddy/file-tree-manifests)"),
+            ("plans", "任务计划历史 (.workbuddy/plans)"),
+            ("memory", "对话记忆文件 (.workbuddy/memory；保留根 SOUL/IDENTITY/USER/MEMORY)"),
+            ("shell-snapshots", "终端快照历史 (.workbuddy/shell-snapshots)"),
+            ("attachment-staging", "会话附件暂存 (.workbuddy/attachment-staging)"),
+            ("editor-sdk-backup", "编辑器会话备份 (.workbuddy/editor-sdk-backup)"),
+            ("editor-sdk-static-cache", "编辑器会话缓存 (.workbuddy/editor-sdk-static-cache)"),
+            ("audit-log", "操作审计日志与审计状态 (.workbuddy/audit-log)"),
+            ("logs", "运行/会话日志 (.workbuddy/logs)"),
+            ("cache", "会话与产品配置缓存 (.workbuddy/cache)"),
+            ("app/attachment-staging", "客户端附件暂存 (app/attachment-staging)"),
+            ("app/CodeCache", "客户端代码缓存 (app/CodeCache)"),
+            ("app/cache", "客户端缓存 (app/cache)"),
+            ("app/session/Cache", "Chromium 网络/页面缓存 (app/session/Cache)"),
+            ("app/session/Code Cache", "Chromium 代码缓存 (app/session/Code Cache)"),
+            ("app/session/GPUCache", "Chromium GPU 缓存 (app/session/GPUCache)"),
+            ("app/session/DawnGraphiteCache", "Chromium 图形缓存 (DawnGraphiteCache)"),
+            ("app/session/DawnWebGPUCache", "Chromium WebGPU 缓存 (DawnWebGPUCache)"),
+            ("app/session/Shared Dictionary", "Chromium 字典缓存 (Shared Dictionary)"),
+            ("app/session/Session Storage", "前端临时会话状态 (Session Storage，不含 Cookies)"),
+            ("app/session/Service Worker", "前端 Service Worker 会话缓存 (保留 Cookies/Local Storage)"),
+        ):
+            clear(w, rel, desc)
+        for snap in sorted(w.glob("*/sidebar-list-snapshot.json")):
+            add_path_item(items, seen, "聊天会话、记忆与缓存", snap, "侧边栏会话列表快照 (sidebar-list-snapshot.json)")
+        add_path_item(items, seen, "聊天会话、记忆与缓存", w / "app" / "data" / "expert-history.json", "最近使用专家历史 (expert-history.json)")
+        db = w / "workbuddy.db"
+        counts = db_history_counts(db)
+        if counts and any(counts.values()):
+            db_reports.append((db, counts))
+        managed_workspace_roots = [home / n for n in ("WorkBuddy", "WorkBuddy AI", "WorkBuddyAI")]
+        for path in registered_workspaces(db):
+            try:
+                p = Path(path).expanduser()
+                if not any(is_within(p, mr) for mr in managed_workspace_roots) and p.exists() and str(p) not in external:
+                    external.append(str(p))
+            except Exception:
+                pass
+
+    if not keep_files:
+        for name in ("WorkBuddy", "WorkBuddy AI", "WorkBuddyAI"):
+            ws = home / name
+            if ws.is_dir() and not ws.is_symlink():
+                add_path_item(items, seen, "项目文件（默认工作区）", ws, f"WorkBuddy 默认工作区里的项目文件 ({ws})", "clear_dir")
+
+    total_bytes = 0
+    for it in items:
+        if it["kind"] == "clear_dir":
+            children = dir_children(it["path"])
+            it["count"] = len(children)
+            sz = sum(path_size(c) for c in children)
+        else:
+            it["count"] = 1
+            sz = path_size(it["path"])
+        it["size"] = sz
+        total_bytes += sz
+
+    return {"items": items, "total_bytes": total_bytes, "db_reports": db_reports, "external": external}
+
+
+def print_history_scan(plan: dict) -> None:
+    items = plan["items"]
+    db_reports = plan["db_reports"]
+    if not items and not db_reports:
+        print("✓ 未检测到需要清理的 WorkBuddy 历史对话、项目或会话缓存，当前已是“设置过但没聊过天”的状态。")
+        return
+    print(f"检测到 {len(items)} 项历史/缓存文件、共 {fmt_bytes(plan['total_bytes'])}；另有 SQLite 会话/项目记录待清空：")
+    last_cat = None
+    for it in items:
+        if it["category"] != last_cat:
+            print(f"\n  [{it['category']}]")
+            last_cat = it["category"]
+        extra = f"，含 {it['count']} 个子项" if it["kind"] == "clear_dir" else ""
+        print(f"    - {it['desc']} ({fmt_bytes(it['size'])}{extra})")
+        print(f"      路径：{it['path']}")
+    if db_reports:
+        print("\n  [SQLite 会话/项目数据库（只删历史表行；个性化、插件、技能、自动化定义与迁移数据保留）]")
+        for db, counts in db_reports:
+            for table, count in counts.items():
+                if count > 0:
+                    print(f"    - {db.name} → {table}: {count} 行")
+    if plan["external"]:
+        print("\n  [仅从 WorkBuddy 历史/最近列表移除、不会删除的外部目录]")
+        for path in plan["external"]:
+            print(f"    - {path}")
+
+
+def clean_history_db(db_path: Path) -> Tuple[bool, List[str], int]:
+    notes: List[str] = []
+    before = 0
+    tables = set(sqlite_tables(db_path))
+    if not tables:
+        return True, notes, 0
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=12)
+        try:
+            conn.execute("PRAGMA busy_timeout=12000")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA secure_delete=ON")
+            existing = [t for t in HISTORY_TABLES if t in tables]
+            for t in existing:
+                try:
+                    before += int(conn.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0])
+                except Exception:
+                    pass
+            conn.execute("BEGIN IMMEDIATE")
+            for t in existing:
+                conn.execute(f'DELETE FROM "{t}"')
+            conn.commit()
+        finally:
+            conn.close()
+        # 重新连接清理空闲页与 WAL，避免已删除聊天文本/标题残留在数据库页中。
+        conn = sqlite3.connect(str(db_path), timeout=12)
+        try:
+            conn.execute("PRAGMA busy_timeout=12000")
+            conn.execute("PRAGMA secure_delete=ON")
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+            conn.execute("VACUUM")
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+            integrity = conn.execute("PRAGMA quick_check").fetchone()
+            if not integrity or str(integrity[0]).lower() != "ok":
+                return False, [f"{db_path}: quick_check={integrity}"], before
+            left = db_history_counts(db_path)
+            bad = {k: v for k, v in left.items() if v}
+            if bad:
+                return False, [f"{db_path}: 仍有历史表残留 {bad}"], before
+        finally:
+            conn.close()
+    except Exception as exc:
+        return False, [f"{db_path}: {exc}"], before
+    return True, notes, before
+
+
+def clean_history_plan(plan: dict, uid: int, gid: int) -> Tuple[int, List[str], int, int]:
+    freed = 0
+    ok_count = 0
+    errors: List[str] = []
+    rows = 0
+    for it in plan["items"]:
+        p: Path = it["path"]
+        if it["kind"] == "clear_dir":
+            for child in dir_children(p):
+                sz = path_size(child)
+                ok, err = remove_target(child)
+                if ok:
+                    freed += sz
+                    ok_count += 1
+                else:
+                    errors.append(f"{child}: {err}")
+            safe_chown(p, uid, gid)
+        else:
+            sz = path_size(p)
+            ok, err = remove_target(p)
+            if ok:
+                freed += sz
+                ok_count += 1
+            else:
+                errors.append(f"{p}: {err}")
+    for db, _counts in plan["db_reports"]:
+        ok, errs, count = clean_history_db(db)
+        rows += count
+        if not ok:
+            errors.extend(errs)
+        for suffix in ("", "-wal", "-shm"):
+            safe_chown(Path(str(db) + suffix), uid, gid)
+    return ok_count, errors, freed, rows
+
+
+def build_uninstall_plan(home: Path, os_name: str) -> dict:
+    items: List[dict] = []
+    seen: set = set()
+    external: List[str] = []
+    apps: List[Path] = []
+    keychain_items: List[dict] = []
+    receipts: List[str] = []
+
+    def add(category: str, path: Path, desc: str) -> None:
+        add_path_item(items, seen, category, path, desc, "remove")
+
+    # 1) 用户目录：~/.workbuddy*、默认工作区、Linux XDG、本工具箱 ddy 缓存/状态
+    try:
+        for child in sorted(home.iterdir(), key=lambda x: x.name):
+            low = child.name.lower()
+            if low.startswith(".workbuddy") or child.name in ("WorkBuddy", "WorkBuddy AI", "WorkBuddyAI", "workbuddy"):
+                add("WorkBuddy 数据、项目与个人配置", child, f"用户目录 ({child.name})")
+    except OSError:
+        pass
+    for rel in (
+        ".local/share/fuwuqi/ddy-infinite-n",
+        ".local/state/fuwuqi/ddy-infinite-n",
+    ):
+        add("ddy无限N 托管文件", home / rel, f"ddy无限N 工具文件 ({rel})")
+    if os_name == "Linux":
+        for base in (".config", ".cache", ".local/share", ".local/state"):
+            scan_named_children(items, seen, "WorkBuddy 数据、项目与个人配置", home / base, "Linux 应用数据")
+
+    # 2) macOS ~/Library 与其它用户痕迹
+    if os_name == "Darwin":
+        lib = home / "Library"
+        for base, prefix in (
+            ("Application Support", "应用支持数据"),
+            ("Caches", "应用缓存"),
+            ("Preferences", "偏好设置文件"),
+            ("Preferences/ByHost", "按主机偏好设置"),
+            ("Logs", "应用日志"),
+            ("HTTPStorages", "HTTP 存储"),
+            ("WebKit", "WebKit 数据"),
+            ("Containers", "App 容器"),
+            ("Application Scripts", "App 脚本目录"),
+            ("Saved Application State", "保存的窗口/应用状态"),
+            ("Cookies", "Cookies 文件"),
+            ("Group Containers", "Group Containers 数据"),
+            ("LaunchAgents", "用户 LaunchAgent"),
+            ("Logs/DiagnosticReports", "崩溃/诊断日志"),
+        ):
+            scan_named_children(items, seen, "macOS Library 用户级数据", lib / base, prefix)
+        shared = lib / "Application Support" / "com.apple.sharedfilelist" / "com.apple.LSSharedFileList.ApplicationRecentDocuments"
+        scan_named_children(items, seen, "macOS 最近使用项目", shared, "最近文稿记录")
+        # WorkBuddy 的 ddy∞N 后台守护（名字不含 workbuddy，单独点名）
+        add("ddy无限N 托管文件", lib / "LaunchAgents" / "com.fuwuqi.ddy-infinite-n.plist", "ddy∞N 后台自动更新 LaunchAgent")
+        # 废纸篓中残留的 WorkBuddy 应用副本（只看 .Trash 顶层应用名）
+        for trashed in sorted((home / ".Trash").glob("*.app")):
+            if name_is_workbuddy(trashed.name):
+                add("WorkBuddy 应用副本（废纸篓）", trashed, f"废纸篓里的 WorkBuddy 副本 ({trashed.name})")
+
+    # 3) 应用本体（含废纸篓、~/Applications、/Users/Shared、测试沙箱根）
+    if TEST_ROOT:
+        app_roots = [Path(TEST_ROOT) / "Applications", home / "Applications", Path(TEST_ROOT) / "Users" / "Shared"]
+    else:
+        app_roots = [Path("/Applications"), home / "Applications", Path("/Users/Shared")]
+    for root in app_roots:
+        for child in dir_children(root):
+            if child.name.lower().endswith(".app") and name_is_workbuddy(child.name):
+                add("WorkBuddy 应用程序本体", child, f"应用程序包 ({child})")
+                apps.append(child)
+
+    # 4) macOS 系统级残留：/Users/Shared 普通用户也可清理自己可写的共享痕迹；/Library 仅 root 时有权限处理。
+    if os_name == "Darwin":
+        shared_root = Path(TEST_ROOT) / "Users" / "Shared" if TEST_ROOT else Path("/Users/Shared")
+        scan_named_children(items, seen, "系统共享残留", shared_root, "共享 WorkBuddy 数据")
+        if os.geteuid() == 0:
+            sys_roots = [Path(TEST_ROOT) / "Library"] if TEST_ROOT else [Path("/Library")]
+            for libroot in sys_roots:
+                for sub in ("Application Support", "Caches", "Logs", "Preferences", "LaunchDaemons", "LaunchAgents", "PrivilegedHelperTools"):
+                    scan_named_children(items, seen, "macOS Library 系统级残留", libroot / sub, "系统级 WorkBuddy 数据")
+
+    # 5) 临时目录里残留的 WorkBuddy 套接字/附件/运行目录
+    temp_roots = [Path(TEST_ROOT) / "tmp"] if TEST_ROOT else [Path(tempfile.gettempdir()), Path("/tmp")]
+    seen_temp = set()
+    for troot in temp_roots:
+        try:
+            key = str(troot.resolve())
+        except OSError:
+            key = str(troot)
+        if key in seen_temp:
+            continue
+        seen_temp.add(key)
+        scan_named_children(items, seen, "WorkBuddy 临时文件与套接字", troot, "临时残留")
+
+    # 6) 继承旧数据库里的外部工作区：只报告不删，避免误删用户自己的代码仓库
+    for w in workbuddy_data_roots(home):
+        for path in registered_workspaces(w / "workbuddy.db"):
+            try:
+                p = Path(path).expanduser()
+                managed_names = {"WorkBuddy", "WorkBuddy AI", "WorkBuddyAI", "workbuddy"}
+                managed_roots = [home / n for n in managed_names]
+                is_managed = any(is_within(p, mr) for mr in managed_roots)
+                if not is_managed and p.exists() and str(p) not in external:
+                    parts_low = [part.lower() for part in p.parts]
+                    if not any(".workbuddy" in part or part.startswith("workbuddy-") for part in parts_low):
+                        external.append(str(p))
+            except Exception:
+                pass
+
+    # 7) 钥匙串元数据与 pkg 收据（只在真实系统、非测试根时探测）
+    if os_name == "Darwin" and not TEST_ROOT:
+        keychain_items = find_keychain_items("Darwin", os.environ.get("WBX_TARGET_USER", ""))
+        receipts = find_pkg_receipts()
+
+    # 过滤被父目录覆盖的子项
+    remove_paths = [it["path"] for it in items]
+    filtered = []
+    for it in items:
+        parent_covered = False
+        for other in remove_paths:
+            if other == it["path"]:
+                continue
+            try:
+                if is_within(it["path"], other) and it["path"] != other:
+                    parent_covered = True
+                    break
+            except Exception:
+                pass
+        if not parent_covered:
+            filtered.append(it)
+    items = filtered
+
+    total_bytes = 0
+    for it in items:
+        sz = path_size(it["path"])
+        it["size"] = sz
+        it["count"] = 1
+        total_bytes += sz
+
+    return {
+        "items": items,
+        "total_bytes": total_bytes,
+        "apps": apps,
+        "external": external,
+        "keychain": keychain_items,
+        "receipts": receipts,
+    }
+
+
+def print_uninstall_scan(plan: dict) -> None:
+    items = plan["items"]
+    if not items and not plan["keychain"] and not plan["receipts"]:
+        print("✓ 未检测到 WorkBuddy 应用、数据、项目、缓存或登录凭证残留；本机已是未安装状态。")
+        return
+    print(f"检测到 {len(items)} 项 WorkBuddy 文件/目录，共 {fmt_bytes(plan['total_bytes'])}，将全部永久删除：")
+    last_cat = None
+    for it in items:
+        if it["category"] != last_cat:
+            print(f"\n  [{it['category']}]")
+            last_cat = it["category"]
+        print(f"    - {it['desc']} ({fmt_bytes(it['size'])})")
+        print(f"      路径：{it['path']}")
+    if plan["keychain"]:
+        print(f"\n  [macOS 钥匙串] {len(plan['keychain'])} 项 WorkBuddy 登录/加密凭证将删除（不显示密钥内容）")
+    if plan["receipts"]:
+        print("\n  [安装收据] " + ", ".join(plan["receipts"]))
+    if plan["external"]:
+        print("\n  [安全提示：以下外部目录只是登记在 WorkBuddy 里，并非 ~/WorkBuddy 生成的项目文件，不会删除]")
+        for path in plan["external"]:
+            print(f"    - {path}")
+
+
+# ---------- macOS 钥匙串 / pkgutil / LaunchServices / defaults / TCC（元数据级，绝不读取或输出密钥） ----------
+def _as_user(args: List[str], target_user: str) -> List[str]:
+    if os.geteuid() == 0 and target_user and target_user != "root":
+        return ["sudo", "-u", target_user, "-H"] + args
+    return args
+
+
+def find_keychain_items(_os_name: str, target_user: str) -> List[dict]:
+    if not shutil.which("security"):
+        return []
+    try:
+        proc = subprocess.run(
+            _as_user(["security", "dump-keychain"], target_user),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=15, check=False,
+        )
+        raw = proc.stdout or ""
+    except Exception:
+        return []
+    items: List[dict] = []
+    current_class = ""
+    current_attrs: Dict[str, str] = {}
+
+    def flush() -> None:
+        nonlocal current_class, current_attrs
+        if not current_class:
+            return
+        blob = " ".join(str(v) for v in current_attrs.values()).lower()
+        if "workbuddy" in blob:
+            items.append({"class": current_class, "attrs": dict(current_attrs)})
+        current_class = ""
+        current_attrs = {}
+
+    for line in raw.splitlines():
+        if line.startswith("keychain:"):
+            flush()
+            continue
+        m_cls = re.match(r'^class:\s*"([^"]+)"', line.strip())
+        if m_cls:
+            current_class = m_cls.group(1)
+            continue
+        m_attr = re.match(r'^\s*(?:"([^"]+)"|0x[0-9A-Fa-f]+)\s*<[^>]+>="([^"]*)"', line)
+        if m_attr:
+            key = m_attr.group(1) or "label"
+            current_attrs[key] = m_attr.group(2)
+    flush()
+    return items
+
+
+def delete_keychain_items(items: List[dict], target_user: str) -> int:
+    deleted = 0
+    for item in items:
+        cls = item["class"]
+        attrs = item["attrs"]
+        if cls == "genp":
+            args = ["security", "delete-generic-password"]
+            if attrs.get("svce"):
+                args += ["-s", attrs["svce"]]
+            if attrs.get("acct"):
+                args += ["-a", attrs["acct"]]
+            if not attrs.get("svce") and not attrs.get("acct"):
+                continue
+        elif cls == "inet":
+            args = ["security", "delete-internet-password"]
+            if attrs.get("srvr"):
+                args += ["-s", attrs["srvr"]]
+            if attrs.get("acct"):
+                args += ["-a", attrs["acct"]]
+            if not attrs.get("srvr") and not attrs.get("acct"):
+                continue
+        else:
+            continue
+        args = _as_user(args, target_user)
+        try:
+            for _ in range(8):
+                proc = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+                if proc.returncode == 0:
+                    deleted += 1
+                else:
+                    break
+        except Exception:
+            pass
+    return deleted
+
+
+def find_pkg_receipts() -> List[str]:
+    if not shutil.which("pkgutil"):
+        return []
+    try:
+        out = subprocess.check_output(["pkgutil", "--pkgs"], text=True, errors="replace", timeout=10)
+        return [ln.strip() for ln in out.splitlines() if "workbuddy" in ln.lower()]
+    except Exception:
+        return []
+
+
+def bootout_launch_agents(paths: List[Path], uid: int, target_user: str) -> None:
+    if TEST_ROOT or not shutil.which("launchctl"):
+        return
+    for p in paths:
+        name = p.name
+        try:
+            if "LaunchAgents" in str(p):
+                subprocess.run(_as_user(["launchctl", "bootout", f"gui/{uid}/{name[:-6] if name.endswith('.plist') else name}"], target_user), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
+                subprocess.run(_as_user(["launchctl", "unload", "-w", str(p)], target_user), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
+            else:
+                subprocess.run(["launchctl", "bootout", f"system/{name[:-6] if name.endswith('.plist') else name}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
+        except Exception:
+            pass
+
+
+def system_clean_macos(target_user: str, uid: int, apps: List[Path], prefs_domains: List[str], receipt_ids: List[str], keychain_items: List[dict]) -> Tuple[int, List[str]]:
+    notes: List[str] = []
+    if not TEST_ROOT and apps and shutil.which("osascript"):
+        pass
+    if TEST_ROOT:
+        return 0, notes
+    # 1) 先 unregister LaunchServices，再让 defaults/TCC/pkgutil/security 逐项清理。
+    lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    if os.path.isfile(lsreg):
+        for app in apps:
+            try:
+                subprocess.run(_as_user([lsreg, "-u", str(app)], target_user), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+            except Exception:
+                pass
+    for dom in prefs_domains:
+        try:
+            subprocess.run(_as_user(["defaults", "delete", dom], target_user), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
+        except Exception:
+            pass
+        if shutil.which("tccutil"):
+            try:
+                subprocess.run(["tccutil", "reset", "All", dom], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
+            except Exception:
+                pass
+    for rid in receipt_ids:
+        if shutil.which("pkgutil"):
+            try:
+                subprocess.run(["pkgutil", "--forget", rid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+            except Exception:
+                pass
+    deleted_keys = delete_keychain_items(keychain_items, target_user)
+    if deleted_keys:
+        notes.append(f"已删除 {deleted_keys} 项 WorkBuddy 钥匙串凭证")
+    return deleted_keys, notes
+
+
+def main() -> int:
+    if len(sys.argv) < 5:
+        print("usage: engine.py <mode> <target_user> <home_dir> <os_name> [option]", file=sys.stderr)
+        return 2
+    mode = sys.argv[1]
+    target_user = sys.argv[2]
+    home = Path(sys.argv[3])
+    os_name = sys.argv[4]
+    option = sys.argv[5] if len(sys.argv) > 5 else ""
+    try:
+        pw = pwd.getpwnam(target_user)
+        uid, gid = pw.pw_uid, pw.pw_gid
+    except KeyError:
+        print(f"找不到目标用户：{target_user}", file=sys.stderr)
+        return 2
+    os.environ["WBX_TARGET_USER"] = target_user
+
+    if mode == "history-scan":
+        plan = build_history_plan(home, option == "keep")
+        print_history_scan(plan)
+        return 0
+
+    if mode == "history-clean":
+        plan = build_history_plan(home, option == "keep")
+        if not plan["items"] and not plan["db_reports"]:
+            print("✓ 未检测到需要清理的 WorkBuddy 历史项目或会话数据，当前已是干净状态。")
+            return 0
+        ok_count, errors, freed, rows = clean_history_plan(plan, uid, gid)
+        if errors:
+            print("")
+            print("✗ 部分 WorkBuddy 历史数据清理失败：")
+            for err in errors:
+                print("    - " + err)
+            return 1
+        print("")
+        print(f"✓ 历史清理完成：移除了 {ok_count} 个会话/项目文件或缓存子项，清空 {rows} 行 SQLite 会话/项目记录，释放约 {fmt_bytes(freed)}。")
+        print("✓ 已保留：WorkBuddy 应用、settings.json、登录/API 凭证(auth/keychain)、个性化主题/偏好、已安装插件/Skills/Agents、ddy无限N 破甲设置与徽标。")
+        print("✓ 默认工作区目录仍保留为空目录；外部登记的原始代码目录没有被删除。")
+        return 0
+
+    if mode == "uninstall-scan":
+        plan = build_uninstall_plan(home, os_name)
+        print_uninstall_scan(plan)
+        return 0
+
+    if mode == "uninstall-clean":
+        plan = build_uninstall_plan(home, os_name)
+        items = plan["items"]
+        if not items and not plan["keychain"] and not plan["receipts"]:
+            print("✓ 未检测到 WorkBuddy 残留，本机已是未安装状态。")
+            return 0
+        prefs_domains = []
+        launch_plists: List[Path] = []
+        for it in items:
+            p: Path = it["path"]
+            namelow = p.name.lower()
+            if ".plist" in namelow and "preferences" in str(p).lower():
+                prefs_domains.append(p.name[:-6] if p.name.endswith(".plist") else p.name)
+            if p.parent.name in ("LaunchAgents", "LaunchDaemons") and p.name.endswith(".plist"):
+                launch_plists.append(p)
+        bootout_launch_agents(launch_plists, uid, target_user)
+        _keys, notes = system_clean_macos(target_user, uid, plan["apps"], prefs_domains, plan["receipts"], plan["keychain"])
+        for n in notes:
+            print("• " + n)
+        freed = 0
+        ok_count = 0
+        errors: List[str] = []
+        for it in items:
+            p = it["path"]
+            sz = it["size"]
+            ok, err = remove_target(p)
+            if ok:
+                freed += sz
+                ok_count += 1
+            else:
+                errors.append(f"{p}: {err}")
+        # 清理空的 fuwuqi 父目录（只有 ddy 子目录，不含 dp 等其它工具）
+        for rel in (".local/share/fuwuqi", ".local/state/fuwuqi"):
+            parent = home / rel
+            try:
+                if parent.is_dir() and not any(parent.iterdir()):
+                    parent.rmdir()
+            except OSError:
+                pass
+        print("")
+        if errors:
+            print("✗ WorkBuddy 彻底卸载遇到错误：")
+            for err in errors:
+                print("    - " + err)
+        print(f"已删除 {ok_count} 项 WorkBuddy 应用/数据/项目/缓存，释放约 {fmt_bytes(freed)}。")
+        # 复检：重新按相同根目录扫描，若还有残留则明确列出并非零退出。
+        after = build_uninstall_plan(home, os_name)
+        left = after["items"]
+        if left or after["keychain"] or after["receipts"]:
+            print("✗ 复检仍有残留：")
+            for it in left:
+                print("    - " + str(it["path"]))
+            if after["keychain"]:
+                print(f"    - 钥匙串仍有 {len(after['keychain'])} 项")
+            if after["receipts"]:
+                print("    - 安装收据：" + ", ".join(after["receipts"]))
+            return 1
+        if errors:
+            return 1
+        print("✓ 复检通过：未发现 WorkBuddy 应用、项目、个人配置、缓存、日志、后台项或登录凭证残留。")
+        if plan["external"]:
+            print("• 以下外部目录只是曾被 WorkBuddy 登记，不属于 WorkBuddy 数据，按安全策略未删除：")
+            for path in plan["external"]:
+                print("    - " + path)
+        return 0
+
+    print(f"unknown mode: {mode}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PY_WORKBUDDY_MAINT
+}
+
+wbx_uninstall_usage() {
+    cat <<'WBX_UNINSTALL_HELP'
+彻底卸载 WorkBuddy（菜单 16）—— 永久删除，不可恢复
+
+用法：
+  fuwuqi wb-uninstall                交互预览并确认后彻底卸载
+  fuwuqi wb-uninstall --dry-run      只扫描并列出将删除的应用、项目、数据、缓存与凭证，不删任何东西
+  fuwuqi wb-uninstall --yes          免确认直接执行（用于自动化；仍会先输出预览）
+选项：
+  --user <用户名>                    指定 WorkBuddy 所属用户（默认当前用户 / sudo 的真实用户）
+  -h, --help                         显示本帮助
+
+会删除：WorkBuddy 应用本体（含废纸篓副本）、~/.workbuddy* 全部数据（含项目/聊天/API/登录）、~/WorkBuddy 项目、
+        ~/Library 下 WorkBuddy/WorkBuddyPatcher/com.tencent.workbuddy* 偏好/缓存/日志/WebKit/HTTPStorage/容器、
+        临时文件与套接字、系统级 WorkBuddy 残留、macOS 钥匙串 WorkBuddy 凭证、pkg 收据与 TCC 授权记录，
+        以及本工具箱的 ddy无限N 后台守护（含旧版 LaunchAgent）、缓存与状态。外部登记的非 WorkBuddy 原始代码目录只解除登记、不删。
+WBX_UNINSTALL_HELP
+}
+
+wbx_clean_usage() {
+    cat <<'WBX_CLEAN_HELP'
+清理 WorkBuddy 历史项目（菜单 17）—— 设置和 API 保留，像从未聊过天
+
+用法：
+  fuwuqi wb-clean                    预览并确认后清理（完成后自动重启 WorkBuddy 显示全新状态）
+  fuwuqi wb-clean --dry-run          只预览将清理的历史项目/会话/缓存，不修改、不关闭客户端
+  fuwuqi wb-clean --yes              免确认直接清理
+  fuwuqi wb-clean --keep-workspace-files  只清会话/项目列表与缓存，保留默认工作区 ~/WorkBuddy 里的磁盘项目文件
+  fuwuqi wb-clean --no-restart       清理后不自动启动 WorkBuddy
+选项：
+  --user <用户名>                    指定目标用户（默认当前用户 / sudo 的真实用户）
+  -h, --help                         显示本帮助
+
+会清理：~/.workbuddy/projects 对话、sessions/workspace/user-display/file-tree-manifests/plans、
+        会话记忆 memory、附件暂存、编辑器备份、审计/运行日志、会话缓存与侧边栏列表快照、expert-history、
+        SQLite 中 sessions/session_*/workspaces/spaces/space_*/automation_runs/automation_*运行状态/buddy_snapshots，
+        以及 ~/WorkBuddy 默认工作区里的历史项目文件（可用 --keep-workspace-files 保留）。
+会保留：WorkBuddy 应用与 ddy无限N 补丁/徽标、settings.json、auth/login/keychain/API 凭证、主题/外观等
+        个性化偏好、插件/Skills/Agents/SOUL/IDENTITY/USER/根 MEMORY.md、自动化定义与外部原始代码目录。
+WBX_CLEAN_HELP
+}
+
+# 入口：fuwuqi wb-uninstall / 菜单 16
+purge_workbuddy_all() {
+    local dry_run=0 auto_yes=0 target_user="" arg="" user="" home_dir="" os_name="" py_bin="" engine_py=""
+    local scan_out="" scan_rc=0 rc=0
+    while [ $# -gt 0 ]; do
+        arg="$1"
+        shift
+        case "$arg" in
+            --dry-run|--scan|-n) dry_run=1 ;;
+            --yes|-y|--force) auto_yes=1 ;;
+            --user)
+                target_user="${1:-}"
+                shift || true
+                ;;
+            --user=*) target_user="${arg#--user=}" ;;
+            -h|--help|help) wbx_uninstall_usage; return 0 ;;
+            *)
+                say_err "未知参数：${arg}"
+                wbx_uninstall_usage
+                return 2
+                ;;
+        esac
+    done
+    if [ "$dry_run" -eq 0 ] && [ "$auto_yes" -eq 0 ] && [ ! -t 0 ]; then
+        say_err "彻底卸载 WorkBuddy 需要交互确认，不能用管道运行（仅扫描请加 --dry-run，直接执行请加 --yes）。"
+        return 1
+    fi
+    [ -n "$target_user" ] || target_user="$(ddy_target_user)"
+    case "$target_user" in
+        ''|*[!a-zA-Z0-9._-]*) say_err "用户名不合法：${target_user}"; return 1 ;;
+    esac
+    if ! id "$target_user" >/dev/null 2>&1; then
+        say_err "没有这个用户：${target_user}"
+        return 1
+    fi
+    user="$target_user"
+    home_dir="$(ddy_target_home "$user")"
+    if [ -z "$home_dir" ] || [ ! -d "$home_dir" ]; then
+        say_err "找不到用户 ${user} 的家目录：${home_dir:-空}"
+        return 1
+    fi
+    os_name="$(uname -s 2>/dev/null || echo unknown)"
+    py_bin="$(ddy_ensure_python "$user" 2>/dev/null || true)"
+    if [ -z "$py_bin" ]; then
+        say_err "需要 Python 3.8+ 才能运行 WorkBuddy 维护引擎，请先安装 python3。"
+        return 1
+    fi
+    engine_py="$(mktemp "${TMPDIR:-/tmp}/box_wb_maint.XXXXXX.py")" || { say_err "创建临时引擎失败"; return 1; }
+    ERR_FILE="$engine_py"
+    if ! wbx_make_engine > "$engine_py"; then
+        rm -f "$engine_py"; ERR_FILE=""
+        say_err "写入 WorkBuddy 维护引擎失败"
+        return 1
+    fi
+
+    echo ""
+    say_warn "【彻底卸载】将永久删除 WorkBuddy 的应用、项目、全部数据、API/登录凭证、缓存和后台守护，不可恢复。"
+    echo ""
+    scan_out="$("$py_bin" "$engine_py" uninstall-scan "$user" "$home_dir" "$os_name" 2>&1)"
+    scan_rc=$?
+    printf '%s\n' "$scan_out"
+    if [ "$scan_rc" -ne 0 ]; then
+        rm -f "$engine_py"; ERR_FILE=""
+        say_err "扫描 WorkBuddy 卸载范围失败（退出码 ${scan_rc}），未做任何删除。"
+        return "$scan_rc"
+    fi
+    if [ "$dry_run" -eq 1 ]; then
+        rm -f "$engine_py"; ERR_FILE=""
+        say_info "以上为只读预演结果，未删除任何文件、项目、偏好或凭证。"
+        return 0
+    fi
+    if [ "$auto_yes" -eq 0 ]; then
+        if ! ask_yes "确认永久卸载 WorkBuddy 并删除以上全部内容？此操作不可撤销 [y/N]: " 0; then
+            say_info "已取消，未删除任何内容。"
+            rm -f "$engine_py"; ERR_FILE=""
+            return 0
+        fi
+    fi
+
+    echo ""
+    say_info "正在停止 WorkBuddy、移除 ddy无限N 后台守护并执行彻底卸载…"
+    ddy_watch_remove "$user" "$home_dir" "$(ddy_state_dir "$home_dir")" || true
+    if ! ddy_close_workbuddy "$user"; then
+        rm -f "$engine_py"; ERR_FILE=""
+        say_err "无法完全退出 WorkBuddy，已中止卸载；请手动退出客户端后重试。"
+        return 1
+    fi
+    "$py_bin" "$engine_py" uninstall-clean "$user" "$home_dir" "$os_name"
+    rc=$?
+    rm -f "$engine_py"; ERR_FILE=""
+    if [ "$rc" -eq 0 ]; then
+        say_ok "WorkBuddy 已彻底卸载；应用、项目、个人配置/API、缓存、钥匙串凭证与后台项已清理并复检通过。"
+    else
+        say_err "WorkBuddy 卸载未完全成功（退出码 ${rc}）；请查看上方残留/权限错误，必要时用 sudo 重试。"
+    fi
+    return "$rc"
+}
+
+# 入口：fuwuqi wb-clean / 菜单 17
+clean_workbuddy_history() {
+    local dry_run=0 auto_yes=0 keep_files=0 no_restart=0 target_user="" arg="" user="" home_dir="" os_name=""
+    local py_bin="" engine_py="" option="clean" scan_out="" scan_rc=0 rc=0
+    while [ $# -gt 0 ]; do
+        arg="$1"
+        shift
+        case "$arg" in
+            --dry-run|--scan|-n) dry_run=1 ;;
+            --yes|-y|--force) auto_yes=1 ;;
+            --keep-workspace-files|--keep-project-files) keep_files=1 ;;
+            --no-restart) no_restart=1 ;;
+            --user)
+                target_user="${1:-}"
+                shift || true
+                ;;
+            --user=*) target_user="${arg#--user=}" ;;
+            -h|--help|help) wbx_clean_usage; return 0 ;;
+            *)
+                say_err "未知参数：${arg}"
+                wbx_clean_usage
+                return 2
+                ;;
+        esac
+    done
+    if [ "$dry_run" -eq 0 ] && [ "$auto_yes" -eq 0 ] && [ ! -t 0 ]; then
+        say_err "清理 WorkBuddy 历史项目需要交互确认，不能用管道运行（仅扫描请加 --dry-run，直接执行请加 --yes）。"
+        return 1
+    fi
+    [ -n "$target_user" ] || target_user="$(ddy_target_user)"
+    case "$target_user" in
+        ''|*[!a-zA-Z0-9._-]*) say_err "用户名不合法：${target_user}"; return 1 ;;
+    esac
+    if ! id "$target_user" >/dev/null 2>&1; then
+        say_err "没有这个用户：${target_user}"
+        return 1
+    fi
+    user="$target_user"
+    home_dir="$(ddy_target_home "$user")"
+    if [ -z "$home_dir" ] || [ ! -d "$home_dir" ]; then
+        say_err "找不到用户 ${user} 的家目录：${home_dir:-空}"
+        return 1
+    fi
+    os_name="$(uname -s 2>/dev/null || echo unknown)"
+    py_bin="$(ddy_ensure_python "$user" 2>/dev/null || true)"
+    if [ -z "$py_bin" ]; then
+        say_err "需要 Python 3.8+ 才能运行 WorkBuddy 历史清理引擎，请先安装 python3。"
+        return 1
+    fi
+    engine_py="$(mktemp "${TMPDIR:-/tmp}/box_wb_maint.XXXXXX.py")" || { say_err "创建临时引擎失败"; return 1; }
+    ERR_FILE="$engine_py"
+    if ! wbx_make_engine > "$engine_py"; then
+        rm -f "$engine_py"; ERR_FILE=""
+        say_err "写入 WorkBuddy 维护引擎失败"
+        return 1
+    fi
+    [ "$keep_files" -eq 1 ] && option="keep"
+
+    echo ""
+    say_info "【只清历史项目】将清理会话记录、项目/空间、对话记忆、工作区项目文件与会话缓存；个性化设置与 API/登录凭证保持不动。"
+    echo ""
+    scan_out="$("$py_bin" "$engine_py" history-scan "$user" "$home_dir" "$os_name" "$option" 2>&1)"
+    scan_rc=$?
+    printf '%s\n' "$scan_out"
+    if [ "$scan_rc" -ne 0 ]; then
+        rm -f "$engine_py"; ERR_FILE=""
+        say_err "扫描 WorkBuddy 历史项目失败（退出码 ${scan_rc}），未做任何清理。"
+        return "$scan_rc"
+    fi
+    if [ "$dry_run" -eq 1 ]; then
+        rm -f "$engine_py"; ERR_FILE=""
+        say_info "以上为只读预演结果，未修改任何文件、数据库或设置。"
+        return 0
+    fi
+    case "$scan_out" in
+        *"未检测到需要清理的 WorkBuddy 历史对话"*)
+            rm -f "$engine_py"; ERR_FILE=""
+            say_ok "当前已是“个性化设置保留、但没有历史对话/项目”的干净状态，无需关闭或重启 WorkBuddy。"
+            return 0
+            ;;
+    esac
+    if [ "$auto_yes" -eq 0 ]; then
+        if ! ask_yes "确认清理以上 WorkBuddy 历史项目并保留设置/API？[y/N]: " 0; then
+            say_info "已取消，未清理任何内容。"
+            rm -f "$engine_py"; ERR_FILE=""
+            return 0
+        fi
+    fi
+
+    echo ""
+    say_info "正在退出 WorkBuddy 以安全清理 SQLite 与项目/会话文件…"
+    if ! ddy_close_workbuddy "$user"; then
+        rm -f "$engine_py"; ERR_FILE=""
+        say_err "无法完全退出 WorkBuddy，已中止历史清理；未改动任何数据。"
+        return 1
+    fi
+    "$py_bin" "$engine_py" history-clean "$user" "$home_dir" "$os_name" "$option"
+    rc=$?
+    rm -f "$engine_py"; ERR_FILE=""
+    if [ "$rc" -eq 0 ]; then
+        say_ok "WorkBuddy 历史项目已清理：个性化设置、API 凭证与 ddy无限N 补丁保持不变。"
+        if [ "$no_restart" -eq 0 ]; then
+            ddy_launch_workbuddy "$user" "$home_dir" || true
+        else
+            say_info "已指定 --no-restart：下次手动启动 WorkBuddy 即可看到全新空白历史。"
+        fi
+    else
+        say_err "WorkBuddy 历史清理遇到错误（退出码 ${rc}），请查看上方明细。"
+    fi
+    return "$rc"
+}
+
 # ==================== 主菜单 ====================
 show_menu() {
     local c=""
@@ -15973,9 +17268,11 @@ show_menu() {
         echo "13. dp无限N"
         echo "14. 清理DSH聊天记录"
         echo "15. ddy无限N"
+        echo "16. 彻底卸载 WorkBuddy"
+        echo "17. 清理 WorkBuddy 历史项目"
         echo " 0. 退出"
         echo "=================================="
-        read -rp "请选择 [0-15]: " c || { say_info "输入已结束，退出菜单"; return 0; }
+        read -rp "请选择 [0-17]: " c || { say_info "输入已结束，退出菜单"; return 0; }
         c="$(printf '%s' "$c" | tr -d '[:space:]')"
         case "$c" in
             1) check_server || true ;;
@@ -15993,8 +17290,10 @@ show_menu() {
             13) manage_dp_infinite_n || true; pause || return 0 ;;
             14) clean_dsh_chats || true; pause || return 0 ;;
             15) manage_ddy_infinite_n || true; pause || return 0 ;;
+            16) purge_workbuddy_all || true; pause || return 0 ;;
+            17) clean_workbuddy_history || true; pause || return 0 ;;
             0) say_info "再见"; exit 0 ;;
-            *) say_err "请输入 0~15 的数字" ;;
+            *) say_err "请输入 0~17 的数字" ;;
         esac
     done
 }
@@ -16101,6 +17400,18 @@ main() {
             install_shortcut || true
             manage_ddy_infinite_n "$@"
             ;;
+        wb-uninstall|workbuddy-uninstall|purge-workbuddy|wbx-uninstall)
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
+            install_shortcut || true
+            purge_workbuddy_all "$@"
+            ;;
+        wb-clean|workbuddy-clean|clean-workbuddy|wb-history|wbx-clean)
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
+            install_shortcut || true
+            clean_workbuddy_history "$@"
+            ;;
         dsh-clean|clean-dsh|dsh-reset|dsh)
             shift || true
             self_update_if_installed "auto" "$action" "$@"
@@ -16119,7 +17430,7 @@ main() {
             show_menu
             ;;
         *)
-            say_err "未知参数：${action}（可用：check / password / agy / codex / codex-clean / dp / ddy / dsh-clean / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / usb / oracle / ai-clean / update）"
+            say_err "未知参数：${action}（可用：check / password / agy / codex / codex-clean / dp / ddy / wb-clean / wb-uninstall / dsh-clean / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / usb / oracle / ai-clean / update）"
             exit 1
             ;;
     esac
