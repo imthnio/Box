@@ -18,6 +18,7 @@
 #  12. 彻底清理本机 Codex
 #  13. dp无限N（无限N代破甲插件：一键安装，自动跟随上游最新版）
 #  14. 清理DSH聊天记录（清理工作区项目、聊天会话与本机记忆；保留权限与 API 配置）
+#  15. ddy无限N（WorkBuddy 全自动破甲：更新补丁器、注入校验并重启客户端）
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -14347,6 +14348,1037 @@ PY_DSH_CLEAN_ENGINE
     return "$clean_rc"
 }
 
+# ==================== 15. ddy无限N（WorkBuddy 全自动提示词破甲） ====================
+# 上游：uernamezzj/WorkBuddy-Prompt-Patcher
+# 机制：工具箱在本机托管上游最新 main；选择 ddy无限N 后无需再选任何子菜单：
+#       检查并更新上游 → 自动退出 WorkBuddy → 备份并注入六轨+R7/R8/R9 →
+#       校验覆盖矩阵 → macOS 由上游自动 ad-hoc 重签名 → 自动重启 WorkBuddy。
+#       状态、日志与补丁器缓存均在当前桌面用户目录，避免 sudo 后写进 root 家目录。
+DDY_INFINITE_DISPLAY="ddy无限N"
+DDY_INFINITE_DEFAULT_REPO="uernamezzj/WorkBuddy-Prompt-Patcher"
+DDY_INFINITE_DEFAULT_REF="main"
+
+ddy_upstream_repo() {
+    printf '%s\n' "${DDY_INFINITE_REPO:-$DDY_INFINITE_DEFAULT_REPO}"
+}
+
+ddy_upstream_ref() {
+    printf '%s\n' "${DDY_INFINITE_REF:-$DDY_INFINITE_DEFAULT_REF}"
+}
+
+# 上游文件源：GitHub raw 优先，jsDelivr 兜底
+ddy_raw_bases() {
+    local repo="" ref=""
+    repo="$(ddy_upstream_repo)"
+    ref="$(ddy_upstream_ref)"
+    printf '%s\n' "https://raw.githubusercontent.com/${repo}/${ref}"
+    printf '%s\n' "https://cdn.jsdelivr.net/gh/${repo}@${ref}"
+}
+
+# 下载到文件：ddy_curl_get <url> <输出文件> [最长秒数]
+ddy_curl_get() {
+    local url="$1" out="$2" max="${3:-20}" conn=8
+    [ "$max" -lt "$conn" ] 2>/dev/null && conn="$max"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout "$conn" --max-time "$max" -o "$out" "$url" 2>/dev/null
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T "$max" -t 1 -O "$out" "$url" 2>/dev/null
+    else
+        return 127
+    fi
+}
+
+# 从上游源码读取 PATCHER_VERSION（batch_patch_prompts.py 优先，wb_patcher/runtime.py 兜底）
+ddy_source_version() {
+    local dir="$1" v="" f=""
+    for f in "$dir/batch_patch_prompts.py" "$dir/wb_patcher/runtime.py"; do
+        [ -f "$f" ] || continue
+        v="$(awk -F'"' '/^[[:space:]]*PATCHER_VERSION[[:space:]]*=/{print $2; exit}' "$f" 2>/dev/null || true)"
+        if [ -n "$v" ]; then
+            printf '%s\n' "$v"
+            return 0
+        fi
+    done
+    return 1
+}
+
+ddy_fetch_remote_version() {
+    local max="${1:-20}" tmp="" base="" v="" f=""
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/ddy-ver.XXXXXX")" || return 1
+    for base in $(ddy_raw_bases); do
+        for f in batch_patch_prompts.py wb_patcher/runtime.py; do
+            if ddy_curl_get "$base/$f" "$tmp/src" "$max" && [ -s "$tmp/src" ]; then
+                v="$(awk -F'"' '/^[[:space:]]*PATCHER_VERSION[[:space:]]*=/{print $2; exit}' "$tmp/src" 2>/dev/null || true)"
+                case "$v" in
+                    ''|*[!0-9A-Za-z._+-]*) : ;;
+                    *) rm -rf "$tmp"; printf '%s\n' "$v"; return 0 ;;
+                esac
+            fi
+            : > "$tmp/src"
+        done
+    done
+    rm -rf "$tmp"
+    return 1
+}
+
+# 上游最新提交 SHA（同一版本号也可能有新提交，所以版本和提交一起比对）
+ddy_fetch_remote_commit() {
+    local max="${1:-10}" repo="" ref="" tmp="" out="" headers=""
+    repo="$(ddy_upstream_repo)"
+    ref="$(ddy_upstream_ref)"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/ddy-sha.XXXXXX")" || return 1
+    headers="Accept: application/vnd.github+json"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 6 --max-time "$max" -H "$headers" -H "User-Agent: fuwuqi-ddy-infinite-n" \
+            -o "$tmp/commit.json" "https://api.github.com/repos/${repo}/commits/${ref}" 2>/dev/null || true
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T "$max" -t 1 -O "$tmp/commit.json" "https://api.github.com/repos/${repo}/commits/${ref}" 2>/dev/null || true
+    fi
+    if [ -s "$tmp/commit.json" ]; then
+        out="$(sed -n 's/^[[:space:]]*"sha"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{40\}\)".*/\1/p' "$tmp/commit.json" | head -n 1)"
+    fi
+    if [ -z "$out" ] && command -v git >/dev/null 2>&1; then
+        out="$(GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME="$max" \
+            git ls-remote "https://github.com/${repo}.git" "refs/heads/${ref}" 2>/dev/null | awk 'NR==1 {print $1}')"
+    fi
+    rm -rf "$tmp"
+    case "$out" in
+        ''|*[!0-9a-fA-F]*) return 1 ;;
+    esac
+    [ "${#out}" -eq 40 ] || return 1
+    printf '%s\n' "$out"
+}
+
+# 以实际使用桌面客户端的用户为准：普通用户自己；sudo 时取 SUDO_USER；
+# 直接 root 登录时优先取控制台登录用户，避免把补丁写进 /root 或 /var/root。
+ddy_target_user() {
+    local user="" owner="" c=""
+    if [ -n "${DDY_INFINITE_USER:-}" ]; then
+        printf '%s\n' "$DDY_INFINITE_USER"
+        return 0
+    fi
+    if [ "$(id -u)" -ne 0 ]; then
+        id -un
+        return 0
+    fi
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+        printf '%s\n' "$SUDO_USER"
+        return 0
+    fi
+    if [ "$(uname -s)" = "Darwin" ] && command -v stat >/dev/null 2>&1; then
+        owner="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
+        case "$owner" in
+            ''|root|loginwindow) : ;;
+            *) printf '%s\n' "$owner"; return 0 ;;
+        esac
+    fi
+    for c in /Users/* /home/*; do
+        [ -d "$c" ] || continue
+        case "$c" in
+            /Users/Shared|/home/lost+found|/home/*/.??*) continue ;;
+        esac
+        if [ -d "$c/.workbuddy" ] || [ -d "$c/.workbuddy-ai" ]; then
+            owner="${c##*/}"
+            if id "$owner" >/dev/null 2>&1; then
+                printf '%s\n' "$owner"
+                return 0
+            fi
+        fi
+    done
+    id -un
+}
+
+ddy_target_home() {
+    local user="$1" home=""
+    if [ "$user" = "$(id -un)" ]; then
+        home="${HOME:-}"
+    fi
+    [ -n "$home" ] || home="$(user_home_dir "$user" 2>/dev/null || true)"
+    [ -n "$home" ] || home="${HOME:-/root}"
+    printf '%s\n' "$home"
+}
+
+# 补丁器源码缓存；状态、报告与日志分开放，便于回读和排障
+ddy_install_dir() {
+    local home="$1"
+    if [ -n "${DDY_INFINITE_HOME:-}" ]; then
+        printf '%s\n' "$DDY_INFINITE_HOME"
+    else
+        printf '%s/.local/share/fuwuqi/ddy-infinite-n\n' "$home"
+    fi
+}
+
+ddy_state_dir() {
+    local home="$1"
+    if [ -n "${DDY_INFINITE_STATE:-}" ]; then
+        printf '%s\n' "$DDY_INFINITE_STATE"
+    else
+        printf '%s/.local/state/fuwuqi/ddy-infinite-n\n' "$home"
+    fi
+}
+
+ddy_state_get() {
+    local key="$1" file="$2"
+    [ -f "$file" ] || return 0
+    sed -n "s/^${key}=//p" "$file" | tail -n 1
+}
+
+# 写状态；result=keep 表示只刷新版本/时间，不覆盖上次注入结果
+ddy_write_state() {
+    local state_dir="$1" pver="$2" uver="$3" commit="$4" result="$5" report="$6" target_home="$7"
+    local state="$state_dir/state" now="" old_result="" old_run="" final_result="" last_run="" tmp="" repo="" ref=""
+    mkdir -p "$state_dir" || return 1
+    now="$(date +%s 2>/dev/null || echo 0)"
+    old_result="$(ddy_state_get LAST_RESULT "$state")"
+    old_run="$(ddy_state_get LAST_RUN "$state")"
+    if [ "$result" = "keep" ]; then
+        final_result="$old_result"
+    else
+        final_result="$result"
+    fi
+    case "$result" in
+        deployed|failed|dry-run|restored|uninstalled) last_run="$now" ;;
+        *) last_run="${old_run:-0}" ;;
+    esac
+    repo="$(ddy_upstream_repo)"
+    ref="$(ddy_upstream_ref)"
+    tmp="$state_dir/.state.tmp.$$"
+    {
+        printf 'UPSTREAM_REPO=%s\n' "$repo"
+        printf 'UPSTREAM_REF=%s\n' "$ref"
+        printf 'PATCHER_VERSION=%s\n' "$pver"
+        printf 'UPSTREAM_VERSION=%s\n' "$uver"
+        printf 'UPSTREAM_COMMIT=%s\n' "$commit"
+        printf 'TARGET_HOME=%s\n' "$target_home"
+        printf 'LAST_CHECK=%s\n' "$now"
+        printf 'LAST_RUN=%s\n' "$last_run"
+        printf 'LAST_RESULT=%s\n' "$final_result"
+        printf 'REPORT_PATH=%s\n' "$report"
+    } > "$tmp" && mv -f "$tmp" "$state"
+}
+
+# root 代管文件时把缓存/状态归还给实际桌面用户，保证之后无需 sudo 也能更新
+ddy_claim_paths() {
+    local user="$1" group=""
+    shift || true
+    [ "$(id -u)" -eq 0 ] || return 0
+    [ -n "$user" ] && [ "$user" != "root" ] || return 0
+    group="$(user_primary_group "$user" 2>/dev/null || true)"
+    [ -n "$group" ] || group="$user"
+    chown -R "$user:$group" "$@" 2>/dev/null || true
+}
+
+ddy_rotate_log() {
+    local log="$1"
+    if [ -f "$log" ]; then
+        mv -f "$log" "$log.previous" 2>/dev/null || rm -f "$log" 2>/dev/null || true
+    fi
+}
+
+ddy_source_valid() {
+    local dir="$1"
+    [ -f "$dir/batch_patch_prompts.py" ] \
+        && [ -d "$dir/wb_patcher" ] \
+        && [ -f "$dir/custom_input.txt" ] \
+        && [ -f "$dir/macos_resign.sh" ]
+}
+
+# 下载固定提交的源码快照，校验结构后原子替换；旧缓存自动备份到 state/backups
+ddy_download_snapshot() {
+    local dest="$1" state_dir="$2" commit="$3" ref="$4" version="$5" user="$6"
+    local tmp="" archive="" url="" got="" src="" d="" new="" old="" stamp="" backup_root="" backup="" repo=""
+    repo="$(ddy_upstream_repo)"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/ddy-snapshot.XXXXXX")" || return 1
+    archive="$tmp/upstream.tar.gz"
+    if [ -n "$commit" ]; then
+        url="https://codeload.github.com/${repo}/tar.gz/${commit}"
+    else
+        url="https://codeload.github.com/${repo}/tar.gz/refs/heads/${ref}"
+    fi
+    if ddy_curl_get "$url" "$archive" 120 && [ -s "$archive" ] && tar -tzf "$archive" >/dev/null 2>&1; then
+        got=1
+    elif ddy_curl_get "https://api.github.com/repos/${repo}/tarball/${commit:-$ref}" "$archive" 120 \
+        && [ -s "$archive" ] && tar -tzf "$archive" >/dev/null 2>&1; then
+        got=1
+    elif command -v git >/dev/null 2>&1 && [ -z "$commit" ]; then
+        GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 --branch "$ref" "https://github.com/${repo}.git" "$tmp/git" 2>/dev/null || true
+        if [ -d "$tmp/git" ]; then
+            src="$tmp/git"
+            got=1
+        fi
+    fi
+    if [ "$got" != "1" ] || [ -z "${src:-}" ]; then
+        mkdir -p "$tmp/unpack" || { rm -rf "$tmp"; return 1; }
+        tar -xzf "$archive" -C "$tmp/unpack" 2>/dev/null || { rm -rf "$tmp"; return 1; }
+        for d in "$tmp/unpack"/*; do
+            if [ -d "$d" ] && [ -f "$d/batch_patch_prompts.py" ]; then
+                src="$d"
+                break
+            fi
+        done
+    fi
+    if [ -z "${src:-}" ] || ! ddy_source_valid "$src"; then
+        rm -rf "$tmp"
+        return 1
+    fi
+    mkdir -p "$(dirname "$dest")" || { rm -rf "$tmp"; return 1; }
+    new="${dest}.new.$$"
+    old="${dest}.old.$$"
+    rm -rf "$new" "$old"
+    if ! cp -R "$src" "$new"; then
+        rm -rf "$tmp" "$new"
+        return 1
+    fi
+    if [ -d "$dest" ]; then
+        backup_root="$state_dir/backups"
+        mkdir -p "$backup_root" || true
+        stamp="$(date +%Y%m%d-%H%M%S 2>/dev/null || echo now)"
+        backup="$backup_root/tools-${stamp}-$$"
+        if ! cp -R "$dest" "$backup" 2>/dev/null; then
+            rm -rf "$tmp" "$new" "$backup"
+            return 1
+        fi
+        if ! mv "$dest" "$old"; then
+            rm -rf "$tmp" "$new"
+            return 1
+        fi
+    fi
+    if mv "$new" "$dest"; then
+        rm -rf "$old" "$tmp"
+    else
+        [ -d "$old" ] && mv "$old" "$dest" 2>/dev/null || true
+        rm -rf "$new" "$tmp"
+        return 1
+    fi
+    printf 'SOURCE_REPO=%s\nSOURCE_REF=%s\nSOURCE_COMMIT=%s\nSOURCE_VERSION=%s\n' \
+        "$repo" "$ref" "$commit" "$version" > "$dest/.box-source" 2>/dev/null || true
+    ddy_claim_paths "$user" "$dest"
+    return 0
+}
+
+# 确保托管的补丁器源码存在且为上游最新；网络失败时保留已有缓存可离线运行
+ddy_ensure_source() {
+    local state_dir="$1" install_dir="$2" user="$3" target_home="$4" mode="${5:-auto}"
+    local local_ver="" saved_commit="" remote_ver="" remote_commit="" new_ver="" result_note="" state=""
+    state="$state_dir/state"
+    local_ver="$(ddy_source_version "$install_dir" 2>/dev/null || true)"
+    saved_commit="$(ddy_state_get UPSTREAM_COMMIT "$state")"
+    remote_ver="$(ddy_fetch_remote_version 12 || true)"
+    remote_commit="$(ddy_fetch_remote_commit 8 || true)"
+    if [ -z "$remote_ver" ]; then
+        if ddy_source_valid "$install_dir" && [ -n "$local_ver" ]; then
+            say_warn "暂时连不上上游 ${DDY_INFINITE_DISPLAY}，继续使用本机缓存 ${local_ver}。"
+            return 0
+        fi
+        say_err "检查上游失败：无法读取 $(ddy_upstream_repo)@$(ddy_upstream_ref)（请检查网络）"
+        return 1
+    fi
+    if [ "$mode" != "force" ] && ddy_source_valid "$install_dir" && [ "$local_ver" = "$remote_ver" ] \
+        && { [ -z "$remote_commit" ] || [ "$saved_commit" = "$remote_commit" ]; }; then
+        say_ok "${DDY_INFINITE_DISPLAY} 补丁器已是最新版本 ${local_ver}${remote_commit:+（${remote_commit:0:8}）}"
+        ddy_write_state "$state_dir" "$local_ver" "$remote_ver" "$remote_commit" "keep" \
+            "$(ddy_state_get REPORT_PATH "$state")" "$target_home" || true
+        return 0
+    fi
+    if [ "$mode" = "force" ]; then
+        say_info "强制重装 ${DDY_INFINITE_DISPLAY} 补丁器最新版 ${remote_ver}…"
+    elif [ -z "$local_ver" ]; then
+        say_info "首次安装 ${DDY_INFINITE_DISPLAY} 补丁器 ${remote_ver}…"
+    elif [ "$local_ver" != "$remote_ver" ]; then
+        say_info "发现上游新版本：${local_ver} → ${remote_ver}，正在自动更新…"
+    else
+        say_info "上游同版本有新提交（${saved_commit:-未知} → ${remote_commit:-未知}），正在自动更新…"
+    fi
+    if ! ddy_download_snapshot "$install_dir" "$state_dir" "$remote_commit" "$(ddy_upstream_ref)" "$remote_ver" "$user"; then
+        say_err "下载或校验上游 ${DDY_INFINITE_DISPLAY} 源码失败：$(ddy_upstream_repo)@$(ddy_upstream_ref)"
+        return 1
+    fi
+    new_ver="$(ddy_source_version "$install_dir" 2>/dev/null || true)"
+    [ -n "$new_ver" ] || new_ver="$remote_ver"
+    [ "$new_ver" = "$remote_ver" ] || remote_ver="$new_ver"
+    ddy_write_state "$state_dir" "$new_ver" "$remote_ver" "$remote_commit" "keep" \
+        "$(ddy_state_get REPORT_PATH "$state")" "$target_home" || true
+    ddy_claim_paths "$user" "$state_dir" "$install_dir"
+    say_ok "${DDY_INFINITE_DISPLAY} 补丁器已就绪 ${new_ver}${remote_commit:+（${remote_commit:0:8}）}"
+    return 0
+}
+
+ddy_python_ok() {
+    local bin="$1"
+    [ -n "$bin" ] && [ -x "$bin" ] || return 1
+    "$bin" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1
+}
+
+ddy_find_python() {
+    local user="$1" found="" cand="" cmd=""
+    if [ -n "${DDY_INFINITE_PYTHON:-}" ] && ddy_python_ok "$DDY_INFINITE_PYTHON"; then
+        printf '%s\n' "$DDY_INFINITE_PYTHON"
+        return 0
+    fi
+    for cmd in python3 python; do
+        found="$(command -v "$cmd" 2>/dev/null || true)"
+        if ddy_python_ok "$found"; then
+            printf '%s\n' "$found"
+            return 0
+        fi
+    done
+    if [ "$user" != "$(id -un)" ] && [ "$(id -u)" -eq 0 ] && command -v sudo >/dev/null 2>&1; then
+        for cmd in python3 python; do
+            found="$(sudo -u "$user" -H sh -c "command -v $cmd" 2>/dev/null || true)"
+            if ddy_python_ok "$found"; then
+                printf '%s\n' "$found"
+                return 0
+            fi
+        done
+    fi
+    for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3 /usr/bin/python /opt/local/bin/python3; do
+        if ddy_python_ok "$cand"; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 只在完全没有 Python 3 时触发自动安装；普通 Linux 包管理器 / Homebrew 均无需交互
+ddy_install_python() {
+    local user="$1" run="" brew_bin="" os=""
+    os="$(uname -s)"
+    if [ "$os" = "Darwin" ]; then
+        if [ "$(id -un)" = "$user" ]; then
+            brew_bin="$(command -v brew 2>/dev/null || true)"
+        else
+            brew_bin="$(sudo -u "$user" -H sh -c 'command -v brew' 2>/dev/null || true)"
+        fi
+        [ -n "$brew_bin" ] || return 1
+        if [ "$(id -un)" = "$user" ]; then
+            "$brew_bin" install python >&2
+        else
+            sudo -u "$user" -H "$brew_bin" install python >&2
+        fi
+        return $?
+    fi
+    if [ "$(id -u)" -ne 0 ]; then
+        command -v sudo >/dev/null 2>&1 || return 1
+        run="sudo"
+    fi
+    if command -v apk >/dev/null 2>&1; then
+        if [ -n "$run" ]; then apk_install_with_fallback --sudo python3; else apk_install_with_fallback python3; fi
+    elif command -v apt-get >/dev/null 2>&1; then
+        $run env DEBIAN_FRONTEND=noninteractive apt-get update -qq && $run env DEBIAN_FRONTEND=noninteractive apt-get install -y python3
+    elif command -v dnf >/dev/null 2>&1; then
+        $run dnf install -y python3
+    elif command -v yum >/dev/null 2>&1; then
+        $run yum install -y python3
+    elif command -v pacman >/dev/null 2>&1; then
+        $run pacman -Sy --noconfirm python3
+    elif command -v zypper >/dev/null 2>&1; then
+        $run zypper --non-interactive install python3
+    else
+        return 1
+    fi
+}
+
+ddy_ensure_python() {
+    local user="$1" py=""
+    py="$(ddy_find_python "$user" || true)"
+    if [ -n "$py" ]; then
+        printf '%s\n' "$py"
+        return 0
+    fi
+    printf '未检测到 Python 3.8+，正在自动安装（ddy无限N 上游补丁器需要）…\n' >&2
+    ddy_install_python "$user" >&2 || true
+    py="$(ddy_find_python "$user" || true)"
+    if [ -z "$py" ]; then
+        printf '自动安装 Python 3 失败。请先安装 Python 3.8+，再重试 ddy无限N。\n' >&2
+        return 1
+    fi
+    printf '%s\n' "$py"
+}
+
+# 以桌面用户身份运行上游 Python（sudo 场景下保留真实 HOME，不污染 root 配置）
+ddy_patcher_exec() {
+    local target_user="$1" target_home="$2" py="$3" script="$4"
+    shift 4
+    if [ "$target_user" = "$(id -un)" ]; then
+        HOME="$target_home" "$py" "$script" "$@"
+    elif [ "$(id -u)" -eq 0 ] && command -v sudo >/dev/null 2>&1; then
+        sudo -u "$target_user" -H env HOME="$target_home" PATH="$PATH" "$py" "$script" "$@"
+    else
+        say_err "无法切换到 WorkBuddy 所属用户 ${target_user} 运行补丁器。"
+        say_info "请直接以该用户运行 fuwuqi ddy，或用 sudo fuwuqi ddy。"
+        return 1
+    fi
+}
+
+# 同时输出到终端并写入本次日志，返回上游进程自己的退出码
+ddy_logged_exec() {
+    local log="$1"
+    shift
+    ddy_patcher_exec "$@" 2>&1 | tee "$log"
+    return "${PIPESTATUS[0]}"
+}
+
+ddy_workbuddy_running() {
+    command -v pgrep >/dev/null 2>&1 || return 1
+    pgrep -f '/WorkBuddy[^/]*\.app/Contents/' >/dev/null 2>&1 && return 0
+    pgrep -f '(/\.workbuddy(-ai)?/binaries/node/|@genie/agent-harness|--agent-harness-private)' >/dev/null 2>&1 && return 0
+    if [ "$(uname -s)" = "Linux" ]; then
+        pgrep -f '(^|/)(workbuddy|workbuddy-ai)([[:space:]]|$)|/opt/WorkBuddy/' >/dev/null 2>&1 && return 0
+    fi
+    return 1
+}
+
+ddy_signal_workbuddy() {
+    local sig="$1"
+    pkill "-$sig" -f '/WorkBuddy[^/]*\.app/Contents/' >/dev/null 2>&1 || true
+    pkill "-$sig" -f '(/\.workbuddy(-ai)?/binaries/node/|@genie/agent-harness|--agent-harness-private)' >/dev/null 2>&1 || true
+    if [ "$(uname -s)" = "Linux" ]; then
+        pkill "-$sig" -x workbuddy >/dev/null 2>&1 || true
+        pkill "-$sig" -x workbuddy-ai >/dev/null 2>&1 || true
+    fi
+}
+
+ddy_close_workbuddy() {
+    local user="$1" i=0
+    ddy_workbuddy_running || return 0
+    say_info "检测到 WorkBuddy 正在运行，正在自动退出客户端以释放文件锁…"
+    if [ "$(uname -s)" = "Darwin" ] && command -v osascript >/dev/null 2>&1; then
+        if [ "$(id -un)" = "$user" ]; then
+            osascript -e 'tell application "WorkBuddy" to quit' >/dev/null 2>&1 || true
+        elif [ "$(id -u)" -eq 0 ]; then
+            sudo -u "$user" -H osascript -e 'tell application "WorkBuddy" to quit' >/dev/null 2>&1 || true
+        fi
+        i=0
+        while [ "$i" -lt 8 ]; do
+            ddy_workbuddy_running || return 0
+            sleep 1
+            i=$((i + 1))
+        done
+    fi
+    ddy_signal_workbuddy TERM
+    i=0
+    while [ "$i" -lt 6 ]; do
+        ddy_workbuddy_running || return 0
+        sleep 1
+        i=$((i + 1))
+    done
+    ddy_signal_workbuddy KILL
+    sleep 1
+    if ddy_workbuddy_running; then
+        say_err "WorkBuddy 仍在运行，无法安全写入；请手动完全退出后重试。"
+        return 1
+    fi
+    return 0
+}
+
+ddy_workbuddy_app_path() {
+    local home="$1" app="" d="" os=""
+    os="$(uname -s)"
+    if [ "$os" = "Darwin" ]; then
+        for app in \
+            "/Applications/WorkBuddy.app" \
+            "/Applications/WorkBuddy AI.app" \
+            "/Applications/WorkBuddyAI.app" \
+            "$home/Applications/WorkBuddy.app" \
+            "$home/Applications/WorkBuddy AI.app" \
+            "$home/Applications/WorkBuddyAI.app"; do
+            if [ -d "$app" ]; then
+                printf '%s\n' "$app"
+                return 0
+            fi
+        done
+        for app in /Applications/*WorkBuddy*.app "$home"/Applications/*WorkBuddy*.app; do
+            if [ -d "$app" ]; then
+                printf '%s\n' "$app"
+                return 0
+            fi
+        done
+    elif [ "$os" = "Linux" ]; then
+        for d in /opt/WorkBuddy /opt/workbuddy /opt/WorkBuddyAI /usr/share/WorkBuddy "$home/.local/share/WorkBuddy"; do
+            if [ -d "$d/resources/app.asar.unpacked/resources/templates" ] || [ -d "$d/resources/templates" ]; then
+                printf '%s\n' "$d"
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+# 上游目前面向 Windows / macOS 桌面端；Linux 服务器未装 WorkBuddy 时提前给出明确提示
+ddy_preflight_workbuddy() {
+    local home="$1" path=""
+    path="$(ddy_workbuddy_app_path "$home" || true)"
+    if [ -z "$path" ]; then
+        say_err "未在本机检测到桌面版 WorkBuddy（ddy无限N 需要 WorkBuddy 客户端已安装）。"
+        say_info "请先在安装 WorkBuddy 的 macOS 桌面机上使用；首次使用先启动并登录一次客户端。"
+        return 1
+    fi
+    return 0
+}
+
+ddy_launch_workbuddy() {
+    local user="$1" home="$2" app="" exe="" os="" launched=0
+    if [ "${DDY_INFINITE_NO_RESTART:-0}" = "1" ]; then
+        say_info "已设置 DDY_INFINITE_NO_RESTART=1，跳过自动重启。"
+        return 0
+    fi
+    os="$(uname -s)"
+    app="$(ddy_workbuddy_app_path "$home" || true)"
+    [ -n "$app" ] || { say_info "未找到 WorkBuddy 客户端，跳过自动重启。"; return 0; }
+    if [ "$os" = "Darwin" ]; then
+        if [ "$(id -un)" = "$user" ]; then
+            open "$app" >/dev/null 2>&1 && launched=1
+        elif [ "$(id -u)" -eq 0 ] && command -v sudo >/dev/null 2>&1; then
+            sudo -u "$user" -H open "$app" >/dev/null 2>&1 && launched=1
+        fi
+        if [ "$launched" -eq 1 ]; then
+            say_ok "已自动重启 WorkBuddy：请新建会话（旧会话不会生效）。"
+        else
+            say_warn "补丁流程已结束，但自动重启客户端失败；请手动打开 WorkBuddy 并新建会话。"
+            return 1
+        fi
+        return 0
+    fi
+    exe="$app/workbuddy"
+    [ -x "$exe" ] || exe="$app/WorkBuddy"
+    if [ ! -x "$exe" ]; then
+        say_info "未找到 WorkBuddy 可执行文件，跳过自动重启。"
+        return 0
+    fi
+    if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ "$(id -u)" -eq 0 ] && [ "$user" != "root" ]; then
+        say_info "当前没有图形会话，补丁已部署；下次启动 WorkBuddy 即可生效。"
+        return 0
+    fi
+    if [ "$(id -un)" = "$user" ]; then
+        nohup "$exe" >/dev/null 2>&1 </dev/null &
+    else
+        run_as_user "$user" "$(printf 'nohup %q >/dev/null 2>&1 </dev/null &' "$exe")" >/dev/null 2>&1 || true
+    fi
+    say_ok "已自动重启 WorkBuddy：请新建会话（旧会话不会生效）。"
+    return 0
+}
+
+ddy_show_status() {
+    local user="$1" home="$2" state_dir="$3" install_dir="$4"
+    local local_ver="" saved_commit="" remote_ver="" remote_commit="" result="" last_run="" report="" app="" repo="" ref=""
+    repo="$(ddy_upstream_repo)"
+    ref="$(ddy_upstream_ref)"
+    echo "========== ${DDY_INFINITE_DISPLAY} 状态 =========="
+    echo "  运行用户：${user}"
+    echo "  WorkBuddy：$(ddy_workbuddy_app_path "$home" 2>/dev/null || echo '未检测到桌面客户端')"
+    echo "  补丁器目录：${install_dir}"
+    echo "  状态目录：${state_dir}"
+    local_ver="$(ddy_source_version "$install_dir" 2>/dev/null || true)"
+    saved_commit="$(ddy_state_get UPSTREAM_COMMIT "$state_dir/state")"
+    if ddy_source_valid "$install_dir" && [ -n "$local_ver" ]; then
+        echo "  本机补丁器：${local_ver}（${saved_commit:-提交未知}）"
+    else
+        echo "  本机补丁器：未安装"
+    fi
+    echo "  上游仓库：${repo}@${ref}"
+    remote_ver="$(ddy_fetch_remote_version 8 || true)"
+    remote_commit="$(ddy_fetch_remote_commit 6 || true)"
+    if [ -n "$remote_ver" ]; then
+        echo "  上游最新：${remote_ver}${remote_commit:+（${remote_commit}）}"
+        if ddy_source_valid "$install_dir" && [ "$local_ver" = "$remote_ver" ] \
+            && { [ -z "$remote_commit" ] || [ "$saved_commit" = "$remote_commit" ]; }; then
+            echo "  更新状态：已是最新"
+        elif ddy_source_valid "$install_dir"; then
+            echo "  更新状态：有更新（下次选择 ddy无限N 会自动更新并执行）"
+        else
+            echo "  更新状态：尚未安装（选择 ddy无限N 会自动安装并执行）"
+        fi
+    else
+        echo "  上游最新：暂时获取失败（网络不可用，已有缓存仍可运行）"
+    fi
+    result="$(ddy_state_get LAST_RESULT "$state_dir/state")"
+    last_run="$(ddy_state_get LAST_RUN "$state_dir/state")"
+    report="$(ddy_state_get REPORT_PATH "$state_dir/state")"
+    echo "  上次结果：${result:-从未运行}${last_run:+（时间戳 ${last_run}）}"
+    if [ -n "$result" ] && [ "$result" != "never" ]; then
+        case "$result" in
+            deployed) echo "  提示：补丁已部署。请新建会话；若仍无效可运行 fuwuqi ddy --verify。" ;;
+            failed) echo "  提示：上次失败，查看日志：${state_dir}/run.log" ;;
+            restored) echo "  提示：已恢复官方原版。" ;;
+        esac
+    fi
+    [ -n "$report" ] && [ -f "$report" ] && echo "  校验报告：${report}"
+    echo "  日志目录：${state_dir}（run.log / dry-run.log / restore.log / verify.log）"
+    echo "=================================================="
+}
+
+# 读取上游 JSON 报告并输出一行轨道摘要；报告缺失/损坏/版本不符时返回失败
+ddy_report_summary() {
+    local py="$1" report="$2" expected="${3:-}"
+    [ -s "$report" ] || return 1
+    "$py" - "$report" "$expected" <<'DDY_REPORT_PY'
+import json
+import sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+        data = json.load(fh)
+    expected = sys.argv[2] if len(sys.argv) > 2 else ""
+    if expected and data.get("patcher") != expected:
+        raise ValueError("patcher version mismatch")
+    rails = data.get("rails")
+    if not isinstance(rails, list) or not rails:
+        raise ValueError("missing rails")
+    ok = [r for r in rails if isinstance(r, dict) and r.get("ok")]
+    bad = [r for r in rails if not (isinstance(r, dict) and r.get("ok"))]
+    print("轨道摘要：%d 条已覆盖，%d 条待处理（共 %d 条）" % (len(ok), len(bad), len(rails)))
+    if bad:
+        print("待处理轨道：" + ", ".join(str(r.get("code", "?")) for r in bad))
+except Exception as exc:
+    print("报告解析失败：%s" % exc, file=sys.stderr)
+    sys.exit(1)
+DDY_REPORT_PY
+}
+
+# 核心一键动作：run=全自动注入；dry-run=零写盘预演；restore=无损还原；verify=只读校验
+ddy_action_autorun() {
+    local user="$1" home="$2" state_dir="$3" install_dir="$4" mode="${5:-run}" force_flag="${6:-auto}"
+    local state="$state_dir/state" py="" script="" rc=0 log="" report="$state_dir/report.json"
+    local was_running=0 pver="" uver="" ucommit="" old_report="" summary=""
+    script="$install_dir/batch_patch_prompts.py"
+    mkdir -p "$state_dir" || { say_err "无法创建状态目录：${state_dir}"; return 1; }
+    if ! ddy_ensure_source "$state_dir" "$install_dir" "$user" "$home" "$force_flag"; then
+        return 1
+    fi
+    pver="$(ddy_source_version "$install_dir" 2>/dev/null || true)"
+    uver="$(ddy_state_get UPSTREAM_VERSION "$state")"
+    ucommit="$(ddy_state_get UPSTREAM_COMMIT "$state")"
+    old_report="$(ddy_state_get REPORT_PATH "$state")"
+    if ! ddy_source_valid "$install_dir" || [ ! -f "$script" ]; then
+        say_err "补丁器缓存不完整：${install_dir}。请使用 fuwuqi ddy --force 重装。"
+        return 1
+    fi
+    py="$(ddy_ensure_python "$user")" || return 1
+    ddy_claim_paths "$user" "$state_dir" "$install_dir"
+
+    if [ "$mode" = "verify" ]; then
+        log="$state_dir/verify.log"
+        ddy_rotate_log "$log"
+        rm -f "$report" 2>/dev/null || true
+        say_info "${DDY_INFINITE_DISPLAY}：只读校验当前 WorkBuddy 补丁状态（不修改任何文件）…"
+        ddy_logged_exec "$log" "$user" "$home" "$py" "$script" --verify --verbose --json-report "$report"
+        rc=$?
+        ddy_claim_paths "$user" "$state_dir"
+        if [ "$rc" -eq 0 ]; then
+            say_ok "校验通过：覆盖矩阵全绿。"
+        else
+            say_warn "校验未全绿（退出码 ${rc}）；若尚未注入，请直接选择 ${DDY_INFINITE_DISPLAY}。"
+        fi
+        return "$rc"
+    fi
+
+    if [ "$mode" = "dry-run" ]; then
+        log="$state_dir/dry-run.log"
+        ddy_rotate_log "$log"
+        rm -f "$report" 2>/dev/null || true
+        say_info "${DDY_INFINITE_DISPLAY} 预演：自动检测并模拟全量注入（不改 WorkBuddy 文件、不退出/重启客户端）…"
+        ddy_logged_exec "$log" "$user" "$home" "$py" "$script" --auto --dry-run --verbose --json-report "$report"
+        rc=$?
+        # 上游预演不落盘，所以它按真实文件算出的覆盖矩阵会显示“尚未覆盖”并返回 1；
+        # 只要本次新鲜生成的 JSON 报告完整，就说明预演流程已跑通、检测路径正确。
+        if summary="$(ddy_report_summary "$py" "$report" "$pver" 2>/dev/null)"; then
+            ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "dry-run" "$report" "$home" || true
+            printf '%s\n' "$summary"
+            if [ "$rc" -eq 0 ]; then
+                say_ok "预演完成且覆盖矩阵全绿；未修改任何 WorkBuddy 文件。"
+            else
+                say_ok "预演流程已跑通，未修改任何 WorkBuddy 文件；矩阵中的待处理轨道会在正式运行时自动注入。"
+            fi
+        else
+            ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "failed" "$report" "$home" || true
+            say_err "预演失败（退出码 ${rc}），完整日志：${log}"
+            ddy_claim_paths "$user" "$state_dir"
+            return "$rc"
+        fi
+        ddy_claim_paths "$user" "$state_dir"
+        return 0
+    fi
+
+    if [ "$mode" = "restore" ]; then
+        ddy_workbuddy_running && was_running=1
+        log="$state_dir/restore.log"
+        ddy_rotate_log "$log"
+        say_info "${DDY_INFINITE_DISPLAY}：开始恢复 WorkBuddy 官方原版（先退出客户端）…"
+        if ! ddy_close_workbuddy "$user"; then
+            ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "failed" "$old_report" "$home" || true
+            return 1
+        fi
+        ddy_logged_exec "$log" "$user" "$home" "$py" "$script" --restore --verbose
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "restored" "" "$home" || true
+            say_ok "已恢复 WorkBuddy 官方原版。"
+        else
+            ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "failed" "$old_report" "$home" || true
+            say_err "恢复失败（退出码 ${rc}），完整日志：${log}"
+        fi
+        ddy_claim_paths "$user" "$state_dir"
+        if [ "$rc" -eq 0 ] || [ "$was_running" -eq 1 ]; then
+            ddy_launch_workbuddy "$user" "$home" || true
+        fi
+        return "$rc"
+    fi
+
+    # 默认：全自动运行。先记下原来是否开着，失败时也尽量恢复用户原来的使用状态。
+    was_running=0
+    ddy_workbuddy_running && was_running=1
+    log="$state_dir/run.log"
+    ddy_rotate_log "$log"
+    rm -f "$report" 2>/dev/null || true
+    say_info "${DDY_INFINITE_DISPLAY} 全自动运行：更新补丁器 → 退出客户端 → 备份并注入 → 六轨校验 → 自动重启…"
+    if ! ddy_close_workbuddy "$user"; then
+        ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "failed" "$old_report" "$home" || true
+        ddy_claim_paths "$user" "$state_dir"
+        return 1
+    fi
+    ddy_logged_exec "$log" "$user" "$home" "$py" "$script" --auto --require-closed --verbose --json-report "$report"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "deployed" "$report" "$home" || true
+        say_ok "${DDY_INFINITE_DISPLAY} 部署完成：补丁已写入并校验通过。"
+    else
+        ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "failed" "$report" "$home" || true
+        say_err "${DDY_INFINITE_DISPLAY} 执行失败（退出码 ${rc}），完整日志：${log}"
+        say_info "可查看上面的矩阵与写入失败汇总；官方原始备份仍保留，可运行 fuwuqi ddy --restore 还原。"
+    fi
+    ddy_claim_paths "$user" "$state_dir"
+    if [ "$rc" -eq 0 ] || [ "$was_running" -eq 1 ]; then
+        ddy_launch_workbuddy "$user" "$home" || true
+    fi
+    if [ "$rc" -eq 0 ]; then
+        say_info "下一步：打开 WorkBuddy 后新建会话（旧会话的提示词已固化，不会生效）。"
+    fi
+    return "$rc"
+}
+
+ddy_action_check() {
+    local state_dir="$1" install_dir="$2"
+    local local_ver="" saved_commit="" remote_ver="" remote_commit=""
+    local_ver="$(ddy_source_version "$install_dir" 2>/dev/null || true)"
+    saved_commit="$(ddy_state_get UPSTREAM_COMMIT "$state_dir/state")"
+    remote_ver="$(ddy_fetch_remote_version 15 || true)"
+    if [ -z "$remote_ver" ]; then
+        say_err "检查更新失败：无法读取 $(ddy_upstream_repo)@$(ddy_upstream_ref)（请检查网络）"
+        return 1
+    fi
+    remote_commit="$(ddy_fetch_remote_commit 8 || true)"
+    echo "上游仓库：$(ddy_upstream_repo)@$(ddy_upstream_ref)"
+    echo "上游最新：${remote_ver}${remote_commit:+（${remote_commit}）}"
+    if ! ddy_source_valid "$install_dir" || [ -z "$local_ver" ]; then
+        echo "本机状态：未安装 ${DDY_INFINITE_DISPLAY} 补丁器"
+        echo "检查结果：可安装 ${remote_ver}；选择菜单 15 会自动安装并运行。"
+        return 0
+    fi
+    echo "本机已装：${local_ver}${saved_commit:+（${saved_commit}）}"
+    if [ "$local_ver" = "$remote_ver" ] && { [ -z "$remote_commit" ] || [ "$remote_commit" = "$saved_commit" ]; }; then
+        say_ok "检查结果：补丁器已是最新版本。"
+    else
+        say_info "检查结果：上游有更新；选择菜单 15 会自动更新并运行。"
+    fi
+    return 0
+}
+
+ddy_action_update_only() {
+    local user="$1" home="$2" state_dir="$3" install_dir="$4" force_flag="${5:-auto}"
+    if ! ddy_ensure_source "$state_dir" "$install_dir" "$user" "$home" "$force_flag"; then
+        return 1
+    fi
+    ddy_claim_paths "$user" "$state_dir" "$install_dir"
+    say_info "仅更新了补丁器源码，未改动 WorkBuddy；要立即注入请选择菜单 15 或运行 fuwuqi ddy。"
+    return 0
+}
+
+ddy_show_logs() {
+    local state_dir="$1" f="" latest=""
+    echo "日志目录：${state_dir}"
+    for f in run.log dry-run.log restore.log verify.log; do
+        [ -f "$state_dir/$f" ] && echo "  - ${state_dir}/${f}"
+    done
+    for f in "$state_dir"/run.log "$state_dir"/restore.log "$state_dir"/dry-run.log "$state_dir"/verify.log; do
+        if [ -f "$f" ]; then
+            latest="$f"
+            break
+        fi
+    done
+    if [ -n "$latest" ]; then
+        echo ""
+        echo "----- 最近日志末尾（${latest}） -----"
+        tail -n 80 "$latest"
+    else
+        echo "  （还没有运行日志）"
+    fi
+    return 0
+}
+
+ddy_action_uninstall() {
+    local user="$1" home="$2" state_dir="$3" install_dir="$4" rc=0
+    if [ "${DDY_INFINITE_ASSUME_YES:-0}" != "1" ]; then
+        if [ ! -t 0 ]; then
+            say_err "卸载会先恢复 WorkBuddy 官方原版，再移除补丁器缓存；非交互环境请设置 DDY_INFINITE_ASSUME_YES=1。"
+            return 1
+        fi
+        if ! ask_yes "确定卸载 ${DDY_INFINITE_DISPLAY}（会先还原官方原版并清理工具缓存）？[y/N]: " 0; then
+            say_info "已取消卸载。"
+            return 0
+        fi
+    fi
+    ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" restore "auto"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        say_err "自动还原未成功，已保留补丁器缓存，未执行卸载。"
+        return "$rc"
+    fi
+    rm -rf "$install_dir" "$state_dir"
+    say_ok "${DDY_INFINITE_DISPLAY} 已卸载（WorkBuddy 官方原版已恢复，最终用户聊天数据未删除）。"
+    return 0
+}
+
+ddy_usage() {
+    cat <<'DDY_HELP'
+ddy无限N —— WorkBuddy 全自动提示词破甲（uernamezzj/WorkBuddy-Prompt-Patcher）
+
+在工具箱主菜单输入 15，选中即全自动运行，不再询问任何子选项。
+
+用法：
+  fuwuqi ddy                        全自动：更新补丁器 → 关闭 WorkBuddy → 注入校验 → 重启
+  fuwuqi ddy --dry-run              安全预演（不改 WorkBuddy 文件，不关闭/重启客户端）
+  fuwuqi ddy --force                强制重装上游最新补丁器后再全自动运行
+  fuwuqi ddy --update               仅安装 / 更新补丁器缓存，不修改 WorkBuddy
+  fuwuqi ddy --check                只检查上游是否有更新，不安装、不注入
+  fuwuqi ddy --status               查看补丁器版本、客户端与上次执行结果
+  fuwuqi ddy --verify               只读校验当前 WorkBuddy 是否覆盖全绿
+  fuwuqi ddy --restore              自动退出客户端 → 无损恢复官方原版 → 重启
+  fuwuqi ddy --logs                 查看最近一次运行日志末尾 80 行
+  fuwuqi ddy --uninstall            先恢复官方原版，再卸载补丁器缓存
+  fuwuqi ddy --menu                 打开交互管理菜单
+选项：
+  --no-restart                      本次注入/还原后不自动启动 WorkBuddy
+  -y, --yes                         卸载时免确认（危险动作仍会先还原官方原版）
+环境变量：
+  DDY_INFINITE_REPO / DDY_INFINITE_REF    覆盖上游仓库 / 分支（默认 uernamezzj/WorkBuddy-Prompt-Patcher@main）
+  DDY_INFINITE_HOME / DDY_INFINITE_STATE  覆盖补丁器缓存目录 / 状态日志目录
+  DDY_INFINITE_NO_RESTART=1               注入/还原后不自动启动 WorkBuddy
+  DDY_INFINITE_USER                       指定 WorkBuddy 所属桌面用户（默认自动探测）
+  DDY_INFINITE_PYTHON                     指定 Python 3.8+ 可执行文件
+DDY_HELP
+}
+
+ddy_menu_loop() {
+    local user="$1" home="$2" state_dir="$3" install_dir="$4" c=""
+    while true; do
+        echo ""
+        echo "========== ${DDY_INFINITE_DISPLAY} =========="
+        echo " 上游：$(ddy_upstream_repo)@$(ddy_upstream_ref)（自动跟随最新）"
+        echo " 1. 全自动运行（更新 → 注入 → 校验 → 重启）"
+        echo " 2. 安全预演（不改 WorkBuddy 文件）"
+        echo " 3. 仅更新补丁器源码"
+        echo " 4. 只读校验当前补丁"
+        echo " 5. 查看状态"
+        echo " 6. 恢复 WorkBuddy 官方原版"
+        echo " 7. 查看最近日志"
+        echo " 8. 卸载（先还原官方原版）"
+        echo " 0. 返回"
+        echo "=================================="
+        read -rp "请选择 [0-8]: " c || return 0
+        c="$(printf '%s' "$c" | tr -d '[:space:]')"
+        case "$c" in
+            1) ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" run auto || true; pause || return 0 ;;
+            2) ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" dry-run auto || true; pause || return 0 ;;
+            3) ddy_action_update_only "$user" "$home" "$state_dir" "$install_dir" auto || true; pause || return 0 ;;
+            4) ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" verify auto || true; pause || return 0 ;;
+            5) ddy_show_status "$user" "$home" "$state_dir" "$install_dir" || true; pause || return 0 ;;
+            6) ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" restore auto || true; pause || return 0 ;;
+            7) ddy_show_logs "$state_dir" || true; pause || return 0 ;;
+            8) ddy_action_uninstall "$user" "$home" "$state_dir" "$install_dir" || true; pause || return 0 ;;
+            0|q|Q) return 0 ;;
+            *) say_err "请输入 0~8 的数字" ;;
+        esac
+    done
+}
+
+# 入口：fuwuqi ddy / 菜单 15；默认无参数就是全自动运行
+manage_ddy_infinite_n() {
+    local mode="auto" force_flag="auto" user="" home="" state_dir="" install_dir=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --auto|--run|autorun|run|auto|install)
+                mode="auto"; shift ;;
+            --dry-run|dry-run|preview)
+                mode="dry-run"; shift ;;
+            --force|-N|force)
+                force_flag="force"; shift ;;
+            --update|update)
+                mode="update"; shift ;;
+            --check|check)
+                mode="check"; shift ;;
+            --status|status)
+                mode="status"; shift ;;
+            --verify|verify)
+                mode="verify"; shift ;;
+            --restore|restore)
+                mode="restore"; shift ;;
+            --logs|logs)
+                mode="logs"; shift ;;
+            --uninstall|uninstall)
+                mode="uninstall"; shift ;;
+            --menu|-i|--interactive|menu|interactive)
+                mode="menu"; shift ;;
+            --no-restart)
+                DDY_INFINITE_NO_RESTART=1; export DDY_INFINITE_NO_RESTART; shift ;;
+            -y|--yes)
+                DDY_INFINITE_ASSUME_YES=1; export DDY_INFINITE_ASSUME_YES; shift ;;
+            -h|--help|help)
+                ddy_usage; return 0 ;;
+            *)
+                say_err "未知参数：$1"
+                ddy_usage
+                return 2 ;;
+        esac
+    done
+    user="$(ddy_target_user)"
+    home="$(ddy_target_home "$user")"
+    state_dir="$(ddy_state_dir "$home")"
+    install_dir="$(ddy_install_dir "$home")"
+
+    case "$mode" in
+        auto|dry-run|restore|verify)
+            ddy_preflight_workbuddy "$home" || return 1
+            ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" "$mode" "$force_flag"
+            ;;
+        update)
+            ddy_action_update_only "$user" "$home" "$state_dir" "$install_dir" "$force_flag"
+            ;;
+        check)
+            ddy_action_check "$state_dir" "$install_dir"
+            ;;
+        status)
+            ddy_show_status "$user" "$home" "$state_dir" "$install_dir"
+            ;;
+        logs)
+            ddy_show_logs "$state_dir"
+            ;;
+        uninstall)
+            ddy_preflight_workbuddy "$home" || return 1
+            ddy_action_uninstall "$user" "$home" "$state_dir" "$install_dir"
+            ;;
+        menu)
+            if [ ! -t 0 ]; then
+                say_err "--menu 需要交互终端；非交互环境请直接用 fuwuqi ddy（全自动运行）。"
+                return 1
+            fi
+            ddy_menu_loop "$user" "$home" "$state_dir" "$install_dir"
+            ;;
+        *)
+            return 2
+            ;;
+    esac
+}
+
 # ==================== 主菜单 ====================
 show_menu() {
     local c=""
@@ -14368,9 +15400,10 @@ show_menu() {
         echo "12. 彻底清理本机 Codex"
         echo "13. dp无限N"
         echo "14. 清理DSH聊天记录"
+        echo "15. ddy无限N"
         echo " 0. 退出"
         echo "=================================="
-        read -rp "请选择 [0-14]: " c || { say_info "输入已结束，退出菜单"; return 0; }
+        read -rp "请选择 [0-15]: " c || { say_info "输入已结束，退出菜单"; return 0; }
         c="$(printf '%s' "$c" | tr -d '[:space:]')"
         case "$c" in
             1) check_server || true ;;
@@ -14387,8 +15420,9 @@ show_menu() {
             12) purge_codex_all || true; pause || return 0 ;;
             13) manage_dp_infinite_n || true; pause || return 0 ;;
             14) clean_dsh_chats || true; pause || return 0 ;;
+            15) manage_ddy_infinite_n || true; pause || return 0 ;;
             0) say_info "再见"; exit 0 ;;
-            *) say_err "请输入 0~14 的数字" ;;
+            *) say_err "请输入 0~15 的数字" ;;
         esac
     done
 }
@@ -14489,6 +15523,12 @@ main() {
             install_shortcut || true
             manage_dp_infinite_n "$@"
             ;;
+        ddy|ddy无限N|ddy-infinite|ddy-infinite-n|ddy∞N)
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
+            install_shortcut || true
+            manage_ddy_infinite_n "$@"
+            ;;
         dsh-clean|clean-dsh|dsh-reset|dsh)
             shift || true
             self_update_if_installed "auto" "$action" "$@"
@@ -14507,7 +15547,7 @@ main() {
             show_menu
             ;;
         *)
-            say_err "未知参数：${action}（可用：check / password / agy / codex / codex-clean / dp / dsh-clean / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / usb / oracle / ai-clean / update）"
+            say_err "未知参数：${action}（可用：check / password / agy / codex / codex-clean / dp / ddy / dsh-clean / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / usb / oracle / ai-clean / update）"
             exit 1
             ;;
     esac

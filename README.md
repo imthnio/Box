@@ -49,3 +49,30 @@ fuwuqi dsh-clean --home /path/to/.dsh   # 指定 DSH_HOME（默认 ~/.dsh 或环
 
 - **清理范围**：`~/.dsh/sessions`、`~/.dsh/storages/session_projcache`、`session_auto_resume*`、`~/.dsh/attachments`、本机记忆目录（`memories` / `memory` / `memory_stores` / `MEMORY.md`）、`workspace.json` 及默认工作区 `~/Documents/deepseek-harness/` 内的项目文件（外部工作区目录仅移出 DSH 列表、不删除原磁盘文件），以及桌面端前端会话缓存（`Local Storage` / `Session Storage` / `blob_storage`）。
 - **严格保留**：`~/.dsh/.credentials.yaml`（API 密钥与凭证）、`~/.dsh/storages/cua_permissions*`（控制电脑权限）、`Computer Use` 助手与系统权限、`profiles` / `plugins`（含 dp无限N）/ `skills` / `AGENTS.md`，以及桌面端 `settings.json` / `Cookies`。
+
+## ddy无限N（菜单 15）
+
+「ddy无限N」把 [uernamezzj/WorkBuddy-Prompt-Patcher](https://github.com/uernamezzj/WorkBuddy-Prompt-Patcher)（WorkBuddy 桌面端提示词备份 / 破甲 / 校验工具）接进工具箱。**主菜单输入 `15` 选中后无须再选子菜单**：自动检查并更新上游补丁器 → 自动退出 WorkBuddy 释放文件锁 → 备份并注入六轨、R7 记忆兜底、R8 清单校验、R9 原生 Hooks → 校验覆盖矩阵 → macOS 自动 ad-hoc 重签名 → 自动重启 WorkBuddy。也可以直接命令行 `fuwuqi ddy`，默认就是同样的全自动流程。
+
+```sh
+fuwuqi ddy                        # 全自动：更新补丁器 → 注入校验 → 重启（默认）
+fuwuqi ddy --dry-run              # 安全预演：不改 WorkBuddy 文件，不关闭/重启客户端
+fuwuqi ddy --force                # 强制重装上游最新补丁器源码后，再全自动运行
+fuwuqi ddy --update               # 仅安装 / 更新补丁器缓存，不修改 WorkBuddy
+fuwuqi ddy --check                # 只检查上游是否有更新，不安装、不注入
+fuwuqi ddy --status               # 查看客户端、补丁器版本、上游提交与上次执行结果
+fuwuqi ddy --verify               # 只读校验当前 WorkBuddy 是否覆盖全绿
+fuwuqi ddy --restore              # 自动退出客户端 → 无损恢复 WorkBuddy 官方原版 → 重启
+fuwuqi ddy --logs                 # 查看最近一次运行日志尾部
+fuwuqi ddy --uninstall            # 先恢复官方原版，再移除补丁器缓存（-y 可免确认）
+fuwuqi ddy --menu                 # 交互管理菜单（安装/更新/预演/校验/恢复/卸载）
+fuwuqi ddy --no-restart           # 本次注入或还原后不自动启动 WorkBuddy
+```
+
+- **选中即全自动**：首次选择自动下载并托管上游最新 `main`；随后选择始终重新执行注入，因此 WorkBuddy 自动升级把模板重置后，只要再选一次 `15` 就能重新生效。每次都会比对上游 `PATCHER_VERSION` 与 `main` 提交 SHA，同版本的新提交也会自动更新；已有缓存遇网络故障时会继续离线运行。
+- **自动处理客户端**：运行前 `WorkBuddy.app` 已开着会自动退出，结束后自动重启；如果原来没开也会在成功后自动启动，并提示“新建会话”生效。原来没开且执行失败时不会强行打开。`--dry-run`、`--check`、`--status`、`--verify`、`--logs` 不会关闭或重启客户端。
+- **缓存与状态位置**：补丁器源码在 `~/.local/share/fuwuqi/ddy-infinite-n`；状态、JSON 校验报告、日志（`run.log` / `dry-run.log` / `restore.log` / `verify.log`）与旧版工具源码备份在 `~/.local/state/fuwuqi/ddy-infinite-n`。用 `sudo fuwuqi` 运行时会自动定位真实的桌面用户并切回该用户身份写入，避免误写 `/root`。
+- **备份与还原**：WorkBuddy 官方原版的模板 / SOUL / 记忆 / Hooks 备份和完整还原由上游补丁器管理；`fuwuqi ddy --restore` 会自动关闭客户端、调用上游 `--restore`，并对 macOS 应用重签名后重启。`--uninstall` 也会先还原官方原版再删除本功能的缓存。
+- **适用环境**：上游补丁器面向已安装并至少启动登录过一次的 WorkBuddy 桌面客户端（Windows / macOS）。在已安装 WorkBuddy 的 macOS 上，本工具箱会完成整套下载、运行、重签与重启流程；Linux 服务器没有桌面客户端时会直接提示，不会改动系统。Python 3.8+ 缺失时，Linux 包管理器或 Homebrew 可用的情况下会自动安装。
+- **环境变量**：`DDY_INFINITE_REPO` / `DDY_INFINITE_REF` 覆盖上游仓库 / 分支；`DDY_INFINITE_HOME` / `DDY_INFINITE_STATE` 覆盖补丁器缓存 / 状态目录；`DDY_INFINITE_NO_RESTART=1` 注入或还原后不启动 WorkBuddy；`DDY_INFINITE_PYTHON` 指定 Python；`DDY_INFINITE_USER` 指定 WorkBuddy 所属用户。
+- **回归测试**：`bash tests/test_ddy_infinite_n.sh` 使用假上游与假补丁器，在不联网、不触碰真实 WorkBuddy 的前提下覆盖首次安装、自动更新、同版本新提交、预演、失败、仅校验、恢复、强制重装、离线缓存与卸载等流程。
