@@ -14940,10 +14940,13 @@ ddy_launch_workbuddy() {
     app="$(ddy_workbuddy_app_path "$home" || true)"
     [ -n "$app" ] || { say_info "未找到 WorkBuddy 客户端，跳过自动重启。"; return 0; }
     if [ "$os" = "Darwin" ]; then
+        # DSH/CI 等宿主可能导出 ELECTRON_RUN_AS_NODE=1；若原样传给 open，
+        # WorkBuddy 会被 Electron 当成 Node 脚本执行并立刻以 0 退出（窗口不出现）。
+        # 启动客户端前显式清理这两个 Electron/Node 继承变量。
         if [ "$(id -un)" = "$user" ]; then
-            open "$app" >/dev/null 2>&1 && launched=1
+            env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS open "$app" >/dev/null 2>&1 && launched=1
         elif [ "$(id -u)" -eq 0 ] && command -v sudo >/dev/null 2>&1; then
-            sudo -u "$user" -H open "$app" >/dev/null 2>&1 && launched=1
+            sudo -u "$user" -H env -u ELECTRON_RUN_AS_NODE -u NODE_OPTIONS open "$app" >/dev/null 2>&1 && launched=1
         fi
         if [ "$launched" -eq 1 ]; then
             say_ok "已自动重启 WorkBuddy：请新建会话（旧会话不会生效）。"
