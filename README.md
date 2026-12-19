@@ -39,6 +39,7 @@ fuwuqi dp --status --home /path  # 指定 DSH_HOME（默认 ~/.dsh 或环境变�
 - **安装位置**：写入 `$DSH_HOME/plugins/dsh-infinite-gen-n` 并登记到所选 profile 的依赖与 `dsh.profile.bundles`；更新前自动备份到 `$DSH_HOME/plugin-backups`，可回滚。
 - **全新机器**：本机没有 DeepSeek Harness 时，会尝试用 npm 自动安装 `@deepseek-ai/dsh@latest`（需要 Node.js >= 20 与 npm）并初始化 profile；已安装 DSH 的机器直接复用现有环境。
 - **环境变量**：`DSH_HOME` 指定 DeepSeek Harness 目录；`DP_INFINITE_NO_AUTO_UPDATE=1` 可跳过本次打开菜单时的自动更新。
+- **回归测试**：`bash tests/test_dp_infinite_n.sh` 使用隔离 HOME 与假上游，覆盖菜单 13 参数缺值校验、版本/提交判断、远端提交取不到时保留状态、同版本新提交自动更新、回滚后暂停，以及菜单 12 Codex 清理的参数校验与隔离预演（不触碰真实钥匙串/DSH/Codex）。
 
 ## 清理DSH聊天记录（菜单 14）
 

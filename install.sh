@@ -11450,8 +11450,16 @@ purge_codex_all() {
         case "$arg" in
             --dry-run|--scan|-n) dry_run=1 ;;
             --user)
-                target_user="${1:-}"
-                shift || true
+                if [ $# -lt 1 ] || [ -z "${1:-}" ] || [ "${1#-}" != "$1" ]; then
+                    say_err "--user 后面需要一个用户名"
+                    return 2
+                fi
+                target_user="$1"
+                shift
+                ;;
+            *)
+                say_err "未知参数：${arg}（可用：--dry-run / --user <用户名>）"
+                return 2
                 ;;
         esac
     done
@@ -12889,7 +12897,8 @@ PY_CODEX_PURGE_ENGINE
     if [ "$os_name" = "Darwin" ]; then
         for dom in com.openai.codex com.openai.chat com.openai.atlas; do
             run_as_user "$user" "$(printf 'defaults delete %q >/dev/null 2>&1 || true' "$dom")"
-            tccutil reset All "$dom" >/dev/null 2>&1 || true
+            # 以目标桌面用户身份重置 TCC；root 直接跑 tccutil 会改到 root 的 TCC 数据库。
+            run_as_user "$user" "$(printf 'tccutil reset All %q >/dev/null 2>&1 || true' "$dom")"
         done
     fi
 
@@ -13369,7 +13378,7 @@ dp_install_upstream() {
 
 # 检测并更新：mode=auto 仅在有更新/未安装时安装；mode=force 无视版本强制重装最新 main
 dp_action_update() {
-    local dsh="$1" pref="${2:-}" mode="${3:-auto}" profile="" state="" remote_ver="" remote_commit="" saved_commit="" local_ver="" active=0 prev_result=""
+    local dsh="$1" pref="${2:-}" mode="${3:-auto}" profile="" state="" remote_ver="" remote_commit="" saved_commit="" local_ver="" active=0 prev_result="" effective_commit=""
     profile="$(dp_resolve_profile "$dsh" "$pref" || true)"
     if [ -z "$profile" ]; then
         if [ -n "$pref" ]; then
@@ -13413,7 +13422,9 @@ dp_action_update() {
     remote_commit="$(dp_fetch_remote_commit 8 || true)"
     if [ "$active" -eq 1 ] && [ -n "$local_ver" ] && [ "$local_ver" = "$remote_ver" ] && { [ -z "$remote_commit" ] || [ "$remote_commit" = "$saved_commit" ]; }; then
         say_ok "${DP_INFINITE_DISPLAY} 已是最新版本 v${local_ver}，无需更新。"
-        dp_write_state "$dsh" "$local_ver" "$remote_ver" "$remote_commit" "$profile" "up-to-date" || true
+        # 提交 SHA 偶尔取不到时保留已记录的提交，不能把状态里的 UPSTREAM_COMMIT 清空
+        effective_commit="${remote_commit:-$saved_commit}"
+        dp_write_state "$dsh" "$local_ver" "$remote_ver" "$effective_commit" "$profile" "up-to-date" || true
         return 0
     fi
     if [ -n "$local_ver" ] && [ "$active" -eq 1 ]; then
@@ -13645,7 +13656,7 @@ dp_action_uninstall() {
 
 # 菜单启动时的静默自动更新：只有已经装好 dp无限N 才检查；上游有新版本/新提交就更新到最新。
 dp_auto_update_if_installed() {
-    local dsh="" profile="" local_ver="" remote_ver="" remote_commit="" saved_commit="" state="" result=""
+    local dsh="" profile="" local_ver="" remote_ver="" remote_commit="" saved_commit="" state="" result="" effective_commit=""
     [ "${DP_INFINITE_NO_AUTO_UPDATE:-0}" = "1" ] && return 0
     if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
         return 0
@@ -13665,7 +13676,8 @@ dp_auto_update_if_installed() {
     remote_commit="$(dp_fetch_remote_commit 5 || true)"
     saved_commit="$(dp_state_get UPSTREAM_COMMIT "$state")"
     if [ "$local_ver" = "$remote_ver" ] && { [ -z "$remote_commit" ] || [ "$remote_commit" = "$saved_commit" ]; }; then
-        dp_write_state "$dsh" "$local_ver" "$remote_ver" "$remote_commit" "$profile" "up-to-date" >/dev/null 2>&1 || true
+        effective_commit="${remote_commit:-$saved_commit}"
+        dp_write_state "$dsh" "$local_ver" "$remote_ver" "$effective_commit" "$profile" "up-to-date" >/dev/null 2>&1 || true
         return 0
     fi
     if [ "$local_ver" != "$remote_ver" ]; then
@@ -13704,13 +13716,35 @@ manage_dp_infinite_n() {
     while [ $# -gt 0 ]; do
         case "$1" in
             -p|--profile)
-                profile_pref="${2:-}"; shift 2 || { shift; break; } ;;
+                if [ $# -lt 2 ] || [ -z "${2:-}" ] || [ "${2#-}" != "$2" ]; then
+                    say_err "--profile 后面需要一个 profile 名字"
+                    dp_usage
+                    return 2
+                fi
+                profile_pref="$2"; shift 2 ;;
             --profile=*)
-                profile_pref="${1#--profile=}"; shift ;;
+                profile_pref="${1#--profile=}"
+                if [ -z "$profile_pref" ] || [ "${profile_pref#-}" != "$profile_pref" ]; then
+                    say_err "--profile 后面需要一个 profile 名字"
+                    dp_usage
+                    return 2
+                fi
+                shift ;;
             --home)
-                dsh_arg="${2:-}"; shift 2 || { shift; break; } ;;
+                if [ $# -lt 2 ] || [ -z "${2:-}" ] || [ "${2#-}" != "$2" ]; then
+                    say_err "--home 后面需要一个目录路径"
+                    dp_usage
+                    return 2
+                fi
+                dsh_arg="$2"; shift 2 ;;
             --home=*)
-                dsh_arg="${1#--home=}"; shift ;;
+                dsh_arg="${1#--home=}"
+                if [ -z "$dsh_arg" ] || [ "${dsh_arg#-}" != "$dsh_arg" ]; then
+                    say_err "--home 后面需要一个目录路径"
+                    dp_usage
+                    return 2
+                fi
+                shift ;;
             --update|update|install)
                 mode="update"; shift ;;
             --force|-N|force)
@@ -13722,7 +13756,12 @@ manage_dp_infinite_n() {
             --backups|--list-backups|backups)
                 mode="backups"; shift ;;
             --rollback|rollback)
-                mode="rollback"; rollback_stamp="${2:-}"; shift 2 || { shift; break; } ;;
+                mode="rollback"
+                if [ $# -ge 2 ] && [ -n "${2:-}" ] && [ "${2#-}" = "$2" ]; then
+                    rollback_stamp="$2"; shift 2
+                else
+                    rollback_stamp=""; shift
+                fi ;;
             --uninstall|uninstall)
                 mode="uninstall"; shift ;;
             -h|--help|help)
