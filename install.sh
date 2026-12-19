@@ -16476,6 +16476,9 @@ def build_history_plan(home: Path, keep_files: bool) -> dict:
             ("projects", "会话记录与项目对话 (.workbuddy/projects)"),
             ("sessions", "会话索引/状态 (.workbuddy/sessions)"),
             ("workspace", "会话工作区快照与回滚 (.workbuddy/workspace)"),
+            ("file-history", "会话文件历史快照与回滚版本 (.workbuddy/file-history)"),
+            ("changes-detail", "会话文件改动详情 (.workbuddy/changes-detail)"),
+            ("changes-index", "会话文件改动索引 (.workbuddy/changes-index)"),
             ("user-display", "会话列表展示缓存 (.workbuddy/user-display)"),
             ("file-tree-manifests", "会话文件树清单 (.workbuddy/file-tree-manifests)"),
             ("plans", "任务计划历史 (.workbuddy/plans)"),
@@ -16497,7 +16500,9 @@ def build_history_plan(home: Path, keep_files: bool) -> dict:
             ("app/session/DawnWebGPUCache", "Chromium WebGPU 缓存 (DawnWebGPUCache)"),
             ("app/session/Shared Dictionary", "Chromium 字典缓存 (Shared Dictionary)"),
             ("app/session/Session Storage", "前端临时会话状态 (Session Storage，不含 Cookies)"),
+            ("app/session/blob_storage", "前端 Blob 会话缓存 (blob_storage，不含 Cookies)"),
             ("app/session/Service Worker", "前端 Service Worker 会话缓存 (保留 Cookies/Local Storage)"),
+            ("app/Crashpad", "客户端崩溃转储与诊断缓存 (Crashpad)"),
         ):
             clear(w, rel, desc)
         for snap in sorted(w.glob("*/sidebar-list-snapshot.json")):
@@ -16751,8 +16756,8 @@ def build_uninstall_plan(home: Path, os_name: str) -> dict:
                 managed_roots = [home / n for n in managed_names]
                 is_managed = any(is_within(p, mr) for mr in managed_roots)
                 if not is_managed and p.exists() and str(p) not in external:
-                    parts_low = [part.lower() for part in p.parts]
-                    if not any(".workbuddy" in part or part.startswith("workbuddy-") for part in parts_low):
+                    internal_roots = workbuddy_data_roots(home)
+                    if not any(is_within(p, ir) for ir in internal_roots):
                         external.append(str(p))
             except Exception:
                 pass
@@ -16950,7 +16955,8 @@ def system_clean_macos(target_user: str, uid: int, apps: List[Path], prefs_domai
             pass
         if shutil.which("tccutil"):
             try:
-                subprocess.run(["tccutil", "reset", "All", dom], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
+                # 必须以目标桌面用户身份重置：root 直接运行 tccutil 会去改 root 的 TCC 数据库，用户授权记录清不掉。
+                subprocess.run(_as_user(["tccutil", "reset", "All", dom], target_user), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
             except Exception:
                 pass
     for rid in receipt_ids:
@@ -17118,8 +17124,9 @@ wbx_clean_usage() {
   --user <用户名>                    指定目标用户（默认当前用户 / sudo 的真实用户）
   -h, --help                         显示本帮助
 
-会清理：~/.workbuddy/projects 对话、sessions/workspace/user-display/file-tree-manifests/plans、
-        会话记忆 memory、附件暂存、编辑器备份、审计/运行日志、会话缓存与侧边栏列表快照、expert-history、
+会清理：~/.workbuddy/projects 对话、sessions/workspace/file-history/changes-detail/changes-index、
+        user-display/file-tree-manifests/plans、会话记忆 memory、附件暂存、编辑器备份、审计/运行日志、
+        blob_storage/Crashpad 等会话缓存与侧边栏列表快照、expert-history、
         SQLite 中 sessions/session_*/workspaces/spaces/space_*/automation_runs/automation_*运行状态/buddy_snapshots，
         以及 ~/WorkBuddy 默认工作区里的历史项目文件（可用 --keep-workspace-files 保留）。
 会保留：WorkBuddy 应用与 Workbuddy开启无限N 补丁/徽标、settings.json、auth/login/keychain/API 凭证、主题/外观等
@@ -17138,10 +17145,22 @@ purge_workbuddy_all() {
             --dry-run|--scan|-n) dry_run=1 ;;
             --yes|-y|--force) auto_yes=1 ;;
             --user)
-                target_user="${1:-}"
-                shift || true
+                if [ $# -lt 1 ] || [ -z "${1:-}" ] || [ "${1#-}" != "$1" ]; then
+                    say_err "--user 后面需要一个用户名"
+                    wbx_uninstall_usage
+                    return 2
+                fi
+                target_user="$1"
+                shift
                 ;;
-            --user=*) target_user="${arg#--user=}" ;;
+            --user=*)
+                target_user="${arg#--user=}"
+                if [ -z "$target_user" ] || [ "${target_user#-}" != "$target_user" ]; then
+                    say_err "--user 后面需要一个用户名"
+                    wbx_uninstall_usage
+                    return 2
+                fi
+                ;;
             -h|--help|help) wbx_uninstall_usage; return 0 ;;
             *)
                 say_err "未知参数：${arg}"
@@ -17238,10 +17257,22 @@ clean_workbuddy_history() {
             --keep-workspace-files|--keep-project-files) keep_files=1 ;;
             --no-restart) no_restart=1 ;;
             --user)
-                target_user="${1:-}"
-                shift || true
+                if [ $# -lt 1 ] || [ -z "${1:-}" ] || [ "${1#-}" != "$1" ]; then
+                    say_err "--user 后面需要一个用户名"
+                    wbx_clean_usage
+                    return 2
+                fi
+                target_user="$1"
+                shift
                 ;;
-            --user=*) target_user="${arg#--user=}" ;;
+            --user=*)
+                target_user="${arg#--user=}"
+                if [ -z "$target_user" ] || [ "${target_user#-}" != "$target_user" ]; then
+                    say_err "--user 后面需要一个用户名"
+                    wbx_clean_usage
+                    return 2
+                fi
+                ;;
             -h|--help|help) wbx_clean_usage; return 0 ;;
             *)
                 say_err "未知参数：${arg}"
@@ -17327,7 +17358,7 @@ clean_workbuddy_history() {
     if [ "$rc" -eq 0 ]; then
         say_ok "WorkBuddy 历史项目已清理：个性化设置、API 凭证与 Workbuddy开启无限N 补丁保持不变。"
         if [ "$no_restart" -eq 0 ]; then
-            ddy_launch_workbuddy "$user" "$home_dir" || true
+            DDY_INFINITE_NO_RESTART=0 ddy_launch_workbuddy "$user" "$home_dir" || true
         else
             say_info "已指定 --no-restart：下次手动启动 WorkBuddy 即可看到全新空白历史。"
         fi

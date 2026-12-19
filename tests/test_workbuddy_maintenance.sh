@@ -42,7 +42,7 @@ ddy_watch_remove() { WATCH_REMOVE_CALLS=$((WATCH_REMOVE_CALLS + 1)); return 0; }
 
 echo "== 构建隔离 WorkBuddy 全量痕迹夹具 =="
 W="$HOME/.workbuddy"
-mkdir -p "$W"/{projects/Users-test-WorkBuddy-demo,sessions,workspace/sessions/demo,user-display,file-tree-manifests/trees,plans,memory,shell-snapshots,attachment-staging,editor-sdk-backup/editor-backups-v1,editor-sdk-static-cache,audit-log,logs/database,cache/conversation-product-spill,app/data,app/attachment-staging,app/CodeCache,app/cache/experts,app/session/Cache/Cache_Data,app/session/'Code Cache',app/session/GPUCache,app/session/DawnGraphiteCache,app/session/DawnWebGPUCache,app/session/'Shared Dictionary',app/session/'Session Storage',app/session/'Service Worker',app/session/'Local Storage'/leveldb,plugins,skills/my-skill,wb-patcher-guard,auth,storage/user-demo/global,user-demo-personal,appearance-resources/theme-demo}
+mkdir -p "$W"/{projects/Users-test-WorkBuddy-demo,sessions,workspace/sessions/demo,file-history/demo,changes-detail/demo,changes-index,user-display,file-tree-manifests/trees,plans,memory,shell-snapshots,attachment-staging,editor-sdk-backup/editor-backups-v1,editor-sdk-static-cache,audit-log,logs/database,cache/conversation-product-spill,app/data,app/attachment-staging,app/CodeCache,app/Crashpad/pending,app/cache/experts,app/session/Cache/Cache_Data,app/session/'Code Cache',app/session/GPUCache,app/session/DawnGraphiteCache,app/session/DawnWebGPUCache,app/session/'Shared Dictionary',app/session/'Session Storage',app/session/'Service Worker',app/session/blob_storage,app/session/'Local Storage'/leveldb,plugins,skills/my-skill,wb-patcher-guard,auth,storage/user-demo/global,user-demo-personal,appearance-resources/theme-demo}
 printf 'SETTINGS_KEEP personal theme dark\n' > "$W/settings.json"
 printf 'API_LOGIN_KEEP token-value\n' > "$W/auth/workbuddy-desktop.info"
 printf 'API_FALLBACK_KEEP\n' > "$HOME/.workbuddy-key-fallback"
@@ -68,6 +68,9 @@ printf 'rollback history\n' > "$W/projects/Users-test-WorkBuddy-demo/session.fil
 printf 'session index history\n' > "$W/sessions/index.json"
 printf 'workspace snapshot history\n' > "$W/workspace/sessions/demo/snapfile"
 printf 'gc history\n' > "$W/workspace/sessions/gc_config.json"
+printf 'file version history secret\n' > "$W/file-history/demo/a@v2"
+printf 'change detail secret\n' > "$W/changes-detail/demo/cd_1.json"
+printf '{"changes":["secret-change"]}\n' > "$W/changes-index/demo.json"
 printf 'display history\n' > "$W/user-display/demo.json"
 printf 'file-tree history\n' > "$W/file-tree-manifests/demo.json"
 printf 'tree cache\n' > "$W/file-tree-manifests/trees/demo.json"
@@ -93,9 +96,10 @@ printf '{"sessions":["expert-history-secret"]}\n' > "$W/app/data/expert-history.
 printf 'staged attachment secret\n' > "$W/app/attachment-staging/upload.tmp"
 printf 'code cache byte\n' > "$W/app/CodeCache/cache.bin"
 printf 'client cache\n' > "$W/app/cache/experts/metadata.json"
-for name in "Cache/Cache_Data/a" "Code Cache/b" "GPUCache/c" "DawnGraphiteCache/d" "DawnWebGPUCache/e" "Shared Dictionary/f" "Session Storage/g" "Service Worker/h"; do
+for name in "Cache/Cache_Data/a" "Code Cache/b" "GPUCache/c" "DawnGraphiteCache/d" "DawnWebGPUCache/e" "Shared Dictionary/f" "Session Storage/g" "Service Worker/h" "blob_storage/i"; do
     printf 'cache-or-session-secret\n' > "$W/app/session/$name"
 done
+printf 'crash minidump secret\n' > "$W/app/Crashpad/pending/dump.dmp"
 
 # 默认工作区（应被清理，根目录保留为空）与外部原始项目（仅解登记，绝不能删）
 mkdir -p "$HOME/WorkBuddy/2026-12-19-demo" "$HOME/WorkBuddy/Claw"
@@ -206,7 +210,7 @@ HC_RC=$?
 check "历史清理执行返回成功" "[ '$HC_RC' -eq 0 ]" "rc=$HC_RC"
 check "清理前自动关闭 WorkBuddy，--no-restart 不启动" "[ '$CLOSE_CALLS' -eq 1 ] && [ '$LAUNCH_CALLS' -eq 0 ]"
 check "输出完成摘要与严格保留说明" "grep -q '历史清理完成' '$WORK/history-clean.out' && grep -q '已保留：WorkBuddy 应用' '$WORK/history-clean.out'"
-for rel in projects sessions workspace user-display file-tree-manifests plans memory shell-snapshots attachment-staging editor-sdk-backup editor-sdk-static-cache audit-log logs cache app/attachment-staging app/CodeCache app/cache 'app/session/Cache' 'app/session/Code Cache' 'app/session/GPUCache' 'app/session/DawnGraphiteCache' 'app/session/DawnWebGPUCache' 'app/session/Shared Dictionary' 'app/session/Session Storage' 'app/session/Service Worker'; do
+for rel in projects sessions workspace file-history changes-detail changes-index user-display file-tree-manifests plans memory shell-snapshots attachment-staging editor-sdk-backup editor-sdk-static-cache audit-log logs cache app/attachment-staging app/CodeCache app/Crashpad app/cache 'app/session/Cache' 'app/session/Code Cache' 'app/session/GPUCache' 'app/session/DawnGraphiteCache' 'app/session/DawnWebGPUCache' 'app/session/Shared Dictionary' 'app/session/Session Storage' 'app/session/blob_storage' 'app/session/Service Worker'; do
     if [ -d "$W/$rel" ] && [ -z "$(find "$W/$rel" -mindepth 1 -print -quit 2>/dev/null)" ]; then
         PASS=$((PASS + 1))
     else
@@ -276,7 +280,19 @@ check "外部目录保留在输出提示中" "grep -q '不属于 WorkBuddy 数�
 purge_workbuddy_all --dry-run > "$WORK/uninstall-clean-again.out" 2>&1
 check "卸载后复扫：已是未安装状态" "[ $? -eq 0 ] && grep -q '已是未安装状态' '$WORK/uninstall-clean-again.out'"
 
+echo "== 静态新增防护 =="
+check "macOS TCC 重置以目标用户身份执行" "grep -q '_as_user(\[\"tccutil\", \"reset\", \"All\", dom\], target_user)' '$SOURCE_FILE'"
+check "历史清理已纳入 file-history/changes/blob_storage/Crashpad" "grep -q '(\"file-history\",' '$SOURCE_FILE' && grep -q '(\"changes-detail\",' '$SOURCE_FILE' && grep -q '(\"changes-index\",' '$SOURCE_FILE' && grep -q '(\"app/session/blob_storage\",' '$SOURCE_FILE' && grep -q '(\"app/Crashpad\",' '$SOURCE_FILE'"
+
 echo "== 帮助与参数 =="
+clean_workbuddy_history --user > "$WORK/missing-user-c.out" 2>&1
+check "历史清理 --user 缺值返回 2 且不误清当前用户" "[ $? -eq 2 ] && grep -q -- '--user 后面需要一个用户名' '$WORK/missing-user-c.out'"
+clean_workbuddy_history --user= > "$WORK/empty-user-c.out" 2>&1
+check "历史清理 --user= 空值返回 2" "[ $? -eq 2 ] && grep -q -- '--user 后面需要一个用户名' '$WORK/empty-user-c.out'"
+purge_workbuddy_all --user > "$WORK/missing-user-u.out" 2>&1
+check "彻底卸载 --user 缺值返回 2" "[ $? -eq 2 ] && grep -q -- '--user 后面需要一个用户名' '$WORK/missing-user-u.out'"
+purge_workbuddy_all --user= > "$WORK/empty-user-u.out" 2>&1
+check "彻底卸载 --user= 空值返回 2" "[ $? -eq 2 ] && grep -q -- '--user 后面需要一个用户名' '$WORK/empty-user-u.out'"
 purge_workbuddy_all --help > "$WORK/help-u.out" 2>&1
 check "卸载帮助包含菜单16、--dry-run 与删除范围" "[ $? -eq 0 ] && grep -q '彻底卸载 WorkBuddy（菜单 16）' '$WORK/help-u.out' && grep -q '\\-\\-dry-run' '$WORK/help-u.out'"
 clean_workbuddy_history --help > "$WORK/help-c.out" 2>&1
