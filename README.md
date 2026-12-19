@@ -57,6 +57,8 @@ fuwuqi dsh-clean --home /path/to/.dsh   # 指定 DSH_HOME（默认 ~/.dsh 或环
 
 - **清理范围**：`~/.dsh/sessions`、`~/.dsh/storages/session_projcache`、`session_auto_resume*`、`~/.dsh/attachments`、本机记忆目录（`memories` / `memory` / `memory_stores` / `MEMORY.md`）、`workspace.json` 及默认工作区 `~/Documents/deepseek-harness/` 内的项目文件（外部工作区目录仅移出 DSH 列表、不删除原磁盘文件），以及桌面端前端会话缓存（`Local Storage` / `Session Storage` / `blob_storage`）。
 - **严格保留**：`~/.dsh/.credentials.yaml`（API 密钥与凭证）、`~/.dsh/storages/cua_permissions*`（控制电脑权限）、`Computer Use` 助手与系统权限、`profiles` / `plugins`（含 dp无限N）/ `skills` / `AGENTS.md`，以及桌面端 `settings.json` / `Cookies`。
+- **安全细节**：临时引擎使用 `mktemp` 随机文件名（兼容 macOS，避免固定路径被抢占）；拒绝把 `/` 或整个用户家目录当作 `DSH_HOME`；`dsh-spill*` 临时目录只清目标用户自己的；默认工作区内部已注册的子目录不会重复排期导致误报失败。
+- **回归测试**：`bash tests/test_dsh_clean.sh` 在临时 HOME 沙箱里构造 DSH 会话、记忆、附件、默认/外部工作区与桌面端缓存，验证清理范围、保留项、预演不删数据、`--keep-workspace-files`、危险路径拒绝，全程不触碰真实 `~/.dsh` 与进程。
 
 ## ddy无限N（菜单 15）
 
@@ -85,10 +87,10 @@ fuwuqi ddy --no-watcher           # 本次成功部署后不安装后台自动�
 - **打开菜单也会巡检**：`fuwuqi` 主菜单打开时自动执行一次上游检查；若发现更新且客户端未运行会直接更新部署，若客户端在运行会提示“有更新待应用：关闭 WorkBuddy 后会自动部署，或现在选择菜单 15 立即应用”。`--check`、`--status` 仍为只读检查，不安装、不注入。
 - **自动处理客户端**：运行前 `WorkBuddy.app` 已开着会自动退出，结束后自动重启；如果原来没开也会在成功后自动启动，并提示“新建会话”生效。重启前会清除宿主可能导出的 `ELECTRON_RUN_AS_NODE` / `NODE_OPTIONS`，避免 Electron 被误当成 Node 解释器而瞬间退出。原来没开且执行失败时不会强行打开。`--dry-run`、`--check`、`--status`、`--verify`、`--logs` 不会关闭或重启客户端。
 - **缓存与状态位置**：补丁器源码在 `~/.local/share/fuwuqi/ddy-infinite-n`；状态、JSON 校验报告、日志（`run.log` / `dry-run.log` / `restore.log` / `verify.log`）与旧版工具源码备份在 `~/.local/state/fuwuqi/ddy-infinite-n`。用 `sudo fuwuqi` 运行时会自动定位真实的桌面用户并切回该用户身份写入，避免误写 `/root`。
-- **备份与还原**：WorkBuddy 官方原版的模板 / SOUL / 记忆 / Hooks 备份和完整还原由上游补丁器管理；`fuwuqi ddy --restore` 会自动关闭客户端、移除界面徽标并还原 ASAR 头部、调用上游 `--restore`，并对 macOS 应用重签名后重启。还原后自动更新进入 `paused`，不会在后台把官方原版又改回去；重新选择 `15` 才会再次开启。`--uninstall` 也会先还原官方原版、停止后台守护并删除本功能的缓存。
+- **备份与还原**：WorkBuddy 官方原版的模板 / SOUL / 记忆 / Hooks 备份和完整还原由上游补丁器管理；`fuwuqi ddy --restore` 会自动关闭客户端、移除界面徽标并还原 ASAR 头部、调用上游 `--restore`，并对 macOS 应用重签名后重启。还原后自动更新进入 `paused`，不会在后台把官方原版又改回去；重新选择 `15` 才会再次开启。`--uninstall` 也会先还原官方原版、停止后台守护并删除本功能的缓存；如果 WorkBuddy 客户端已被手动删除，则跳过还原直接清理守护与缓存。
 - **适用环境**：上游补丁器面向已安装并至少启动登录过一次的 WorkBuddy 桌面客户端（Windows / macOS）。在已安装 WorkBuddy 的 macOS 上，本工具箱会完成整套下载、运行、重签与重启流程；Linux 服务器没有桌面客户端时会直接提示，不会改动系统。Python 3.8+ 缺失时，Linux 包管理器或 Homebrew 可用的情况下会自动安装。
 - **环境变量**：`DDY_INFINITE_REPO` / `DDY_INFINITE_REF` 覆盖上游仓库 / 分支；`DDY_INFINITE_HOME` / `DDY_INFINITE_STATE` 覆盖补丁器缓存 / 状态目录；`DDY_INFINITE_WATCH_INTERVAL=120` 调整后台巡检秒数（最低 30）；`DDY_INFINITE_NO_WATCHER=1` 不安装后台守护（仍会随菜单 / 选择检查）；`DDY_INFINITE_NO_RESTART=1` 注入或还原后不启动 WorkBuddy；`DDY_INFINITE_PYTHON` 指定 Python；`DDY_INFINITE_USER` 指定 WorkBuddy 所属用户。
-- **回归测试**：`bash tests/test_ddy_infinite_n.sh` 使用假上游与假补丁器，在不联网、不触碰真实 WorkBuddy 的前提下覆盖首次安装、界面徽标注入/幂等/逐字节还原、自动更新、同版本新提交、后台巡检（未运行立即部署 / 运行中延后 / 菜单提示 / 暂停与禁用）、预演、失败回滚徽标、仅校验、恢复、强制重装、离线缓存与卸载等流程。
+- **回归测试**：`bash tests/test_ddy_infinite_n.sh` 使用假上游与假补丁器，在不联网、不触碰真实 WorkBuddy 的前提下覆盖首次安装、界面徽标注入/幂等/逐字节还原/失败回滚、自动更新、同版本新提交、后台巡检（未运行立即部署 / 运行中延后 / 菜单提示 / 暂停与禁用）、守护 PID 完整命令行识别、预演、失败回滚徽标、仅校验、恢复、强制重装、离线缓存、客户端已删除时的巡检跳过与卸载等流程。
 
 ## 彻底卸载 WorkBuddy（菜单 16）
 

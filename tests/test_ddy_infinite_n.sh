@@ -468,6 +468,100 @@ UNINSTALL_RC=$?
 check "卸载先恢复官方原版再移除缓存" "[ '$UNINSTALL_RC' -eq 0 ] && grep -q 'fixture restored' '$WORK/uninstall.out' && [ ! -d '$HOME/.local/share/fuwuqi/ddy-infinite-n' ] && [ ! -d '$HOME/.local/state/fuwuqi/ddy-infinite-n' ]"
 check "卸载前执行的是 restore" "tail -n 1 '$DdyArgsLog' | grep -q -- '--restore'"
 
+echo "== 静态检查：新增防护 =="
+check "菜单 15 的运行/预演/校验/恢复分支先预检 WorkBuddy" "grep -q '1) if ddy_preflight_workbuddy \"\$home\"; then ddy_action_autorun' '$SOURCE_FILE' && grep -q '2) if ddy_preflight_workbuddy \"\$home\"; then' '$SOURCE_FILE' && grep -q '6) if ddy_preflight_workbuddy \"\$home\"; then' '$SOURCE_FILE'"
+check "守护 PID 识别使用 ps -ww 完整命令行" "grep -q 'ps -ww -p \"\$pid\" -o command=' '$SOURCE_FILE'"
+check "远端提交取不到时保留已存 UPSTREAM_COMMIT" "grep -q 'effective_commit=\"\${remote_commit:-\$saved_commit}\"' '$SOURCE_FILE'"
+
+echo "== 后台守护 PID 识别：完整命令行避免长路径截断后重复启动 =="
+mkdir -p "$WORK/fakebin" "$WORK/pidstate"
+cat > "$WORK/fakebin/ps" <<'PSEOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$FAKE_PS_LOG"
+case "$*" in
+  *-ww*) printf '/bin/bash %s\n' "$FAKE_PS_CMD" ;;
+  *) printf '/bin/bash /Users/very/long/truncated/sta\n' ;;
+esac
+PSEOF
+chmod +x "$WORK/fakebin/ps"
+sleep 30 &
+SLEEP_PID=$!
+printf '%s\n' "$SLEEP_PID" > "$WORK/pidstate/watch.pid"
+OLD_PATH="$PATH"
+export PATH="$WORK/fakebin:$PATH"
+export FAKE_PS_LOG="$WORK/ps.log" FAKE_PS_CMD="$WORK/pidstate/watch-loop.sh"
+check "解析出存活的守护 PID" "[ \"\$(ddy_watch_pid '$WORK/pidstate')\" = '$SLEEP_PID' ]"
+check "调用 ps 时带 -ww 获取完整命令行" "grep -q -- '-ww -p $SLEEP_PID -o command=' '$WORK/ps.log'"
+check "命令行不匹配时拒绝误认复用的 PID" "! FAKE_PS_CMD='$WORK/other-watch-loop.sh' ddy_watch_pid '$WORK/pidstate' >/dev/null 2>&1"
+kill "$SLEEP_PID" 2>/dev/null || true
+wait "$SLEEP_PID" 2>/dev/null || true
+PATH="$OLD_PATH"
+unset FAKE_PS_LOG FAKE_PS_CMD
+
+echo "== 徽标注入失败（ASAR 头部长度变化）时回滚 =="
+RB="$WORK/rollback"
+RB_ASSETS="$RB/Fake.app/Contents/Resources/app.asar.unpacked/renderer/assets"
+mkdir -p "$RB_ASSETS"
+python3 - "$RB_ASSETS" <<'PYRB'
+import hashlib, json, os, plistlib, struct, sys
+assets = sys.argv[1]
+runtime = os.path.join(assets, "rolldown-runtime-T.js")
+data = b"var rb=1;\n"
+open(runtime, "wb").write(data)
+digest = hashlib.sha256(data).hexdigest()
+header = {"files": {"renderer": {"files": {"assets": {"files": {"rolldown-runtime-T.js": {
+    "size": len(data), "unpacked": True,
+    "integrity": {"algorithm": "SHA256", "hash": digest, "blockSize": 4194304, "blocks": [digest]}}}}}}}}
+raw = json.dumps(header, ensure_ascii=False).encode("utf-8")  # 带空格，注入后紧凑序列化长度必变
+res = os.path.dirname(os.path.dirname(os.path.dirname(assets)))
+with open(os.path.join(res, "app.asar"), "wb") as fh:
+    fh.write(struct.pack("<IIII", 4, len(raw) + 8, len(raw) + 4, len(raw)))
+    fh.write(raw)
+    fh.write(b"PACKED")
+with open(os.path.join(os.path.dirname(res), "Info.plist"), "wb") as fh:
+    plistlib.dump({"CFBundleIdentifier": "com.test.fake", "ElectronAsarIntegrity": {
+        "Resources/app.asar": {"algorithm": "SHA256", "hash": hashlib.sha256(raw).hexdigest()}}}, fh, fmt=plistlib.FMT_BINARY, sort_keys=False)
+PYRB
+cp "$RB/Fake.app/Contents/Resources/app.asar" "$RB/asar.orig"
+cp "$RB/Fake.app/Contents/Info.plist" "$RB/info.orig"
+cp "$RB_ASSETS/rolldown-runtime-T.js" "$RB/runtime.orig"
+bash -c 'source "$1"; ddy_prepare_badge_helper "$2"' _ "$SOURCE_FILE" "$RB/state"
+python3 "$RB/state/ddy-badge.py" apply "$RB_ASSETS" > "$WORK/rollback.out" 2>&1
+RB_RC=$?
+check "注入失败返回非零并说明原因" "[ $RB_RC -ne 0 ] && grep -q 'length changed' '$WORK/rollback.out'"
+check "失败后 runtime 逐字节回滚" "cmp -s '$RB_ASSETS/rolldown-runtime-T.js' '$RB/runtime.orig'"
+check "失败后 app.asar 与 Info.plist 未被半改" "cmp -s '$RB/Fake.app/Contents/Resources/app.asar' '$RB/asar.orig' && cmp -s '$RB/Fake.app/Contents/Info.plist' '$RB/info.orig'"
+
+echo "== 远端提交 SHA 暂时取不到：保留旧提交、不重复下载 =="
+STATE_DIR="$HOME/.local/state/fuwuqi/ddy-infinite-n"
+INSTALL_DIR="$HOME/.local/share/fuwuqi/ddy-infinite-n"
+mkdir -p "$INSTALL_DIR/wb_patcher"
+printf 'PATCHER_VERSION = "v9.9"\n' > "$INSTALL_DIR/batch_patch_prompts.py"
+: > "$INSTALL_DIR/custom_input.txt"
+: > "$INSTALL_DIR/macos_resign.sh"
+: > "$INSTALL_DIR/wb_patcher/__init__.py"
+OLD_SHA="9999999999999999999999999999999999999999"
+ddy_write_state "$STATE_DIR" v9.9 v9.9 "$OLD_SHA" deployed "" "$HOME" "$OLD_SHA" active
+BEFORE_DL=$DOWNLOAD_CALLS
+( ddy_fetch_remote_commit() { return 1; }; ddy_ensure_source "$STATE_DIR" "$INSTALL_DIR" "$(id -un)" "$HOME" auto > "$WORK/commit-fail-ensure.out" 2>&1 )
+ENSURE_RC=$?
+check "提交取不到仍识别版本最新且不重复下载" "[ $ENSURE_RC -eq 0 ] && [ '$DOWNLOAD_CALLS' -eq '$BEFORE_DL' ] && grep -q '已是最新版本 v9.9' '$WORK/commit-fail-ensure.out'"
+check "状态保留原 UPSTREAM_COMMIT 不被清空" "grep -q '^UPSTREAM_COMMIT=$OLD_SHA$' '$STATE_DIR/state'"
+
+echo "== 客户端已不在：巡检跳过，--uninstall 仍能清掉缓存 =="
+BEFORE_DL=$DOWNLOAD_CALLS
+REMOTE_COMMIT="abababababababababababababababababababab"
+ddy_workbuddy_app_path() { return 1; }
+ddy_watch_tick "$(id -un)" "$HOME" "$STATE_DIR" "$INSTALL_DIR" 1 > "$WORK/tick-noapp.out" 2>&1
+TICK_NOAPP_RC=$?
+check "未安装客户端时巡检直接跳过（不下载、不报错）" "[ $TICK_NOAPP_RC -eq 0 ] && [ '$DOWNLOAD_CALLS' -eq '$BEFORE_DL' ] && [ ! -s '$WORK/tick-noapp.out' ]"
+ARGS_BEFORE=$(wc -l < "$DdyArgsLog" | tr -d ' ')
+manage_ddy_infinite_n --uninstall --yes > "$WORK/uninstall-noapp.out" 2>&1
+UN_NOAPP_RC=$?
+ARGS_AFTER=$(wc -l < "$DdyArgsLog" | tr -d ' ')
+check "客户端已删除时 --uninstall 仍成功清理缓存与守护" "[ $UN_NOAPP_RC -eq 0 ] && [ ! -d '$INSTALL_DIR' ] && [ ! -d '$STATE_DIR' ] && grep -q '无需还原官方原版' '$WORK/uninstall-noapp.out'"
+check "客户端不存在时不再调用上游 restore" "[ '$ARGS_BEFORE' = '$ARGS_AFTER' ]"
+
 echo ""
 echo "=============================================="
 printf '通过 %d 项，失败 %d 项\n' "$PASS" "$FAIL"

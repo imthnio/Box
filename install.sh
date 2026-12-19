@@ -2196,7 +2196,7 @@ clean_ai_clients() {
     ensure_python3 || return 1
     py_bin="$(command -v python3)"
 
-    py_script="$(mktemp /tmp/fuwuqi_ai_clean.XXXXXX.py)" || {
+    py_script="$(mktemp "${TMPDIR:-/tmp}/fuwuqi_ai_clean.XXXXXX")" || {
         say_err "创建临时脚本失败"
         return 1
     }
@@ -3649,7 +3649,7 @@ clean_system_junk() {
     ensure_python3 || return 1
     py_bin="$(command -v python3)"
 
-    py_script="$(mktemp /tmp/fuwuqi_junk_clean.XXXXXX.py)" || {
+    py_script="$(mktemp "${TMPDIR:-/tmp}/fuwuqi_junk_clean.XXXXXX")" || {
         say_err "创建临时脚本失败"
         return 1
     }
@@ -11511,7 +11511,7 @@ purge_codex_all() {
 
     # 写入临时 Python 扫描/清理引擎
     local engine_py=""
-    engine_py="$(mktemp /tmp/box_codex_purge.XXXXXX.py)" || { say_err "创建临时脚本失败"; return 1; }
+    engine_py="$(mktemp "${TMPDIR:-/tmp}/box_codex_purge.XXXXXX")" || { say_err "创建临时脚本失败"; return 1; }
     ERR_FILE="$engine_py"
 
     cat >"$engine_py" <<'PY_CODEX_PURGE_ENGINE'
@@ -13814,18 +13814,30 @@ clean_dsh_chats() {
             --yes|-y|--force) auto_yes=1 ;;
             --keep-workspace-files) keep_ws_files=1 ;;
             --user)
-                target_user="${1:-}"
-                shift || true
+                if [ $# -lt 1 ] || [ -z "${1:-}" ]; then
+                    say_err "--user 后面需要一个用户名"
+                    dsh_clean_usage
+                    return 2
+                fi
+                target_user="$1"
+                shift
                 ;;
             --user=*)
                 target_user="${arg#--user=}"
+                [ -n "$target_user" ] || { say_err "--user 后面需要一个用户名"; dsh_clean_usage; return 2; }
                 ;;
             --home)
-                dsh_arg="${1:-}"
-                shift || true
+                if [ $# -lt 1 ] || [ -z "${1:-}" ]; then
+                    say_err "--home 后面需要一个目录路径"
+                    dsh_clean_usage
+                    return 2
+                fi
+                dsh_arg="$1"
+                shift
                 ;;
             --home=*)
                 dsh_arg="${arg#--home=}"
+                [ -n "$dsh_arg" ] || { say_err "--home 后面需要一个目录路径"; dsh_clean_usage; return 2; }
                 ;;
             -h|--help|help)
                 dsh_clean_usage
@@ -13899,12 +13911,16 @@ clean_dsh_chats() {
     else
         dsh_home="${home_dir}/.dsh"
     fi
+    if [ -z "$dsh_home" ] || [ "$dsh_home" = "/" ]; then
+        say_err "DSH 目录不合法：${dsh_home:-空}（拒绝把根目录当作 DSH_HOME 清理）"
+        return 1
+    fi
 
     ensure_python3 || return 1
     py_bin="$(command -v python3)"
 
     local engine_py=""
-    engine_py="$(mktemp /tmp/box_dsh_clean.XXXXXX.py)" || { say_err "创建临时脚本失败"; return 1; }
+    engine_py="$(mktemp "${TMPDIR:-/tmp}/box_dsh_clean.XXXXXX")" || { say_err "创建临时脚本失败"; return 1; }
     ERR_FILE="$engine_py"
 
     cat >"$engine_py" <<'PY_DSH_CLEAN_ENGINE'
@@ -14073,13 +14089,16 @@ def collect_plan(
     dsh_home: Path,
     os_name: str,
     keep_ws_files: bool,
+    target_uid: int = -1,
 ) -> dict:
     # Items: list of dicts {category, kind: "remove"|"clear_dir", path: Path, desc: str}
     items: List[dict] = []
     seen_paths = set()
 
     def add_item(category: str, kind: str, path: Path, desc: str) -> None:
-        key = (kind, str(path))
+        # 规范化路径后再去重：workspace.json 里带 .. / 多余斜杠的同一路径不会重复排期，
+        # 否则前一项已经把目录删掉，后一项会误报 not found。
+        key = (kind, os.path.normpath(os.path.abspath(str(path))))
         if key in seen_paths:
             return
         if kind == "remove":
@@ -14109,10 +14128,15 @@ def collect_plan(
     for spill_name in ("spill", "spills"):
         add_item("聊天会话与缓存", "remove", dsh_home / spill_name, f"长输出临时目录 ({spill_name})")
 
-    # Temp spill dirs owned by user in OS tmpdir
+    # Temp spill dirs owned by user in OS tmpdir（只清目标用户的，root 代清理时不误删其他用户）
     try:
         tmp_root = Path(tempfile.gettempdir())
         for hit in sorted(tmp_root.glob("dsh-spill*")):
+            try:
+                if target_uid >= 0 and hit.lstat().st_uid != target_uid:
+                    continue
+            except OSError:
+                continue
             add_item("聊天会话与缓存", "remove", hit, f"临时输出缓存 ({hit.name})")
     except OSError:
         pass
@@ -14165,11 +14189,15 @@ def collect_plan(
                 add_item("工作区配置与项目", "remove", child, f"DSH 工作区项目 ({child.name})")
         # Classify registered workspaces
         for wp in registered_ws_paths:
-            if is_within(wp, default_ws_root):
-                if wp != default_ws_dir and wp.exists():
-                    add_item("工作区配置与项目", "remove", wp, f"已注册 DSH 工作区 ({wp.name})")
-            else:
+            if not is_within(wp, default_ws_root):
                 external_workspaces.append(str(wp))
+                continue
+            # default_ws_root 本身、default-workspace 及其内部路径都已由上面的 clear_dir / 子项移除覆盖，
+            # 不再单独排期，避免默认工作区清空后又对已不存在的子路径报错。
+            if wp == default_ws_root or wp == default_ws_dir or is_within(wp, default_ws_dir):
+                continue
+            if wp.exists() or wp.is_symlink():
+                add_item("工作区配置与项目", "remove", wp, f"已注册 DSH 工作区 ({wp.name})")
     else:
         for wp in registered_ws_paths:
             if not is_within(wp, default_ws_root):
@@ -14254,7 +14282,16 @@ def main() -> int:
     pw = pwd.getpwnam(target_user)
     uid, gid = pw.pw_uid, pw.pw_gid
 
-    plan = collect_plan(home_dir, dsh_home, os_name, keep_ws_files)
+    try:
+        dsh_resolved = dsh_home.resolve()
+        home_resolved = home_dir.resolve()
+        if dsh_resolved == Path("/") or dsh_resolved == home_resolved:
+            print(f"DSH 目录不合法：{dsh_home}（拒绝清理根目录或整个用户家目录）", file=sys.stderr)
+            return 2
+    except OSError:
+        pass
+
+    plan = collect_plan(home_dir, dsh_home, os_name, keep_ws_files, uid)
     items = plan["items"]
     total_bytes = plan["total_bytes"]
     external_workspaces = plan["external_workspaces"]
@@ -14731,7 +14768,7 @@ ddy_download_snapshot() {
 # 确保托管的补丁器源码存在且为上游最新；网络失败时保留已有缓存可离线运行
 ddy_ensure_source() {
     local state_dir="$1" install_dir="$2" user="$3" target_home="$4" mode="${5:-auto}"
-    local local_ver="" saved_commit="" remote_ver="" remote_commit="" new_ver="" result_note="" state=""
+    local local_ver="" saved_commit="" remote_ver="" remote_commit="" new_ver="" result_note="" state="" effective_commit=""
     state="$state_dir/state"
     local_ver="$(ddy_source_version "$install_dir" 2>/dev/null || true)"
     saved_commit="$(ddy_state_get UPSTREAM_COMMIT "$state")"
@@ -14747,8 +14784,10 @@ ddy_ensure_source() {
     fi
     if [ "$mode" != "force" ] && ddy_source_valid "$install_dir" && [ "$local_ver" = "$remote_ver" ] \
         && { [ -z "$remote_commit" ] || [ "$saved_commit" = "$remote_commit" ]; }; then
-        say_ok "${DDY_INFINITE_DISPLAY} 补丁器已是最新版本 ${local_ver}${remote_commit:+（${remote_commit:0:8}）}"
-        ddy_write_state "$state_dir" "$local_ver" "$remote_ver" "$remote_commit" "keep" \
+        # 提交 SHA 偶尔取不到时保留已记录的提交，不能把状态里的 UPSTREAM_COMMIT 清空
+        effective_commit="${remote_commit:-$saved_commit}"
+        say_ok "${DDY_INFINITE_DISPLAY} 补丁器已是最新版本 ${local_ver}${effective_commit:+（${effective_commit:0:8}）}"
+        ddy_write_state "$state_dir" "$local_ver" "$remote_ver" "$effective_commit" "keep" \
             "$(ddy_state_get REPORT_PATH "$state")" "$target_home" || true
         return 0
     fi
@@ -15407,18 +15446,36 @@ def main():
                     active = True
         print("on" if active else "off")
         return 0
-    changed = 0
+    originals = {}
     final_files = {}
     for path in files:
         with open(path, "rb") as fh:
             data = fh.read()
+        originals[path] = data
         clean = strip_badge(data)
-        new = clean + BADGE if action == "apply" else clean
-        if new != data:
-            write_atomic(path, new)
-            changed += 1
-        final_files[path] = new
-    asar_changed, info_changed = update_asar_metadata(assets_dir, final_files)
+        final_files[path] = clean + BADGE if action == "apply" else clean
+    changed = 0
+    try:
+        for path in files:
+            if final_files[path] != originals[path]:
+                write_atomic(path, final_files[path])
+                changed += 1
+        asar_changed, info_changed = update_asar_metadata(assets_dir, final_files)
+    except Exception:
+        # 写入/头部校验任一步失败都回滚到操作前，避免 runtime 已改而 ASAR 头部未同步的半注入状态。
+        for path in files:
+            try:
+                with open(path, "rb") as fh:
+                    current = fh.read()
+                if current != originals[path]:
+                    write_atomic(path, originals[path])
+            except OSError:
+                pass
+        try:
+            update_asar_metadata(assets_dir, originals)
+        except Exception:
+            pass
+        raise
     print("badge %s: %d file(s) updated, %d runtime(s) checked, asar_header=%s, info_plist=%s" % (action, changed, len(files), "updated" if asar_changed else "ok", "updated" if info_changed else "ok"))
     return 0
 
@@ -15533,13 +15590,20 @@ ddy_watch_plist_path() {
 }
 
 ddy_watch_pid() {
-    local state_dir="$1" pidfile="$1/watch.pid" pid=""
+    local state_dir="$1" pidfile="$1/watch.pid" pid="" cmd=""
     [ -f "$pidfile" ] || return 1
     pid="$(tr -dc '0-9' < "$pidfile" 2>/dev/null | head -c 10)"
     case "$pid" in ''|*[!0-9]*) return 1 ;; esac
     kill -0 "$pid" 2>/dev/null || return 1
+    # 加 -ww 输出完整命令行：较长家目录下不加宽会被截断，导致误判守护没在跑、重复启动多个守护。
     if command -v ps >/dev/null 2>&1; then
-        ps -p "$pid" -o command= 2>/dev/null | grep -F "$state_dir/watch-loop.sh" >/dev/null 2>&1 || return 1
+        cmd="$(ps -ww -p "$pid" -o command= 2>/dev/null || true)"
+    fi
+    if [ -z "$cmd" ] && [ -r "/proc/$pid/cmdline" ]; then
+        cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+    fi
+    if [ -n "$cmd" ]; then
+        printf '%s\n' "$cmd" | grep -F "$state_dir/watch-loop.sh" >/dev/null 2>&1 || return 1
     fi
     printf '%s\n' "$pid"
 }
@@ -15579,6 +15643,10 @@ ddy_watch_install() {
         kill "$oldpid" 2>/dev/null || true
         i=0
         while kill -0 "$oldpid" 2>/dev/null && [ "$i" -lt 15 ]; do sleep 0.1; i=$((i + 1)); done
+        if kill -0 "$oldpid" 2>/dev/null; then
+            kill -9 "$oldpid" 2>/dev/null || true
+            sleep 0.1
+        fi
     fi
     rm -f "$pidfile" "$state_dir/watch-runner.sh"
     cat > "$runner" <<'DDY_WATCH_LOOP'
@@ -15685,6 +15753,7 @@ ddy_watch_tick() {
     fi
     case "$auto" in paused|disabled) return 0 ;; esac
     ddy_source_valid "$install_dir" || return 0
+    [ -n "$(ddy_workbuddy_app_path "$home" 2>/dev/null || true)" ] || return 0
     remote_commit="$(ddy_fetch_remote_commit 8 || true)"
     [ -n "$remote_commit" ] || return 0
     saved_commit="$(ddy_state_get UPSTREAM_COMMIT "$state")"
@@ -15983,7 +16052,7 @@ ddy_show_logs() {
 }
 
 ddy_action_uninstall() {
-    local user="$1" home="$2" state_dir="$3" install_dir="$4" rc=0
+    local user="$1" home="$2" state_dir="$3" install_dir="$4" rc=0 app="" restored=0
     if [ "${DDY_INFINITE_ASSUME_YES:-0}" != "1" ]; then
         if [ ! -t 0 ]; then
             say_err "卸载会先恢复 WorkBuddy 官方原版，再移除补丁器缓存；非交互环境请设置 DDY_INFINITE_ASSUME_YES=1。"
@@ -15994,14 +16063,26 @@ ddy_action_uninstall() {
             return 0
         fi
     fi
-    ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" restore "auto"
-    rc=$?
-    if [ "$rc" -ne 0 ]; then
-        say_err "自动还原未成功，已保留补丁器缓存，未执行卸载。"
-        return "$rc"
+    app="$(ddy_workbuddy_app_path "$home" 2>/dev/null || true)"
+    if [ -n "$app" ] && [ -d "$app" ]; then
+        ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" restore "auto"
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            say_err "自动还原未成功，已保留补丁器缓存，未执行卸载。"
+            return "$rc"
+        fi
+        restored=1
+    else
+        say_info "未检测到 WorkBuddy 客户端：无需还原官方原版，直接清理后台守护与补丁器缓存。"
+        ddy_watch_remove "$user" "$home" "$state_dir" || true
+        ddy_watch_purge_legacy "$home" || true
     fi
     rm -rf "$install_dir" "$state_dir"
-    say_ok "${DDY_INFINITE_DISPLAY} 已卸载（WorkBuddy 官方原版已恢复，最终用户聊天数据未删除）。"
+    if [ "$restored" -eq 1 ]; then
+        say_ok "${DDY_INFINITE_DISPLAY} 已卸载（WorkBuddy 官方原版已恢复，最终用户聊天数据未删除）。"
+    else
+        say_ok "${DDY_INFINITE_DISPLAY} 已卸载（未检测到客户端本体，后台守护与补丁器缓存已清理，最终用户聊天数据未删除）。"
+    fi
     return 0
 }
 
@@ -16057,12 +16138,12 @@ ddy_menu_loop() {
         read -rp "请选择 [0-8]: " c || return 0
         c="$(printf '%s' "$c" | tr -d '[:space:]')"
         case "$c" in
-            1) ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" run auto || true; pause || return 0 ;;
-            2) ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" dry-run auto || true; pause || return 0 ;;
+            1) if ddy_preflight_workbuddy "$home"; then ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" run auto || true; fi; pause || return 0 ;;
+            2) if ddy_preflight_workbuddy "$home"; then ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" dry-run auto || true; fi; pause || return 0 ;;
             3) ddy_action_update_only "$user" "$home" "$state_dir" "$install_dir" auto || true; pause || return 0 ;;
-            4) ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" verify auto || true; pause || return 0 ;;
+            4) if ddy_preflight_workbuddy "$home"; then ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" verify auto || true; fi; pause || return 0 ;;
             5) ddy_show_status "$user" "$home" "$state_dir" "$install_dir" || true; pause || return 0 ;;
-            6) ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" restore auto || true; pause || return 0 ;;
+            6) if ddy_preflight_workbuddy "$home"; then ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" restore auto || true; fi; pause || return 0 ;;
             7) ddy_show_logs "$state_dir" || true; pause || return 0 ;;
             8) ddy_action_uninstall "$user" "$home" "$state_dir" "$install_dir" || true; pause || return 0 ;;
             0|q|Q) return 0 ;;
@@ -16137,7 +16218,6 @@ manage_ddy_infinite_n() {
             ddy_show_logs "$state_dir"
             ;;
         uninstall)
-            ddy_preflight_workbuddy "$home" || return 1
             ddy_action_uninstall "$user" "$home" "$state_dir" "$install_dir"
             ;;
         menu)
@@ -17094,7 +17174,7 @@ purge_workbuddy_all() {
         say_err "需要 Python 3.8+ 才能运行 WorkBuddy 维护引擎，请先安装 python3。"
         return 1
     fi
-    engine_py="$(mktemp "${TMPDIR:-/tmp}/box_wb_maint.XXXXXX.py")" || { say_err "创建临时引擎失败"; return 1; }
+    engine_py="$(mktemp "${TMPDIR:-/tmp}/box_wb_maint.XXXXXX")" || { say_err "创建临时引擎失败"; return 1; }
     ERR_FILE="$engine_py"
     if ! wbx_make_engine > "$engine_py"; then
         rm -f "$engine_py"; ERR_FILE=""
@@ -17194,7 +17274,7 @@ clean_workbuddy_history() {
         say_err "需要 Python 3.8+ 才能运行 WorkBuddy 历史清理引擎，请先安装 python3。"
         return 1
     fi
-    engine_py="$(mktemp "${TMPDIR:-/tmp}/box_wb_maint.XXXXXX.py")" || { say_err "创建临时引擎失败"; return 1; }
+    engine_py="$(mktemp "${TMPDIR:-/tmp}/box_wb_maint.XXXXXX")" || { say_err "创建临时引擎失败"; return 1; }
     ERR_FILE="$engine_py"
     if ! wbx_make_engine > "$engine_py"; then
         rm -f "$engine_py"; ERR_FILE=""
