@@ -15101,50 +15101,28 @@ BADGE = r'''/*__DDY_INFINITE_N_BADGE_START__*/
   var LABEL = "ddy无限N 已开启";
   var timer = null;
 
-  function findAnchor() {
-    try {
-      var labels = document.querySelectorAll(".conversation-section-label-text");
-      for (var i = 0; i < labels.length; i++) {
-        var tx = (labels[i].textContent || "").trim();
-        if (tx === "最近" || tx === "Recent") {
-          var lr = labels[i].getBoundingClientRect();
-          if (lr.width > 0 && lr.height > 0 && lr.left >= 0 && lr.left < 320 && lr.top > 80) {
-            return { kind: "label", rect: lr };
-          }
-        }
-      }
-      // 空历史时可能还没有“最近”标题：仍以侧栏会话滚动区为锚点，占它上方的保留空位。
-      var content = document.querySelector(".conversation-list-content");
-      if (content) {
-        var cr = content.getBoundingClientRect();
-        if (cr.width >= 180 && cr.height > 120 && cr.left >= 0 && cr.left < 320 && cr.top > 80) {
-          return { kind: "content", rect: cr };
-        }
-      }
-    } catch (e) {}
-    return null;
-  }
-
   function createBadge() {
     var el = document.createElement("div");
     el.id = ID;
     el.setAttribute("data-ddy-infinite-n", "on");
     el.setAttribute("role", "status");
     el.setAttribute("aria-label", LABEL);
-    el.textContent = LABEL;
     var s = el.style;
     s.setProperty("all", "initial", "important");
-    s.setProperty("position", "fixed", "important");
-    s.setProperty("left", "20px", "important");
-    s.setProperty("top", "286px", "important");
-    s.setProperty("right", "auto", "important");
-    s.setProperty("bottom", "auto", "important");
-    s.setProperty("z-index", "2147483000", "important");
-    s.setProperty("display", "none", "important");
+    // 作为 .conversation-list-tabs 的真实 flex 子项参与排版：插入在“发现”下方，占自己的行高，
+    // 不再 fixed 覆盖 UI；其他弹层/引导/壁纸不会从半透明背景后面透出来。
+    s.setProperty("display", "inline-flex", "important");
+    s.setProperty("flex", "0 0 auto", "important");
+    s.setProperty("order", "100", "important");
+    s.setProperty("align-self", "flex-start", "important");
     s.setProperty("align-items", "center", "important");
     s.setProperty("gap", "5px", "important");
+    s.setProperty("width", "fit-content", "important");
+    s.setProperty("height", "auto", "important");
+    s.setProperty("min-width", "0", "important");
+    s.setProperty("max-width", "calc(100% - 8px)", "important");
+    s.setProperty("margin", "0 0 0 8px", "important");
     s.setProperty("padding", "3px 10px", "important");
-    s.setProperty("margin", "0", "important");
     s.setProperty("border-radius", "6px", "important");
     s.setProperty("background", "rgba(34, 197, 94, 0.1)", "important");
     s.setProperty("color", "inherit", "important");
@@ -15154,7 +15132,7 @@ BADGE = r'''/*__DDY_INFINITE_N_BADGE_START__*/
     s.setProperty("font-size", "11px", "important");
     s.setProperty("font-weight", "500", "important");
     s.setProperty("font-style", "normal", "important");
-    s.setProperty("line-height", "1.4", "important");
+    s.setProperty("line-height", "16px", "important");
     s.setProperty("letter-spacing", "normal", "important");
     s.setProperty("text-align", "left", "important");
     s.setProperty("text-transform", "none", "important");
@@ -15167,15 +15145,13 @@ BADGE = r'''/*__DDY_INFINITE_N_BADGE_START__*/
     s.setProperty("cursor", "default", "important");
     s.setProperty("opacity", "1", "important");
     s.setProperty("box-sizing", "border-box", "important");
-    s.setProperty("width", "auto", "important");
-    s.setProperty("height", "auto", "important");
-    s.setProperty("min-width", "0", "important");
-    s.setProperty("max-width", "none", "important");
+    s.setProperty("position", "static", "important");
     s.setProperty("transform", "none", "important");
     s.setProperty("overflow", "visible", "important");
     s.setProperty("white-space", "nowrap", "important");
     s.setProperty("filter", "none", "important");
     s.setProperty("visibility", "visible", "important");
+    s.setProperty("z-index", "auto", "important");
     var dot = document.createElement("span");
     dot.setAttribute("aria-hidden", "true");
     var ds = dot.style;
@@ -15186,79 +15162,58 @@ BADGE = r'''/*__DDY_INFINITE_N_BADGE_START__*/
     ds.setProperty("border-radius", "50%", "important");
     ds.setProperty("background", "#22c55e", "important");
     ds.setProperty("flex", "none", "important");
-    el.insertBefore(dot, el.firstChild);
+    var text = document.createElement("span");
+    text.textContent = LABEL;
+    var ts = text.style;
+    ts.setProperty("all", "initial", "important");
+    ts.setProperty("display", "inline-block", "important");
+    ts.setProperty("color", "inherit", "important");
+    ts.setProperty("font", "inherit", "important");
+    ts.setProperty("line-height", "16px", "important");
+    ts.setProperty("white-space", "nowrap", "important");
+    el.appendChild(dot);
+    el.appendChild(text);
     return el;
   }
 
-  function place(el) {
-    var anchor = findAnchor();
-    if (!anchor) {
-      el.style.setProperty("display", "none", "important");
-      el.setAttribute("data-ddy-placed", "0");
-      return;
-    }
-    var r = anchor.rect;
-    var top;
-    var left;
-    if (anchor.kind === "label") {
-      top = Math.round(r.top - 31);   // 紧贴“最近”标题上方的留白区
-      left = Math.round(r.left - 4);  // 与导航图标/文字左对齐（标注的 x≈20）
-    } else {
-      top = Math.round(r.top - 26);   // 空历史：会话区上沿再往上 26px，同样是标注空位
-      left = Math.round(r.left + 20);
-    }
-    var maxLeft = Math.max(8, window.innerWidth - 180);
-    left = Math.max(8, Math.min(left, maxLeft));
-    el.style.setProperty("left", left + "px", "important");
-    el.style.setProperty("top", top + "px", "important");
-    el.style.setProperty("right", "auto", "important");
-    el.style.setProperty("display", "inline-flex", "important");
-    el.setAttribute("data-ddy-placed", "1");
-  }
-
-  function refresh() {
+  function ensure() {
     timer = null;
     try {
       if (!document.body) return;
+      var host = document.querySelector(".conversation-list-tabs");
       var el = document.getElementById(ID);
-      if (!el) {
-        el = createBadge();
-        document.body.appendChild(el);
+      if (!host) {
+        if (el && el.parentNode) el.parentNode.removeChild(el);
+        return;
       }
-      place(el);
+      if (!el) el = createBadge();
+      // 只挂在 React 管理的 tabs 末尾；重复调用若已在正确位置就完全不写 DOM，避免观察器自激。
+      if (el.parentNode !== host || host.lastElementChild !== el) host.appendChild(el);
     } catch (e) {}
   }
 
   function schedule() {
     if (timer) return;
-    timer = window.setTimeout(refresh, 120);
+    timer = window.setTimeout(ensure, 120);
   }
 
-  refresh();
+  function healthy() {
+    var el = document.getElementById(ID);
+    var host = document.querySelector(".conversation-list-tabs");
+    return !!(el && host && el.parentNode === host && host.lastElementChild === el);
+  }
+
+  ensure();
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", schedule);
   window.addEventListener("load", schedule);
-  window.addEventListener("resize", schedule);
-  // React 路由/侧栏重绘后自动重新对齐；若节点被移除也会重新挂载。
   try {
     new MutationObserver(function () {
-      var el = document.getElementById(ID);
-      if (!el || el.getAttribute("data-ddy-placed") !== "1") schedule();
-      else if (!findAnchor()) schedule();
+      if (!healthy()) schedule();
     }).observe(document.documentElement, { childList: true, subtree: true });
   } catch (e) {}
+  // React 切换页面/重建侧栏后兜底校正（只读判断，正常情况不写 DOM）。
   window.setInterval(function () {
-    var el = document.getElementById(ID);
-    if (!el) { schedule(); return; }
-    var anchor = findAnchor();
-    if (!anchor) {
-      if (el.getAttribute("data-ddy-placed") === "1") el.style.setProperty("display", "none", "important");
-      el.setAttribute("data-ddy-placed", "0");
-    } else {
-      var rr = anchor.rect;
-      var wantTop = Math.round(rr.top - (anchor.kind === "label" ? 31 : 26));
-      var wantLeft = Math.round(rr.left - (anchor.kind === "label" ? 4 : -20));
-      if (el.getAttribute("data-ddy-placed") !== "1" || el.style.top !== wantTop + "px" || el.style.left !== wantLeft + "px") place(el);
-    }
+    if (!healthy()) schedule();
   }, 1000);
 })();
 /*__DDY_INFINITE_N_BADGE_END__*/'''.encode("utf-8")
@@ -15455,7 +15410,7 @@ ddy_badge_status_text() {
     if [ -z "$app" ]; then
         printf '%s\n' "未检测到 WorkBuddy 客户端"
     elif ddy_badge_active "$home"; then
-        printf '%s\n' "已显示（WorkBuddy 左侧栏「最近」上方的标注位置常驻「ddy无限N 已开启」）"
+        printf '%s\n' "已显示（WorkBuddy 左侧栏「发现」下方常驻「ddy无限N 已开启」）"
     elif [ -z "$(ddy_badge_assets_dir "$app" 2>/dev/null || true)" ]; then
         printf '%s\n' "当前客户端未找到可注入的 renderer 资源"
     else
@@ -15879,9 +15834,9 @@ ddy_action_autorun() {
         ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "deployed" "$report" "$home" "$applied_rev" "$auto_state" || true
         say_ok "${DDY_INFINITE_DISPLAY} 部署完成：补丁已写入并校验通过。"
         if ddy_badge_active "$home"; then
-            say_ok "界面标识已显示：WorkBuddy 左侧栏「最近」上方已常驻「ddy无限N 已开启」。"
+            say_ok "界面标识已显示：WorkBuddy 左侧栏「发现」与「最近」之间以原生状态条显示「ddy无限N 已开启」。"
         elif [ "$badge_applied" -eq 1 ]; then
-            say_warn "界面标识已写入但回读检测异常；请重启 WorkBuddy 后查看左侧栏「最近」上方。"
+            say_warn "界面标识已写入但回读检测异常；请重启 WorkBuddy 后查看左侧栏「发现」下方。"
         fi
         if [ "${DDY_INFINITE_WATCH_TICK:-0}" = "1" ]; then
             :

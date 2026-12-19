@@ -70,9 +70,9 @@ check "徽标助手已写入状态目录" "[ -s '$BADGE_HELPER_STATE/ddy-badge.p
 check "未注入时 status=off" "[ \"\$(python3 '$BADGE_HELPER_STATE/ddy-badge.py' status '$BADGE_ASSETS')\" = off ]"
 python3 "$BADGE_HELPER_STATE/ddy-badge.py" apply "$BADGE_ASSETS" > /dev/null
 check "注入后状态目录外 runtime 含开始/结束哨兵与中文标识" "grep -q '__DDY_INFINITE_N_BADGE_START__' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q '__DDY_INFINITE_N_BADGE_END__' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'ddy无限N 已开启' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
-check "徽标用固定定位且不拦截鼠标点击" "grep -q 'setProperty(\"position\", \"fixed\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"pointer-events\", \"none\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
+check "徽标不拦截鼠标点击" "grep -q 'setProperty(\"pointer-events\", \"none\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
 check "徽标模仿 dp∞N：浅绿半透明底/绿边/6px圆角/11px字/绿色6px圆点" "grep -q 'rgba(34, 197, 94, 0.1)' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'rgba(34, 197, 94, 0.4)' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"border-radius\", \"6px\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"font-size\", \"11px\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"width\", \"6px\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q '#22c55e' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
-check "徽标定位锚定左侧栏最近标题/conversation-list-content" "grep -q 'conversation-section-label-text' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'conversation-list-content' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'r.top - 31' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
+check "徽标作为 conversation-list-tabs 的原生 flex 子项插在发现下方、参与排版不覆盖 UI" "grep -q 'conversation-list-tabs' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"order\", \"100\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"position\", \"static\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'host.appendChild(el)' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && ! grep -q 'setProperty(\"position\", \"fixed\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
 python3 - "$BADGE_ASSETS" "$WORK/badge-original.js" <<'PYASARCHECK'
 import hashlib, json, os, plistlib, struct, sys
 assets, orig = sys.argv[1:]
@@ -230,7 +230,7 @@ check "JSON 校验报告落盘" "[ -s '$HOME/.local/state/fuwuqi/ddy-infinite-n/
 check "运行日志落盘" "[ -s '$HOME/.local/state/fuwuqi/ddy-infinite-n/run.log' ]"
 check "成功输出下一步提示" "grep -q '新建会话' '$WORK/first.out'"
 check "首次注入 WorkBuddy 界面徽标一次" "[ '$BADGE_APPLY_CALLS' -eq 1 ] && [ '$BADGE_ACTIVE' -eq 1 ]"
-check "成功输出界面标识已显示" "grep -q '界面标识已显示：WorkBuddy 左侧栏「最近」上方已常驻' '$WORK/first.out'"
+check "成功输出界面标识已显示" "grep -q '界面标识已显示：WorkBuddy 左侧栏「发现」与「最近」之间以原生状态条显示' '$WORK/first.out'"
 check "状态记录已部署版本 DEPLOYED_REV" "grep -q '^DEPLOYED_REV=$REMOTE_COMMIT$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
 check "状态记录 AUTO_UPDATE=active" "grep -q '^AUTO_UPDATE=active$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
 check "成功部署后安装后台自动更新守护一次" "[ '$WATCH_INSTALL_CALLS' -eq 1 ]"
