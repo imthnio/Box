@@ -35,11 +35,66 @@ check "版本解析回退 runtime.py" "[ \"\$(ddy_source_version '$WORK/ver')\" 
 check "当前非 root 用户解析为自身" "[ \"\$(ddy_target_user)\" = \"\$(id -un)\" ]"
 check "HOME 被尊重为当前用户家目录" "[ \"\$(ddy_target_home \"\$(id -un)\")\" = '$HOME' ]"
 
-# 隔离预检、进程、重启；真实补丁器源码检查由下方假下载器提供
+echo "== 界面徽标注入助手（隔离夹具） =="
+BADGE_HELPER_STATE="$WORK/badge-helper-state"
+BADGE_ASSETS="$WORK/renderer-assets"
+mkdir -p "$BADGE_ASSETS"
+printf '%s' 'var ddyFixture=1;' > "$BADGE_ASSETS/rolldown-runtime-TEST.js"
+cp "$BADGE_ASSETS/rolldown-runtime-TEST.js" "$WORK/badge-original.js"
+printf '%s' 'leave me alone' > "$BADGE_ASSETS/other-file.js"
+cp "$BADGE_ASSETS/other-file.js" "$WORK/other-original.js"
+ddy_prepare_badge_helper "$BADGE_HELPER_STATE"
+check "徽标助手已写入状态目录" "[ -s '$BADGE_HELPER_STATE/ddy-badge.py' ]"
+check "未注入时 status=off" "[ \"\$(python3 '$BADGE_HELPER_STATE/ddy-badge.py' status '$BADGE_ASSETS')\" = off ]"
+python3 "$BADGE_HELPER_STATE/ddy-badge.py" apply "$BADGE_ASSETS" > /dev/null
+check "注入后状态目录外 runtime 含开始/结束哨兵与中文标识" "grep -q '__DDY_INFINITE_N_BADGE_START__' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q '__DDY_INFINITE_N_BADGE_END__' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'ddy无限N 已开启' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
+check "徽标用固定定位且不拦截鼠标点击" "grep -q 'setProperty(\"position\", \"fixed\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js' && grep -q 'setProperty(\"pointer-events\", \"none\", \"important\")' '$BADGE_ASSETS/rolldown-runtime-TEST.js'"
+check "注入后 status=on" "[ \"\$(python3 '$BADGE_HELPER_STATE/ddy-badge.py' status '$BADGE_ASSETS')\" = on ]"
+check "同目录其他资源未被改动" "cmp -s '$BADGE_ASSETS/other-file.js' '$WORK/other-original.js'"
+BADGE_SIZE_ONE="$(wc -c < "$BADGE_ASSETS/rolldown-runtime-TEST.js" | tr -d ' ')"
+python3 "$BADGE_HELPER_STATE/ddy-badge.py" apply "$BADGE_ASSETS" > /dev/null
+BADGE_SIZE_TWO="$(wc -c < "$BADGE_ASSETS/rolldown-runtime-TEST.js" | tr -d ' ')"
+check "重复注入幂等：字节数与哨兵数量不变" "[ '$BADGE_SIZE_ONE' -eq '$BADGE_SIZE_TWO' ] && [ \"\$(grep -o '__DDY_INFINITE_N_BADGE_START__' '$BADGE_ASSETS/rolldown-runtime-TEST.js' | wc -l | tr -d ' ')\" = 1 ]"
+python3 "$BADGE_HELPER_STATE/ddy-badge.py" remove "$BADGE_ASSETS" > /dev/null
+check "移除后逐字节还原原 runtime" "cmp -s '$BADGE_ASSETS/rolldown-runtime-TEST.js' '$WORK/badge-original.js'"
+check "移除后 status=off" "[ \"\$(python3 '$BADGE_HELPER_STATE/ddy-badge.py' status '$BADGE_ASSETS')\" = off ]"
+python3 "$BADGE_HELPER_STATE/ddy-badge.py" remove "$BADGE_ASSETS" > /dev/null
+check "重复移除不破坏原文件" "cmp -s '$BADGE_ASSETS/rolldown-runtime-TEST.js' '$WORK/badge-original.js'"
+check "非 runtime 目录/缺失目录明确失败" "! python3 '$BADGE_HELPER_STATE/ddy-badge.py' apply '$WORK/no-such-assets' >/dev/null 2>&1"
+
+# 隔离预检、进程、重启、徽标、重签名与后台守护；真实补丁器源码检查由下方假下载器提供
 ddy_preflight_workbuddy() { return 0; }
 RUNNING=0
 CLOSE_CALLS=0
 LAUNCH_CALLS=0
+RESIGN_CALLS=0
+BADGE_ACTIVE=0
+BADGE_APPLY_CALLS=0
+BADGE_REMOVE_CALLS=0
+WATCH_INSTALL_CALLS=0
+WATCH_REMOVE_CALLS=0
+ddy_workbuddy_app_path() { printf '%s\n' "$WORK/FakeWorkBuddy.app"; }
+ddy_prepare_badge_helper() { return 0; }
+ddy_badge_active() { [ "$BADGE_ACTIVE" -eq 1 ]; }
+ddy_badge_status_text() {
+    if [ "$BADGE_ACTIVE" -eq 1 ]; then printf '%s\n' '已显示（WorkBuddy 界面右上角常驻「ddy无限N 已开启」）'; else printf '%s\n' '未显示（尚未部署或已还原）'; fi
+}
+ddy_badge_apply() {
+    BADGE_APPLY_CALLS=$((BADGE_APPLY_CALLS + 1))
+    if [ "${BADGE_APPLY_FAIL:-0}" = "1" ]; then return 1; fi
+    BADGE_ACTIVE=1
+    return 0
+}
+ddy_badge_remove() {
+    BADGE_REMOVE_CALLS=$((BADGE_REMOVE_CALLS + 1))
+    if [ "${BADGE_REMOVE_FAIL:-0}" = "1" ]; then return 1; fi
+    BADGE_ACTIVE=0
+    return 0
+}
+ddy_resign_macos() { RESIGN_CALLS=$((RESIGN_CALLS + 1)); return 0; }
+ddy_watch_install() { WATCH_INSTALL_CALLS=$((WATCH_INSTALL_CALLS + 1)); return 0; }
+ddy_watch_remove() { WATCH_REMOVE_CALLS=$((WATCH_REMOVE_CALLS + 1)); return 0; }
+ddy_watch_status_text() { printf '%s\n' '已开启（测试桩）'; }
 ddy_workbuddy_running() { [ "$RUNNING" -eq 1 ]; }
 ddy_close_workbuddy() { CLOSE_CALLS=$((CLOSE_CALLS + 1)); RUNNING=0; return 0; }
 ddy_launch_workbuddy() {
@@ -135,6 +190,11 @@ check "状态记录上游提交" "grep -q '^UPSTREAM_COMMIT=$REMOTE_COMMIT$' '$H
 check "JSON 校验报告落盘" "[ -s '$HOME/.local/state/fuwuqi/ddy-infinite-n/report.json' ]"
 check "运行日志落盘" "[ -s '$HOME/.local/state/fuwuqi/ddy-infinite-n/run.log' ]"
 check "成功输出下一步提示" "grep -q '新建会话' '$WORK/first.out'"
+check "首次注入 WorkBuddy 界面徽标一次" "[ '$BADGE_APPLY_CALLS' -eq 1 ] && [ '$BADGE_ACTIVE' -eq 1 ]"
+check "成功输出界面标识已显示" "grep -q '界面标识已显示：WorkBuddy 窗口右上角常驻' '$WORK/first.out'"
+check "状态记录已部署版本 DEPLOYED_REV" "grep -q '^DEPLOYED_REV=$REMOTE_COMMIT$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
+check "状态记录 AUTO_UPDATE=active" "grep -q '^AUTO_UPDATE=active$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
+check "成功部署后安装后台自动更新守护一次" "[ '$WATCH_INSTALL_CALLS' -eq 1 ]"
 
 echo "== 再次选择：版本/提交未变不重复下载，但仍执行注入 =="
 manage_ddy_infinite_n > "$WORK/second.out" 2>&1
@@ -156,11 +216,16 @@ check "提示同版本有新提交" "grep -q '上游同版本有新提交' '$WOR
 echo "== 只读预演：不关闭、不重启；报告完整即流程成功 =="
 CLOSE_BEFORE=$CLOSE_CALLS
 LAUNCH_BEFORE=$LAUNCH_CALLS
+BADGE_APPLY_BEFORE=$BADGE_APPLY_CALLS
+BADGE_REMOVE_BEFORE=$BADGE_REMOVE_CALLS
+WATCH_INSTALL_BEFORE=$WATCH_INSTALL_CALLS
+WATCH_REMOVE_BEFORE=$WATCH_REMOVE_CALLS
 manage_ddy_infinite_n --dry-run > "$WORK/dry.out" 2>&1
 DRY_RC=$?
 check "预演返回成功（上游因不落盘返回 1 也能正确识别）" "[ '$DRY_RC' -eq 0 ]"
 check "预演未关闭客户端" "[ '$CLOSE_CALLS' -eq '$CLOSE_BEFORE' ]"
 check "预演未自动重启" "[ '$LAUNCH_CALLS' -eq '$LAUNCH_BEFORE' ]"
+check "预演不改界面徽标、不装/卸后台守护" "[ '$BADGE_APPLY_CALLS' -eq '$BADGE_APPLY_BEFORE' ] && [ '$BADGE_REMOVE_CALLS' -eq '$BADGE_REMOVE_BEFORE' ] && [ '$WATCH_INSTALL_CALLS' -eq '$WATCH_INSTALL_BEFORE' ] && [ '$WATCH_REMOVE_CALLS' -eq '$WATCH_REMOVE_BEFORE' ] && [ '$BADGE_ACTIVE' -eq 1 ]"
 check "预演调用带 --dry-run 且无 --require-closed" "tail -n 1 '$DdyArgsLog' | grep -q -- '--auto --dry-run --verbose' && ! tail -n 1 '$DdyArgsLog' | grep -q -- '--require-closed'"
 check "预演状态为 dry-run" "grep -q '^LAST_RESULT=dry-run$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
 check "预演输出摘要说明待处理轨道" "grep -q '待处理轨道：R1, R2' '$WORK/dry.out'"
@@ -168,6 +233,9 @@ check "预演日志已生成" "[ -s '$HOME/.local/state/fuwuqi/ddy-infinite-n/dr
 
 echo "== 失败路径：返回非零、记录 failed；--no-restart 时不自动启动 =="
 RUNNING=1
+BADGE_APPLY_BEFORE=$BADGE_APPLY_CALLS
+BADGE_REMOVE_BEFORE=$BADGE_REMOVE_CALLS
+RESIGN_BEFORE=$RESIGN_CALLS
 export DdyFakeFail=1
 manage_ddy_infinite_n --no-restart > "$WORK/fail.out" 2>&1
 FAIL_RC=$?
@@ -176,6 +244,8 @@ check "注入失败返回非零" "[ '$FAIL_RC' -ne 0 ]"
 check "状态写入 failed" "grep -q '^LAST_RESULT=failed$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
 check "--no-restart 即使失败也不自动重启" "[ '$RUNNING' -eq 0 ] && [ '$LAUNCH_CALLS' -eq '$LAUNCH_BEFORE' ]"
 check "失败输出给出日志与还原提示" "grep -q 'fuwuqi ddy --restore' '$WORK/fail.out'"
+check "失败时撤销本次界面徽标并重新封章" "[ '$BADGE_APPLY_CALLS' -eq $((BADGE_APPLY_BEFORE + 1)) ] && [ '$BADGE_REMOVE_CALLS' -eq $((BADGE_REMOVE_BEFORE + 1)) ] && [ '$RESIGN_CALLS' -eq $((RESIGN_BEFORE + 1)) ] && [ '$BADGE_ACTIVE' -eq 0 ]"
+check "失败不会覆盖上次成功的 DEPLOYED_REV" "grep -q '^DEPLOYED_REV=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
 
 echo "== 失败路径（默认自动重启）：原来开着的客户端会被重新拉起 =="
 unset DDY_INFINITE_NO_RESTART 2>/dev/null || true
@@ -217,19 +287,35 @@ echo "== 恢复官方原版：自动关闭 → 上游 --restore → 自动重启
 RUNNING=1
 BEFORE_CLOSE=$CLOSE_CALLS
 BEFORE_LAUNCH=$LAUNCH_CALLS
+BEFORE_BADGE_REMOVE=$BADGE_REMOVE_CALLS
+BEFORE_WATCH_REMOVE=$WATCH_REMOVE_CALLS
 manage_ddy_infinite_n --restore > "$WORK/restore.out" 2>&1
 RES_RC=$?
 check "restore 成功" "[ '$RES_RC' -eq 0 ]"
 check "restore 调用只带 --restore --verbose" "tail -n 1 '$DdyArgsLog' | grep -q -- '--restore --verbose' && ! tail -n 1 '$DdyArgsLog' | grep -q -- '--auto'"
 check "restore 自动关闭并重启" "[ '$CLOSE_CALLS' -eq $((BEFORE_CLOSE + 1)) ] && [ '$LAUNCH_CALLS' -eq $((BEFORE_LAUNCH + 1)) ]"
 check "restore 状态为 restored 且清空旧报告路径" "grep -q '^LAST_RESULT=restored$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state' && grep -q '^REPORT_PATH=$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
+check "restore 移除界面标识并恢复原字节" "[ '$BADGE_REMOVE_CALLS' -eq $((BEFORE_BADGE_REMOVE + 1)) ] && [ '$BADGE_ACTIVE' -eq 0 ]"
+check "restore 暂停自动更新并移除后台守护" "grep -q '^AUTO_UPDATE=paused$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state' && grep -q '^DEPLOYED_REV=$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state' && [ '$WATCH_REMOVE_CALLS' -eq $((BEFORE_WATCH_REMOVE + 1)) ]"
+check "restore 输出已移除界面标识与暂停自动更新" "grep -q '移除「ddy无限N 已开启」界面标识' '$WORK/restore.out' && grep -q '后台自动更新已暂停' '$WORK/restore.out'"
+
+echo "== 先恢复后巡检：暂停期间上游再更新也不自动重装 =="
+REMOTE_COMMIT="ffffffffffffffffffffffffffffffffffffffff"
+BEFORE_DL=$DOWNLOAD_CALLS
+BEFORE_APPLY=$BADGE_APPLY_CALLS
+ddy_watch_tick "$(id -un)" "$HOME" "$HOME/.local/state/fuwuqi/ddy-infinite-n" "$HOME/.local/share/fuwuqi/ddy-infinite-n" 0 > "$WORK/tick-paused.out" 2>&1
+TICK_PAUSED_RC=$?
+check "restored/paused 后后台巡检直接跳过" "[ '$TICK_PAUSED_RC' -eq 0 ] && [ '$DOWNLOAD_CALLS' -eq '$BEFORE_DL' ] && [ '$BADGE_APPLY_CALLS' -eq '$BEFORE_APPLY' ] && [ '$BADGE_ACTIVE' -eq 0 ] && ! grep -q '自动部署' '$WORK/tick-paused.out'"
 
 echo "== 强制重装与状态/检查/日志命令 =="
+REMOTE_COMMIT="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 BEFORE_DL=$DOWNLOAD_CALLS
 manage_ddy_infinite_n --force --no-restart > "$WORK/force.out" 2>&1
 FORCE_RC=$?
 check "--force 即使同提交也重下载并全自动运行" "[ '$FORCE_RC' -eq 0 ] && [ '$DOWNLOAD_CALLS' -eq $((BEFORE_DL + 1)) ]"
 check "强制重装日志提示" "grep -q '强制重装 ddy无限N 补丁器最新版' '$WORK/force.out'"
+check "重新全自动运行会恢复界面标识、后台守护与自动更新状态" "[ '$BADGE_ACTIVE' -eq 1 ] && grep -q '^AUTO_UPDATE=active$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state' && grep -q '^DEPLOYED_REV=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
+unset DDY_INFINITE_NO_RESTART 2>/dev/null || true
 manage_ddy_infinite_n --check > "$WORK/check.out" 2>&1
 check "--check 报告已是最新" "[ $? -eq 0 ] && grep -q '补丁器已是最新版本' '$WORK/check.out'"
 manage_ddy_infinite_n --status > "$WORK/status.out" 2>&1
@@ -238,6 +324,54 @@ manage_ddy_infinite_n --logs > "$WORK/logs.out" 2>&1
 check "--logs 输出最近运行日志尾部" "[ $? -eq 0 ] && grep -q 'fixture deployed' '$WORK/logs.out'"
 manage_ddy_infinite_n --update > "$WORK/update.out" 2>&1
 check "--update 仅更新源码不改状态" "[ $? -eq 0 ] && grep -q '已是最新版本' '$WORK/update.out' && grep -q '^LAST_RESULT=deployed$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
+
+echo "== 后台自动巡检：新提交在 WorkBuddy 未运行时自动部署（不主动启动） =="
+RUNNING=0
+unset DDY_INFINITE_NO_RESTART DDY_INFINITE_WATCH_TICK 2>/dev/null || true
+REMOTE_VER="v9.9"
+REMOTE_COMMIT="cccccccccccccccccccccccccccccccccccccccc"
+BEFORE_DL=$DOWNLOAD_CALLS
+BEFORE_APPLY=$BADGE_APPLY_CALLS
+BEFORE_LAUNCH=$LAUNCH_CALLS
+ddy_watch_tick "$(id -un)" "$HOME" "$HOME/.local/state/fuwuqi/ddy-infinite-n" "$HOME/.local/share/fuwuqi/ddy-infinite-n" 0 > "$WORK/tick-new.out" 2>&1
+TICK_NEW_RC=$?
+check "巡检发现新提交并下载、返回成功" "[ '$TICK_NEW_RC' -eq 0 ] && [ '$DOWNLOAD_CALLS' -eq $((BEFORE_DL + 1)) ]"
+check "巡检自动部署并推进 DEPLOYED_REV 到 cccc…" "grep -q '^LAST_RESULT=deployed$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state' && grep -q '^DEPLOYED_REV=cccccccccccccccccccccccccccccccccccccccc$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
+check "巡检刷新界面徽标但不主动启动 WorkBuddy" "[ '$BADGE_APPLY_CALLS' -eq $((BEFORE_APPLY + 1)) ] && [ '$BADGE_ACTIVE' -eq 1 ] && [ '$LAUNCH_CALLS' -eq '$BEFORE_LAUNCH' ]"
+check "巡检输出说明是上游自动更新触发" "grep -q '自动更新' '$WORK/tick-new.out' && grep -q '正在自动部署' '$WORK/tick-new.out'"
+check "巡检退出后不污染调用方的 NO_RESTART 环境" "[ -z \"\${DDY_INFINITE_NO_RESTART+x}\" ]"
+
+echo "== 上游更新但 WorkBuddy 正在运行：只缓存源码，等关闭后再自动部署 =="
+RUNNING=1
+REMOTE_COMMIT="dddddddddddddddddddddddddddddddddddddddd"
+BEFORE_DL=$DOWNLOAD_CALLS
+BEFORE_APPLY=$BADGE_APPLY_CALLS
+BEFORE_CLOSE=$CLOSE_CALLS
+BEFORE_LAUNCH=$LAUNCH_CALLS
+ddy_watch_tick "$(id -un)" "$HOME" "$HOME/.local/state/fuwuqi/ddy-infinite-n" "$HOME/.local/share/fuwuqi/ddy-infinite-n" 0 > "$WORK/tick-pending.out" 2>&1
+TICK_PENDING_RC=$?
+check "运行中巡检仍把新源码拉进缓存（不丢更新）" "[ '$TICK_PENDING_RC' -eq 0 ] && [ '$DOWNLOAD_CALLS' -eq $((BEFORE_DL + 1)) ] && grep -q '^UPSTREAM_COMMIT=dddddddddddddddddddddddddddddddddddddddd$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
+check "运行中不关闭、不重启、不替换徽标、不记为已部署" "[ '$CLOSE_CALLS' -eq '$BEFORE_CLOSE' ] && [ '$LAUNCH_CALLS' -eq '$BEFORE_LAUNCH' ] && [ '$BADGE_APPLY_CALLS' -eq '$BEFORE_APPLY' ] && grep -q '^DEPLOYED_REV=cccccccccccccccccccccccccccccccccccccccc$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
+check "默认巡检在运行中不刷屏" "! grep -q '自动部署' '$WORK/tick-pending.out'"
+
+RUNNING=0
+BEFORE_DL=$DOWNLOAD_CALLS
+BEFORE_APPLY=$BADGE_APPLY_CALLS
+BEFORE_LAUNCH=$LAUNCH_CALLS
+ddy_watch_tick "$(id -un)" "$HOME" "$HOME/.local/state/fuwuqi/ddy-infinite-n" "$HOME/.local/share/fuwuqi/ddy-infinite-n" 0 > "$WORK/tick-apply-pending.out" 2>&1
+TICK_APPLY_RC=$?
+check "WorkBuddy 关闭后的下次巡检应用待处理版本，不重复下载" "[ '$TICK_APPLY_RC' -eq 0 ] && [ '$DOWNLOAD_CALLS' -eq '$BEFORE_DL' ] && grep -q '^DEPLOYED_REV=dddddddddddddddddddddddddddddddddddddddd$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state' && grep -q '^LAST_RESULT=deployed$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
+check "延后部署刷新徽标且仍不主动启动 WorkBuddy" "[ '$BADGE_APPLY_CALLS' -eq $((BEFORE_APPLY + 1)) ] && [ '$BADGE_ACTIVE' -eq 1 ] && [ '$LAUNCH_CALLS' -eq '$BEFORE_LAUNCH' ]"
+
+echo "== 手动打开工具箱的巡检：运行中有新版本时给出待应用提示 =="
+RUNNING=1
+REMOTE_COMMIT="eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+BEFORE_DL=$DOWNLOAD_CALLS
+BEFORE_APPLY=$BADGE_APPLY_CALLS
+ddy_watch_tick "$(id -un)" "$HOME" "$HOME/.local/state/fuwuqi/ddy-infinite-n" "$HOME/.local/share/fuwuqi/ddy-infinite-n" 1 > "$WORK/tick-verbose.out" 2>&1
+TICK_VERBOSE_RC=$?
+check "verbose 巡检拉取新源码并提示：关闭后自动部署或现在选 15" "[ '$TICK_VERBOSE_RC' -eq 0 ] && [ '$DOWNLOAD_CALLS' -eq $((BEFORE_DL + 1)) ] && grep -q '有更新待应用' '$WORK/tick-verbose.out' && grep -q '关闭 WorkBuddy 后会自动部署' '$WORK/tick-verbose.out'"
+check "verbose 提示期间仍不替换徽标、不记作已部署" "[ '$BADGE_APPLY_CALLS' -eq '$BEFORE_APPLY' ] && grep -q '^DEPLOYED_REV=dddddddddddddddddddddddddddddddddddddddd$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state' && grep -q '^UPSTREAM_COMMIT=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
 
 echo "== 网络不可用：已有缓存时离线继续；无缓存时明确失败 =="
 NET_DOWN=1
@@ -254,6 +388,37 @@ EMPTY_RC=$?
 NET_DOWN=0
 check "无缓存且断网时失败并返回非零" "[ '$EMPTY_RC' -ne 0 ] && [ ! -f '$TMP_HOME/.local/share/fuwuqi/ddy-infinite-n/batch_patch_prompts.py' ]"
 check "无缓存断网给出检查上游失败提示" "grep -q '检查上游失败' '$WORK/offline-empty.out'"
+
+echo "== 打开工具箱自动巡检（show_menu 钩子）：无更新不动作，有更新自动部署 =="
+unset DDY_INFINITE_NO_RESTART 2>/dev/null || true
+RUNNING=0
+REMOTE_VER="v9.9"
+REMOTE_COMMIT="ffffffffffffffffffffffffffffffffffffffff"
+BEFORE_DL=$DOWNLOAD_CALLS
+BEFORE_APPLY=$BADGE_APPLY_CALLS
+BEFORE_LAUNCH=$LAUNCH_CALLS
+ddy_auto_update_if_installed > "$WORK/menu-auto.out" 2>&1
+MENU_AUTO_RC=$?
+check "show_menu 已接入 ddy 自动更新巡检" "grep -q '^    ddy_auto_update_if_installed || true$' '$SOURCE_FILE'"
+check "打开工具箱发现新提交后自动更新并部署" "[ '$MENU_AUTO_RC' -eq 0 ] && [ '$DOWNLOAD_CALLS' -eq $((BEFORE_DL + 1)) ] && grep -q '^DEPLOYED_REV=ffffffffffffffffffffffffffffffffffffffff$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state' && grep -q '^LAST_RESULT=deployed$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
+check "菜单巡检刷新徽标但不主动启动 WorkBuddy" "[ '$BADGE_APPLY_CALLS' -eq $((BEFORE_APPLY + 1)) ] && [ '$BADGE_ACTIVE' -eq 1 ] && [ '$LAUNCH_CALLS' -eq '$BEFORE_LAUNCH' ]"
+BEFORE_DL=$DOWNLOAD_CALLS
+BEFORE_APPLY=$BADGE_APPLY_CALLS
+ddy_auto_update_if_installed > "$WORK/menu-auto-noop.out" 2>&1
+check "再次打开工具箱且无更新：不下载、不重复部署" "[ $? -eq 0 ] && [ '$DOWNLOAD_CALLS' -eq '$BEFORE_DL' ] && [ '$BADGE_APPLY_CALLS' -eq '$BEFORE_APPLY' ] && [ ! -s '$WORK/menu-auto-noop.out' ]"
+
+echo "== --no-watcher：用户显式关闭后台守护，仅本次手动流程可用 =="
+RUNNING=0
+BEFORE_WATCH_REMOVE=$WATCH_REMOVE_CALLS
+manage_ddy_infinite_n --no-watcher --no-restart > "$WORK/nowatcher.out" 2>&1
+NOWATCH_RC=$?
+unset DDY_INFINITE_NO_RESTART DDY_INFINITE_NO_WATCHER 2>/dev/null || true
+check "--no-watcher 仍成功部署且写入 AUTO_UPDATE=disabled" "[ '$NOWATCH_RC' -eq 0 ] && grep -q '^AUTO_UPDATE=disabled$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state' && grep -q '^LAST_RESULT=deployed$' '$HOME/.local/state/fuwuqi/ddy-infinite-n/state'"
+check "禁用后台守护会移除已安装守护并提示" "[ '$WATCH_REMOVE_CALLS' -eq $((BEFORE_WATCH_REMOVE + 1)) ] && grep -q '不安装后台自动更新守护' '$WORK/nowatcher.out'"
+BEFORE_DL=$DOWNLOAD_CALLS
+REMOTE_COMMIT="1212121212121212121212121212121212121212"
+ddy_watch_tick "$(id -un)" "$HOME" "$HOME/.local/state/fuwuqi/ddy-infinite-n" "$HOME/.local/share/fuwuqi/ddy-infinite-n" 0 > "$WORK/tick-disabled.out" 2>&1
+check "disabled 状态巡检不再自动处理新提交" "[ '$DOWNLOAD_CALLS' -eq '$BEFORE_DL' ] && [ ! -s '$WORK/tick-disabled.out' ]"
 
 echo "== 参数 / 卸载 / 未知选项 =="
 manage_ddy_infinite_n --definitely-unknown > "$WORK/unknown.out" 2>&1

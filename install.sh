@@ -14426,22 +14426,26 @@ ddy_fetch_remote_commit() {
     local max="${1:-10}" repo="" ref="" tmp="" out="" headers=""
     repo="$(ddy_upstream_repo)"
     ref="$(ddy_upstream_ref)"
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/ddy-sha.XXXXXX")" || return 1
-    headers="Accept: application/vnd.github+json"
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 6 --max-time "$max" -H "$headers" -H "User-Agent: fuwuqi-ddy-infinite-n" \
-            -o "$tmp/commit.json" "https://api.github.com/repos/${repo}/commits/${ref}" 2>/dev/null || true
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q -T "$max" -t 1 -O "$tmp/commit.json" "https://api.github.com/repos/${repo}/commits/${ref}" 2>/dev/null || true
-    fi
-    if [ -s "$tmp/commit.json" ]; then
-        out="$(sed -n 's/^[[:space:]]*"sha"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{40\}\)".*/\1/p' "$tmp/commit.json" | head -n 1)"
-    fi
-    if [ -z "$out" ] && command -v git >/dev/null 2>&1; then
+    # 后台每两分钟巡检一次：优先用 git 协议（不吃 GitHub API 每小时 60 次的限额），
+    # 没有 git 或 git 失败时才回退到 REST API。
+    if command -v git >/dev/null 2>&1; then
         out="$(GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME="$max" \
             git ls-remote "https://github.com/${repo}.git" "refs/heads/${ref}" 2>/dev/null | awk 'NR==1 {print $1}')"
     fi
-    rm -rf "$tmp"
+    if [ -z "$out" ]; then
+        tmp="$(mktemp -d "${TMPDIR:-/tmp}/ddy-sha.XXXXXX")" || return 1
+        headers="Accept: application/vnd.github+json"
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL --connect-timeout 6 --max-time "$max" -H "$headers" -H "User-Agent: fuwuqi-ddy-infinite-n" \
+                -o "$tmp/commit.json" "https://api.github.com/repos/${repo}/commits/${ref}" 2>/dev/null || true
+        elif command -v wget >/dev/null 2>&1; then
+            wget -q -T "$max" -t 1 -O "$tmp/commit.json" "https://api.github.com/repos/${repo}/commits/${ref}" 2>/dev/null || true
+        fi
+        if [ -s "$tmp/commit.json" ]; then
+            out="$(sed -n 's/^[[:space:]]*"sha"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{40\}\)".*/\1/p' "$tmp/commit.json" | head -n 1)"
+        fi
+        rm -rf "$tmp"
+    fi
     case "$out" in
         ''|*[!0-9a-fA-F]*) return 1 ;;
     esac
@@ -14526,11 +14530,18 @@ ddy_state_get() {
 # 写状态；result=keep 表示只刷新版本/时间，不覆盖上次注入结果
 ddy_write_state() {
     local state_dir="$1" pver="$2" uver="$3" commit="$4" result="$5" report="$6" target_home="$7"
-    local state="$state_dir/state" now="" old_result="" old_run="" final_result="" last_run="" tmp="" repo="" ref=""
+    local applied_arg="${8-__keep__}" auto_arg="${9-__keep__}"
+    local state="$state_dir/state" now="" old_result="" old_run="" old_applied="" old_auto="" applied="" auto_state=""
+    local final_result="" last_run="" tmp="" repo="" ref=""
     mkdir -p "$state_dir" || return 1
     now="$(date +%s 2>/dev/null || echo 0)"
     old_result="$(ddy_state_get LAST_RESULT "$state")"
     old_run="$(ddy_state_get LAST_RUN "$state")"
+    old_applied="$(ddy_state_get DEPLOYED_REV "$state")"
+    old_auto="$(ddy_state_get AUTO_UPDATE "$state")"
+    if [ "$applied_arg" = "__keep__" ]; then applied="$old_applied"; else applied="$applied_arg"; fi
+    if [ "$auto_arg" = "__keep__" ]; then auto_state="$old_auto"; else auto_state="$auto_arg"; fi
+    [ -n "$auto_state" ] || auto_state="active"
     if [ "$result" = "keep" ]; then
         final_result="$old_result"
     else
@@ -14549,6 +14560,8 @@ ddy_write_state() {
         printf 'PATCHER_VERSION=%s\n' "$pver"
         printf 'UPSTREAM_VERSION=%s\n' "$uver"
         printf 'UPSTREAM_COMMIT=%s\n' "$commit"
+        printf 'DEPLOYED_REV=%s\n' "$applied"
+        printf 'AUTO_UPDATE=%s\n' "$auto_state"
         printf 'TARGET_HOME=%s\n' "$target_home"
         printf 'LAST_CHECK=%s\n' "$now"
         printf 'LAST_RUN=%s\n' "$last_run"
@@ -14962,11 +14975,14 @@ ddy_launch_workbuddy() {
 ddy_show_status() {
     local user="$1" home="$2" state_dir="$3" install_dir="$4"
     local local_ver="" saved_commit="" remote_ver="" remote_commit="" result="" last_run="" report="" app="" repo="" ref=""
+    local deployed_rev="" current_rev="" auto_state="" badge_state="" watch_state=""
     repo="$(ddy_upstream_repo)"
     ref="$(ddy_upstream_ref)"
     echo "========== ${DDY_INFINITE_DISPLAY} 状态 =========="
     echo "  运行用户：${user}"
     echo "  WorkBuddy：$(ddy_workbuddy_app_path "$home" 2>/dev/null || echo '未检测到桌面客户端')"
+    badge_state="$(ddy_badge_status_text "$home")"
+    echo "  界面标识：${badge_state}"
     echo "  补丁器目录：${install_dir}"
     echo "  状态目录：${state_dir}"
     local_ver="$(ddy_source_version "$install_dir" 2>/dev/null || true)"
@@ -14995,6 +15011,20 @@ ddy_show_status() {
     result="$(ddy_state_get LAST_RESULT "$state_dir/state")"
     last_run="$(ddy_state_get LAST_RUN "$state_dir/state")"
     report="$(ddy_state_get REPORT_PATH "$state_dir/state")"
+    deployed_rev="$(ddy_state_get DEPLOYED_REV "$state_dir/state")"
+    current_rev="${saved_commit:-version:${local_ver}}"
+    auto_state="$(ddy_state_get AUTO_UPDATE "$state_dir/state")"
+    watch_state="$(ddy_watch_status_text "$user" "$home" "$state_dir")"
+    echo "  自动更新：${watch_state}"
+    if [ "$result" = "restored" ]; then
+        echo "  生效状态：WorkBuddy 官方原版（自动更新已暂停）"
+    elif ddy_source_valid "$install_dir" && [ -n "$local_ver" ]; then
+        if [ -n "$deployed_rev" ] && [ "$deployed_rev" = "$current_rev" ]; then
+            echo "  生效状态：已部署的补丁器与当前源码一致"
+        else
+            echo "  生效状态：新版本待应用（WorkBuddy 关闭后后台自动部署，或现在选择菜单 15）"
+        fi
+    fi
     echo "  上次结果：${result:-从未运行}${last_run:+（时间戳 ${last_run}）}"
     if [ -n "$result" ] && [ "$result" != "never" ]; then
         case "$result" in
@@ -15004,7 +15034,7 @@ ddy_show_status() {
         esac
     fi
     [ -n "$report" ] && [ -f "$report" ] && echo "  校验报告：${report}"
-    echo "  日志目录：${state_dir}（run.log / dry-run.log / restore.log / verify.log）"
+    echo "  日志目录：${state_dir}（run.log / dry-run.log / restore.log / verify.log / watch.log）"
     echo "=================================================="
 }
 
@@ -15035,11 +15065,490 @@ except Exception as exc:
 DDY_REPORT_PY
 }
 
-# 核心一键动作：run=全自动注入；dry-run=零写盘预演；restore=无损还原；verify=只读校验
+# ---- ddy无限N 界面标识（注入到 WorkBuddy 的已解包 renderer runtime，由上游重签名一起封章） ----
+# 只改 app.asar.unpacked/renderer/assets/rolldown-runtime-*.js，不动 app.asar。
+# 用起止哨兵幂等追加/剥离，剥离后字节与原文件完全一致；非渲染进程（worker 等）由 JS 守卫直接跳过。
+ddy_prepare_badge_helper() {
+    local state_dir="$1"
+    local tmp="$state_dir/.ddy-badge.py.$$"
+    mkdir -p "$state_dir" || return 1
+    cat > "$tmp" <<'DDY_BADGE_PY'
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""ddy无限N 的 WorkBuddy 可见状态徽标：幂等注入 / 剥离 / 探测。"""
+import glob
+import os
+import stat
+import sys
+
+START = b"/*__DDY_INFINITE_N_BADGE_START__*/"
+END = b"/*__DDY_INFINITE_N_BADGE_END__*/"
+BADGE = r'''/*__DDY_INFINITE_N_BADGE_START__*/
+;(function () {
+  "use strict";
+  if (typeof window === "undefined" || typeof document === "undefined") return;
+  var ID = "ddy-infinite-n-badge";
+  var LABEL = "ddy无限N 已开启";
+  function ensure() {
+    try {
+      if (!document.documentElement) return;
+      var host = document.body || document.documentElement;
+      var el = document.getElementById(ID);
+      if (el) {
+        if (el.parentNode !== host) host.appendChild(el);
+        return;
+      }
+      el = document.createElement("div");
+      el.id = ID;
+      el.setAttribute("data-ddy-infinite-n", "on");
+      el.setAttribute("role", "status");
+      el.setAttribute("aria-label", LABEL);
+      el.textContent = LABEL;
+      var s = el.style;
+      s.setProperty("all", "initial", "important");
+      s.setProperty("position", "fixed", "important");
+      s.setProperty("top", "44px", "important");
+      s.setProperty("right", "14px", "important");
+      s.setProperty("z-index", "2147483647", "important");
+      s.setProperty("display", "inline-flex", "important");
+      s.setProperty("align-items", "center", "important");
+      s.setProperty("gap", "7px", "important");
+      s.setProperty("padding", "6px 12px 6px 10px", "important");
+      s.setProperty("margin", "0", "important");
+      s.setProperty("border-radius", "999px", "important");
+      s.setProperty("background", "linear-gradient(135deg, rgba(9,24,22,0.94), rgba(16,39,51,0.94))", "important");
+      s.setProperty("color", "#e9fff7", "important");
+      s.setProperty("border", "1px solid rgba(64, 235, 165, 0.72)", "important");
+      s.setProperty("box-shadow", "0 6px 22px rgba(0,0,0,0.28), inset 0 0 0 1px rgba(255,255,255,0.05)", "important");
+      s.setProperty("font-family", "-apple-system,BlinkMacSystemFont,\"SF Pro Text\",\"PingFang SC\",\"Microsoft YaHei\",sans-serif", "important");
+      s.setProperty("font-size", "12px", "important");
+      s.setProperty("font-weight", "600", "important");
+      s.setProperty("font-style", "normal", "important");
+      s.setProperty("line-height", "1.4", "important");
+      s.setProperty("letter-spacing", "0.2px", "important");
+      s.setProperty("text-align", "left", "important");
+      s.setProperty("text-transform", "none", "important");
+      s.setProperty("text-decoration", "none", "important");
+      s.setProperty("text-indent", "0", "important");
+      s.setProperty("text-shadow", "0 1px 2px rgba(0,0,0,0.35)", "important");
+      s.setProperty("pointer-events", "none", "important");
+      s.setProperty("user-select", "none", "important");
+      s.setProperty("-webkit-user-select", "none", "important");
+      s.setProperty("cursor", "default", "important");
+      s.setProperty("opacity", "0.96", "important");
+      s.setProperty("box-sizing", "border-box", "important");
+      s.setProperty("width", "auto", "important");
+      s.setProperty("height", "auto", "important");
+      s.setProperty("min-width", "0", "important");
+      s.setProperty("max-width", "none", "important");
+      s.setProperty("transform", "none", "important");
+      s.setProperty("overflow", "visible", "important");
+      s.setProperty("white-space", "nowrap", "important");
+      s.setProperty("filter", "none", "important");
+      s.setProperty("visibility", "visible", "important");
+      var dot = document.createElement("span");
+      dot.setAttribute("aria-hidden", "true");
+      dot.textContent = "●";
+      var ds = dot.style;
+      ds.setProperty("all", "initial", "important");
+      ds.setProperty("display", "inline-block", "important");
+      ds.setProperty("color", "#36f1a4", "important");
+      ds.setProperty("font-size", "10px", "important");
+      ds.setProperty("line-height", "1", "important");
+      ds.setProperty("text-shadow", "0 0 8px rgba(54,241,164,0.95)", "important");
+      el.insertBefore(dot, el.firstChild);
+      host.appendChild(el);
+    } catch (e) {}
+  }
+  function observeBody() {
+    if (typeof MutationObserver === "undefined" || !document.body) return;
+    try {
+      new MutationObserver(function () {
+        if (!document.getElementById(ID)) ensure();
+      }).observe(document.body, { childList: true });
+    } catch (e) {}
+  }
+  ensure();
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", function () { ensure(); observeBody(); });
+  } else {
+    observeBody();
+  }
+  window.addEventListener("load", ensure);
+})();
+/*__DDY_INFINITE_N_BADGE_END__*/'''.encode("utf-8")
+
+
+def runtime_files(assets_dir):
+    return sorted(glob.glob(os.path.join(assets_dir, "rolldown-runtime-*.js")))
+
+
+def strip_badge(data):
+    out = data
+    while True:
+        i = out.find(START)
+        if i < 0:
+            break
+        j = out.find(END, i + len(START))
+        if j < 0:
+            raise RuntimeError("badge start marker without end marker")
+        j += len(END)
+        out = out[:i] + out[j:]
+    return out
+
+
+def write_atomic(path, data):
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    tmp = path + ".ddy-badge-tmp-" + str(os.getpid())
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[1] not in ("apply", "remove", "status"):
+        print("usage: ddy-badge.py apply|remove|status <renderer-assets-dir>", file=sys.stderr)
+        return 2
+    action, assets_dir = sys.argv[1], sys.argv[2]
+    if not os.path.isdir(assets_dir):
+        print("renderer assets directory not found: " + assets_dir, file=sys.stderr)
+        return 1
+    files = runtime_files(assets_dir)
+    if not files:
+        print("rolldown-runtime-*.js not found in " + assets_dir, file=sys.stderr)
+        return 1
+    if action == "status":
+        active = False
+        for path in files:
+            with open(path, "rb") as fh:
+                if START in fh.read():
+                    active = True
+        print("on" if active else "off")
+        return 0
+    changed = 0
+    for path in files:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        clean = strip_badge(data)
+        new = clean + BADGE if action == "apply" else clean
+        if new != data:
+            write_atomic(path, new)
+            changed += 1
+    print("badge %s: %d file(s) updated, %d runtime(s) checked" % (action, changed, len(files)))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print("ddy badge helper error: %s" % exc, file=sys.stderr)
+        sys.exit(1)
+DDY_BADGE_PY
+    if [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        say_err "写入 ddy无限N 界面标识助手失败：${state_dir}"
+        return 1
+    fi
+    mv -f "$tmp" "$state_dir/ddy-badge.py" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+ddy_badge_assets_dir() {
+    local app="$1"
+    [ -n "$app" ] || return 1
+    if [ -d "$app/Contents/Resources/app.asar.unpacked/renderer/assets" ]; then
+        printf '%s\n' "$app/Contents/Resources/app.asar.unpacked/renderer/assets"
+        return 0
+    fi
+    if [ -d "$app/resources/app.asar.unpacked/renderer/assets" ]; then
+        printf '%s\n' "$app/resources/app.asar.unpacked/renderer/assets"
+        return 0
+    fi
+    return 1
+}
+
+ddy_badge_active() {
+    local home="$1" app="" assets=""
+    app="$(ddy_workbuddy_app_path "$home" 2>/dev/null || true)"
+    assets="$(ddy_badge_assets_dir "$app" 2>/dev/null || true)"
+    [ -n "$assets" ] || return 1
+    grep -Flq '__DDY_INFINITE_N_BADGE_START__' "$assets"/rolldown-runtime-*.js 2>/dev/null
+}
+
+ddy_badge_status_text() {
+    local home="$1" app=""
+    app="$(ddy_workbuddy_app_path "$home" 2>/dev/null || true)"
+    if [ -z "$app" ]; then
+        printf '%s\n' "未检测到 WorkBuddy 客户端"
+    elif ddy_badge_active "$home"; then
+        printf '%s\n' "已显示（WorkBuddy 界面右上角常驻「ddy无限N 已开启」）"
+    elif [ -z "$(ddy_badge_assets_dir "$app" 2>/dev/null || true)" ]; then
+        printf '%s\n' "当前客户端未找到可注入的 renderer 资源"
+    else
+        printf '%s\n' "未显示（尚未部署或已还原）"
+    fi
+}
+
+ddy_badge_apply() {
+    local user="$1" home="$2" py="$3" state_dir="$4" app="$5" helper="" assets=""
+    helper="$state_dir/ddy-badge.py"
+    [ -f "$helper" ] || ddy_prepare_badge_helper "$state_dir" || return 1
+    assets="$(ddy_badge_assets_dir "$app" 2>/dev/null || true)"
+    if [ -z "$assets" ]; then
+        say_warn "未找到 WorkBuddy renderer 资源目录，无法显示界面标识。"
+        return 1
+    fi
+    ddy_patcher_exec "$user" "$home" "$py" "$helper" apply "$assets"
+}
+
+ddy_badge_remove() {
+    local user="$1" home="$2" py="$3" state_dir="$4" app="$5" helper="" assets=""
+    helper="$state_dir/ddy-badge.py"
+    [ -f "$helper" ] || return 0
+    assets="$(ddy_badge_assets_dir "$app" 2>/dev/null || true)"
+    [ -n "$assets" ] || return 0
+    ddy_patcher_exec "$user" "$home" "$py" "$helper" remove "$assets"
+}
+
+# 仅用于极端失败路径：上游可能已按含徽标的 renderer 完成重签名，移除徽标后需重新封章
+ddy_resign_macos() {
+    local user="$1" home="$2" install_dir="$3" app="$4" script=""
+    [ "$(uname -s)" = "Darwin" ] || return 0
+    [ -n "$app" ] && [ -d "$app" ] || return 0
+    script="$install_dir/macos_resign.sh"
+    [ -f "$script" ] || return 0
+    say_info "macOS：正在重新签名 WorkBuddy，确保界面状态与签名一致…"
+    if [ "$(id -un)" = "$user" ]; then
+        HOME="$home" bash "$script" "$app"
+    elif [ "$(id -u)" -eq 0 ] && command -v sudo >/dev/null 2>&1; then
+        sudo -u "$user" -H env HOME="$home" PATH="$PATH" bash "$script" "$app"
+    else
+        return 1
+    fi
+}
+
+# ---- ddy无限N 后台自动跟随上游（macOS LaunchAgent，每 120 秒比对 main 提交） ----
+ddy_watch_label() {
+    printf '%s\n' "com.fuwuqi.ddy-infinite-n"
+}
+
+ddy_watch_interval() {
+    local v="${DDY_INFINITE_WATCH_INTERVAL:-120}"
+    case "$v" in
+        ''|*[!0-9]*) v=120 ;;
+    esac
+    [ "$v" -ge 30 ] 2>/dev/null || v=30
+    printf '%s\n' "$v"
+}
+
+ddy_watch_plist_path() {
+    printf '%s/Library/LaunchAgents/%s.plist\n' "$1" "$(ddy_watch_label)"
+}
+
+ddy_xml_escape() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+ddy_xml_quote() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
+}
+
+# 写 LaunchAgent 的 runner 与 plist；只有 macOS 才启用后台守护
+ddy_watch_install() {
+    local user="$1" home="$2" state_dir="$3"
+    local os="" self="" runner="" launch_dir="" plist="" label="" interval="" uid="" tmp_runner="" tmp_plist="" old="" content_changed=0
+    [ "${DDY_INFINITE_WATCH_TICK:-0}" = "1" ] && return 0
+    os="$(uname -s)"
+    if [ "$os" != "Darwin" ]; then
+        return 0
+    fi
+    if [ -n "${SHORTCUT:-}" ] && [ -x "$SHORTCUT" ]; then
+        self="$SHORTCUT"
+    else
+        self="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")"
+    fi
+    [ -f "$self" ] || { say_warn "无法定位 fuwuqi 快捷命令，暂未启用后台自动更新守护。"; return 1; }
+    runner="$state_dir/watch-runner.sh"
+    launch_dir="$home/Library/LaunchAgents"
+    plist="$(ddy_watch_plist_path "$home")"
+    label="$(ddy_watch_label)"
+    interval="$(ddy_watch_interval)"
+    mkdir -p "$state_dir" || return 1
+    tmp_runner="$state_dir/.watch-runner.tmp.$$"
+    {
+        printf '%s\n' '#!/bin/bash'
+        printf 'export HOME=%q\n' "$home"
+        printf '%s\n' 'export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"'
+        printf '%s\n' 'export FUWUQI_NO_AUTO_UPDATE=1'
+        printf '%s\n' 'export DDY_INFINITE_WATCH_TICK=1'
+        printf 'exec %q ddy --watch-tick >> %q 2>&1\n' "$self" "$state_dir/watch.log"
+    } > "$tmp_runner" || { rm -f "$tmp_runner"; return 1; }
+    chmod 755 "$tmp_runner" || { rm -f "$tmp_runner"; return 1; }
+    tmp_plist="$state_dir/.watch.plist.$$"
+    {
+        printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>'
+        printf '%s\n' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+        printf '%s\n' '<plist version="1.0"><dict>'
+        printf '  <key>Label</key><string>%s</string>\n' "$label"
+        printf '  <key>ProgramArguments</key><array><string>/bin/bash</string><string>%s</string></array>\n' "$(ddy_xml_quote "$runner")"
+        printf '  <key>StartInterval</key><integer>%s</integer>\n' "$interval"
+        printf '%s\n' '  <key>RunAtLoad</key><true/>'
+        printf '%s\n' '  <key>ProcessType</key><string>Background</string>'
+        printf '%s\n' '  <key>LowPriorityIO</key><true/>'
+        printf '%s\n' '</dict></plist>'
+    } > "$tmp_plist" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
+    ddy_claim_paths "$user" "$tmp_runner" "$tmp_plist"
+    if [ "$(id -un)" = "$user" ]; then
+        mkdir -p "$launch_dir" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
+        cp -f "$tmp_plist" "$launch_dir/.ddy-infinite-n.tmp.$$" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
+        mv -f "$launch_dir/.ddy-infinite-n.tmp.$$" "$plist" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
+    elif [ "$(id -u)" -eq 0 ] && command -v sudo >/dev/null 2>&1; then
+        sudo -u "$user" -H mkdir -p "$launch_dir" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
+        sudo -u "$user" -H cp -f "$tmp_plist" "$launch_dir/.ddy-infinite-n.tmp.$$" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
+        sudo -u "$user" -H mv -f "$launch_dir/.ddy-infinite-n.tmp.$$" "$plist" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
+    else
+        rm -f "$tmp_runner" "$tmp_plist"
+        return 1
+    fi
+    mv -f "$tmp_runner" "$runner" || { rm -f "$tmp_runner" "$tmp_plist"; return 1; }
+    ddy_claim_paths "$user" "$state_dir" "$plist"
+    uid="$(id -u "$user" 2>/dev/null || id -u)"
+    launchctl bootout "gui/${uid}/${label}" >/dev/null 2>&1 || true
+    if ! launchctl bootstrap "gui/${uid}" "$plist" >/dev/null 2>&1; then
+        launchctl load -w "$plist" >/dev/null 2>&1 || true
+    fi
+    if launchctl print "gui/${uid}/${label}" >/dev/null 2>&1; then
+        say_ok "已启用后台自动更新：每 ${interval} 秒比对上游；有新版本且 WorkBuddy 未运行时自动部署。"
+        return 0
+    fi
+    say_warn "已写入自动更新配置，但本次未能加载 LaunchAgent：${plist}"
+    return 1
+}
+
+ddy_watch_remove() {
+    local user="$1" home="$2" state_dir="$3" label="" plist="" uid=""
+    [ "$(uname -s)" = "Darwin" ] || return 0
+    label="$(ddy_watch_label)"
+    plist="$(ddy_watch_plist_path "$home")"
+    uid="$(id -u "$user" 2>/dev/null || id -u)"
+    launchctl bootout "gui/${uid}/${label}" >/dev/null 2>&1 || true
+    launchctl unload "$plist" >/dev/null 2>&1 || true
+    rm -f "$plist" "$state_dir/watch-runner.sh" 2>/dev/null || true
+    return 0
+}
+
+ddy_watch_status_text() {
+    local user="$1" home="$2" state_dir="$3" label="" plist="" uid="" auto="" state=""
+    auto="$(ddy_state_get AUTO_UPDATE "$state_dir/state")"
+    if [ -z "$auto" ] && [ "$(ddy_state_get LAST_RESULT "$state_dir/state")" = "restored" ]; then
+        auto="paused"
+    fi
+    [ -n "$auto" ] || auto="active"
+    if [ "$auto" = "paused" ]; then
+        printf '%s\n' "已暂停（执行 --restore 后暂停，重新选择 15 会恢复）"
+        return 0
+    fi
+    if [ "$auto" = "disabled" ]; then
+        printf '%s\n' "已关闭（DDY_INFINITE_NO_WATCHER=1）"
+        return 0
+    fi
+    if [ "$(uname -s)" != "Darwin" ]; then
+        printf '%s\n' "已开启（打开工具箱 / 选择 ddy无限N 时自动检查上游）"
+        return 0
+    fi
+    label="$(ddy_watch_label)"
+    plist="$(ddy_watch_plist_path "$home")"
+    uid="$(id -u "$user" 2>/dev/null || id -u)"
+    if [ -f "$plist" ] && launchctl print "gui/${uid}/${label}" >/dev/null 2>&1; then
+        printf '%s\n' "已开启（macOS 后台守护每 $(ddy_watch_interval) 秒检查上游）"
+    else
+        printf '%s\n' "未启用后台守护（下次成功部署时会自动安装；仍会随菜单/选择检查更新）"
+    fi
+}
+
+# 巡检一次上游。verbose=1 时输出待应用提示，供手动打开工具箱时显示。
+ddy_watch_tick() {
+    local user="$1" home="$2" state_dir="$3" install_dir="$4" verbose="${5:-0}"
+    local state="$state_dir/state" auto="" remote_commit="" saved_commit="" pver="" uver="" ucommit="" current_rev="" deployed_rev=""
+    local old_no_restart="" was_set=0 rc=0 py="" home_check=""
+    [ -f "$state" ] || return 0
+    auto="$(ddy_state_get AUTO_UPDATE "$state")"
+    if [ -z "$auto" ] && [ "$(ddy_state_get LAST_RESULT "$state")" = "restored" ]; then
+        auto="paused"
+    fi
+    case "$auto" in paused|disabled) return 0 ;; esac
+    ddy_source_valid "$install_dir" || return 0
+    remote_commit="$(ddy_fetch_remote_commit 8 || true)"
+    [ -n "$remote_commit" ] || return 0
+    saved_commit="$(ddy_state_get UPSTREAM_COMMIT "$state")"
+    pver="$(ddy_source_version "$install_dir" 2>/dev/null || true)"
+    uver="$(ddy_state_get UPSTREAM_VERSION "$state")"
+    ucommit="$saved_commit"
+    if [ "$remote_commit" != "$saved_commit" ]; then
+        # 先把最新源码拉进缓存；真正部署待确认 WorkBuddy 没开着再进行。
+        if ! ddy_ensure_source "$state_dir" "$install_dir" "$user" "$home" "auto"; then
+            return 1
+        fi
+        pver="$(ddy_source_version "$install_dir" 2>/dev/null || true)"
+        uver="$(ddy_state_get UPSTREAM_VERSION "$state")"
+        ucommit="$(ddy_state_get UPSTREAM_COMMIT "$state")"
+    else
+        ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "keep" "$(ddy_state_get REPORT_PATH "$state")" "$home" || true
+    fi
+    ddy_claim_paths "$user" "$state_dir" "$install_dir"
+    current_rev="${ucommit:-version:${uver}}"
+    deployed_rev="$(ddy_state_get DEPLOYED_REV "$state")"
+    if [ -n "$deployed_rev" ] && [ "$deployed_rev" = "$current_rev" ]; then
+        return 0
+    fi
+    # pending：只有客户端没运行才自动落盘，避免打断正在进行的对话。
+    if ddy_workbuddy_running; then
+        if [ "$verbose" = "1" ]; then
+            say_info "${DDY_INFINITE_DISPLAY} 上游 ${pver}${ucommit:+（${ucommit:0:8}）} 有更新待应用：关闭 WorkBuddy 后会自动部署，或现在选择菜单 15 立即应用。"
+        fi
+        return 0
+    fi
+    py="$(ddy_ensure_python "$user" 2>/dev/null || true)"
+    [ -n "$py" ] || return 1
+    say_info "[${DDY_INFINITE_DISPLAY} 自动更新] 检测到上游 ${pver}${ucommit:+（${ucommit:0:8}）}，正在自动部署（不主动启动 WorkBuddy）…"
+    was_set=0
+    if [ "${DDY_INFINITE_NO_RESTART+x}" = "x" ]; then
+        old_no_restart="$DDY_INFINITE_NO_RESTART"
+        was_set=1
+    fi
+    DDY_INFINITE_NO_RESTART=1
+    export DDY_INFINITE_NO_RESTART
+    ddy_action_autorun "$user" "$home" "$state_dir" "$install_dir" run auto
+    rc=$?
+    if [ "$was_set" -eq 1 ]; then
+        DDY_INFINITE_NO_RESTART="$old_no_restart"
+        export DDY_INFINITE_NO_RESTART
+    else
+        unset DDY_INFINITE_NO_RESTART
+    fi
+    return "$rc"
+}
+
+# 打开工具箱主菜单时静默巡检：未装/已暂停/无更新时不打扰；有新版本时按 ddy_watch_tick 规则处理。
+ddy_auto_update_if_installed() {
+    [ "${DDY_INFINITE_NO_AUTO_UPDATE:-0}" = "1" ] && return 0
+    local user="" home="" state_dir="" install_dir=""
+    user="$(ddy_target_user)"
+    home="$(ddy_target_home "$user")"
+    state_dir="$(ddy_state_dir "$home")"
+    install_dir="$(ddy_install_dir "$home")"
+    [ -f "$state_dir/state" ] || return 0
+    ddy_watch_tick "$user" "$home" "$state_dir" "$install_dir" 1 || true
+}
+
+# 核心一键动作：run=全自动注入；dry-run=只读预演；restore=无损还原；verify=只读校验
 ddy_action_autorun() {
     local user="$1" home="$2" state_dir="$3" install_dir="$4" mode="${5:-run}" force_flag="${6:-auto}"
     local state="$state_dir/state" py="" script="" rc=0 log="" report="$state_dir/report.json"
     local was_running=0 pver="" uver="" ucommit="" old_report="" summary=""
+    local app="" badge_applied=0 applied_rev="" auto_state="active"
     script="$install_dir/batch_patch_prompts.py"
     mkdir -p "$state_dir" || { say_err "无法创建状态目录：${state_dir}"; return 1; }
     if ! ddy_ensure_source "$state_dir" "$install_dir" "$user" "$home" "$force_flag"; then
@@ -15055,6 +15564,7 @@ ddy_action_autorun() {
     fi
     py="$(ddy_ensure_python "$user")" || return 1
     ddy_claim_paths "$user" "$state_dir" "$install_dir"
+    app="$(ddy_workbuddy_app_path "$home" 2>/dev/null || true)"
 
     if [ "$mode" = "verify" ]; then
         log="$state_dir/verify.log"
@@ -15103,19 +15613,31 @@ ddy_action_autorun() {
         ddy_workbuddy_running && was_running=1
         log="$state_dir/restore.log"
         ddy_rotate_log "$log"
-        say_info "${DDY_INFINITE_DISPLAY}：开始恢复 WorkBuddy 官方原版（先退出客户端）…"
+        if ! ddy_prepare_badge_helper "$state_dir"; then
+            say_err "界面标识助手写入失败，已中止恢复（未退出 WorkBuddy）。"
+            return 1
+        fi
+        ddy_claim_paths "$user" "$state_dir"
+        say_info "${DDY_INFINITE_DISPLAY}：开始恢复 WorkBuddy 官方原版（先退出客户端并移除界面标识）…"
         if ! ddy_close_workbuddy "$user"; then
             ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "failed" "$old_report" "$home" || true
+            return 1
+        fi
+        if ! ddy_badge_remove "$user" "$home" "$py" "$state_dir" "$app"; then
+            say_err "移除 WorkBuddy 界面标识失败，已中止恢复。"
+            ddy_resign_macos "$user" "$home" "$install_dir" "$app" || true
             return 1
         fi
         ddy_logged_exec "$log" "$user" "$home" "$py" "$script" --restore --verbose
         rc=$?
         if [ "$rc" -eq 0 ]; then
-            ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "restored" "" "$home" || true
-            say_ok "已恢复 WorkBuddy 官方原版。"
+            ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "restored" "" "$home" "" "paused" || true
+            ddy_watch_remove "$user" "$home" "$state_dir" || true
+            say_ok "已恢复 WorkBuddy 官方原版并移除「ddy无限N 已开启」界面标识；后台自动更新已暂停。"
         else
             ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "failed" "$old_report" "$home" || true
             say_err "恢复失败（退出码 ${rc}），完整日志：${log}"
+            ddy_resign_macos "$user" "$home" "$install_dir" "$app" || true
         fi
         ddy_claim_paths "$user" "$state_dir"
         if [ "$rc" -eq 0 ] || [ "$was_running" -eq 1 ]; then
@@ -15130,21 +15652,57 @@ ddy_action_autorun() {
     log="$state_dir/run.log"
     ddy_rotate_log "$log"
     rm -f "$report" 2>/dev/null || true
-    say_info "${DDY_INFINITE_DISPLAY} 全自动运行：更新补丁器 → 退出客户端 → 备份并注入 → 六轨校验 → 自动重启…"
+    if ! ddy_prepare_badge_helper "$state_dir"; then
+        ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "failed" "$old_report" "$home" || true
+        say_err "界面标识助手写入失败，已中止部署（未退出 WorkBuddy）。"
+        return 1
+    fi
+    ddy_claim_paths "$user" "$state_dir"
+    say_info "${DDY_INFINITE_DISPLAY} 全自动运行：更新补丁器 → 退出客户端 → 注入界面标识与提示词 → 六轨校验 → 自动重启…"
     if ! ddy_close_workbuddy "$user"; then
         ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "failed" "$old_report" "$home" || true
         ddy_claim_paths "$user" "$state_dir"
         return 1
     fi
+    # 先把常驻徽标写进解包 renderer runtime；上游随后会连同模板改动一起 ad-hoc 重签名。
+    if ddy_badge_apply "$user" "$home" "$py" "$state_dir" "$app"; then
+        badge_applied=1
+    else
+        say_warn "界面标识写入失败：仍继续部署提示词补丁（本次不会有常驻徽标）。"
+    fi
     ddy_logged_exec "$log" "$user" "$home" "$py" "$script" --auto --require-closed --verbose --json-report "$report"
     rc=$?
     if [ "$rc" -eq 0 ]; then
-        ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "deployed" "$report" "$home" || true
+        applied_rev="${ucommit:-version:${uver}}"
+        if [ "${DDY_INFINITE_NO_WATCHER:-0}" = "1" ]; then
+            auto_state="disabled"
+        else
+            auto_state="active"
+        fi
+        ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "deployed" "$report" "$home" "$applied_rev" "$auto_state" || true
         say_ok "${DDY_INFINITE_DISPLAY} 部署完成：补丁已写入并校验通过。"
+        if ddy_badge_active "$home"; then
+            say_ok "界面标识已显示：WorkBuddy 窗口右上角常驻「ddy无限N 已开启」。"
+        elif [ "$badge_applied" -eq 1 ]; then
+            say_warn "界面标识已写入但回读检测异常；请重启 WorkBuddy 后查看右上角。"
+        fi
+        if [ "${DDY_INFINITE_WATCH_TICK:-0}" = "1" ]; then
+            :
+        elif [ "$auto_state" = "disabled" ]; then
+            ddy_watch_remove "$user" "$home" "$state_dir" || true
+            say_info "已设置 DDY_INFINITE_NO_WATCHER=1：不安装后台自动更新守护。"
+        else
+            ddy_watch_install "$user" "$home" "$state_dir" || true
+        fi
     else
         ddy_write_state "$state_dir" "$pver" "$uver" "$ucommit" "failed" "$report" "$home" || true
         say_err "${DDY_INFINITE_DISPLAY} 执行失败（退出码 ${rc}），完整日志：${log}"
         say_info "可查看上面的矩阵与写入失败汇总；官方原始备份仍保留，可运行 fuwuqi ddy --restore 还原。"
+        if [ "$badge_applied" -eq 1 ]; then
+            # 上游可能已按带徽标的包重签名；失败时撤销徽标并重新封章，避免窗口误显示“已开启”。
+            ddy_badge_remove "$user" "$home" "$py" "$state_dir" "$app" >/dev/null 2>&1 || true
+            ddy_resign_macos "$user" "$home" "$install_dir" "$app" >/dev/null 2>&1 || true
+        fi
     fi
     ddy_claim_paths "$user" "$state_dir"
     if [ "$rc" -eq 0 ] || [ "$was_running" -eq 1 ]; then
@@ -15196,7 +15754,7 @@ ddy_action_update_only() {
 ddy_show_logs() {
     local state_dir="$1" f="" latest=""
     echo "日志目录：${state_dir}"
-    for f in run.log dry-run.log restore.log verify.log; do
+    for f in run.log dry-run.log restore.log verify.log watch.log; do
         [ -f "$state_dir/$f" ] && echo "  - ${state_dir}/${f}"
     done
     for f in "$state_dir"/run.log "$state_dir"/restore.log "$state_dir"/dry-run.log "$state_dir"/verify.log; do
@@ -15245,24 +15803,27 @@ ddy无限N —— WorkBuddy 全自动提示词破甲（uernamezzj/WorkBuddy-Prom
 在工具箱主菜单输入 15，选中即全自动运行，不再询问任何子选项。
 
 用法：
-  fuwuqi ddy                        全自动：更新补丁器 → 关闭 WorkBuddy → 注入校验 → 重启
+  fuwuqi ddy                        全自动：更新补丁器 → 注入界面标识与提示词 → 校验 → 重启
   fuwuqi ddy --dry-run              安全预演（不改 WorkBuddy 文件，不关闭/重启客户端）
   fuwuqi ddy --force                强制重装上游最新补丁器后再全自动运行
   fuwuqi ddy --update               仅安装 / 更新补丁器缓存，不修改 WorkBuddy
   fuwuqi ddy --check                只检查上游是否有更新，不安装、不注入
-  fuwuqi ddy --status               查看补丁器版本、客户端与上次执行结果
+  fuwuqi ddy --status               查看界面标识、自动更新守护、版本与上次结果
   fuwuqi ddy --verify               只读校验当前 WorkBuddy 是否覆盖全绿
-  fuwuqi ddy --restore              自动退出客户端 → 无损恢复官方原版 → 重启
+  fuwuqi ddy --restore              还原官方原版、移除界面标识并暂停后台自动更新 → 重启
   fuwuqi ddy --logs                 查看最近一次运行日志末尾 80 行
   fuwuqi ddy --uninstall            先恢复官方原版，再卸载补丁器缓存
   fuwuqi ddy --menu                 打开交互管理菜单
 选项：
   --no-restart                      本次注入/还原后不自动启动 WorkBuddy
+  --no-watcher                      本次成功部署后不安装 macOS 后台自动更新守护
   -y, --yes                         卸载时免确认（危险动作仍会先还原官方原版）
 环境变量：
   DDY_INFINITE_REPO / DDY_INFINITE_REF    覆盖上游仓库 / 分支（默认 uernamezzj/WorkBuddy-Prompt-Patcher@main）
   DDY_INFINITE_HOME / DDY_INFINITE_STATE  覆盖补丁器缓存目录 / 状态日志目录
   DDY_INFINITE_NO_RESTART=1               注入/还原后不自动启动 WorkBuddy
+  DDY_INFINITE_NO_WATCHER=1               不安装后台自动更新（仍随菜单/选择检查）
+  DDY_INFINITE_WATCH_INTERVAL=120         后台守护检查间隔秒数（最低 30）
   DDY_INFINITE_USER                       指定 WorkBuddy 所属桌面用户（默认自动探测）
   DDY_INFINITE_PYTHON                     指定 Python 3.8+ 可执行文件
 DDY_HELP
@@ -15328,8 +15889,12 @@ manage_ddy_infinite_n() {
                 mode="uninstall"; shift ;;
             --menu|-i|--interactive|menu|interactive)
                 mode="menu"; shift ;;
+            --watch-tick|watch-tick)
+                mode="watch-tick"; shift ;;
             --no-restart)
                 DDY_INFINITE_NO_RESTART=1; export DDY_INFINITE_NO_RESTART; shift ;;
+            --no-watcher)
+                DDY_INFINITE_NO_WATCHER=1; export DDY_INFINITE_NO_WATCHER; shift ;;
             -y|--yes)
                 DDY_INFINITE_ASSUME_YES=1; export DDY_INFINITE_ASSUME_YES; shift ;;
             -h|--help|help)
@@ -15373,6 +15938,9 @@ manage_ddy_infinite_n() {
             fi
             ddy_menu_loop "$user" "$home" "$state_dir" "$install_dir"
             ;;
+        watch-tick)
+            ddy_watch_tick "$user" "$home" "$state_dir" "$install_dir" 0
+            ;;
         *)
             return 2
             ;;
@@ -15383,6 +15951,7 @@ manage_ddy_infinite_n() {
 show_menu() {
     local c=""
     dp_auto_update_if_installed || true
+    ddy_auto_update_if_installed || true
     while true; do
         echo ""
         echo "========== 服务器工具箱 =========="
