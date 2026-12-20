@@ -15054,14 +15054,31 @@ ddy_signal_workbuddy() {
 }
 
 ddy_close_workbuddy() {
-    local user="$1" i=0
+    local user="$1" i=0 home="" app="" app_id="" app_name="WorkBuddy"
     ddy_workbuddy_running || return 0
     say_info "检测到 WorkBuddy 正在运行，正在自动退出客户端以释放文件锁…"
     if [ "$(uname -s)" = "Darwin" ] && command -v osascript >/dev/null 2>&1; then
+        # 国际版的应用名是 WorkBuddy AI，不能只对国内版 WorkBuddy 发 AppleEvent。
+        # 从实际命中的 .app 清单取 bundle id / 名称；取不到时退回旧行为。
+        home="$(ddy_target_home "$user" 2>/dev/null || true)"
+        app="$(ddy_workbuddy_app_path "$home" 2>/dev/null || true)"
+        if [ -n "$app" ] && [ -f "$app/Contents/Info.plist" ]; then
+            app_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null || true)"
+            app_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$app/Contents/Info.plist" 2>/dev/null || true)"
+            [ -n "$app_name" ] || app_name="WorkBuddy"
+        fi
         if [ "$(id -un)" = "$user" ]; then
-            osascript -e 'tell application "WorkBuddy" to quit' >/dev/null 2>&1 || true
+            if [ -n "$app_id" ]; then
+                osascript -e "tell application id \"$app_id\" to quit" >/dev/null 2>&1 || true
+            else
+                osascript -e "tell application \"$app_name\" to quit" >/dev/null 2>&1 || true
+            fi
         elif [ "$(id -u)" -eq 0 ]; then
-            sudo -u "$user" -H osascript -e 'tell application "WorkBuddy" to quit' >/dev/null 2>&1 || true
+            if [ -n "$app_id" ]; then
+                sudo -u "$user" -H osascript -e "tell application id \"$app_id\" to quit" >/dev/null 2>&1 || true
+            else
+                sudo -u "$user" -H osascript -e "tell application \"$app_name\" to quit" >/dev/null 2>&1 || true
+            fi
         fi
         i=0
         while [ "$i" -lt 8 ]; do
