@@ -16410,7 +16410,11 @@ def name_is_workbuddy(name: str) -> bool:
 def add_path_item(items: List[dict], seen: set, category: str, path: Path, desc: str, kind: str = "remove") -> None:
     try:
         key = str(path)
-        if key in seen:
+        try:
+            real_key = os.path.realpath(key)
+        except OSError:
+            real_key = key
+        if key in seen or real_key in seen:
             return
         if kind == "remove" and not (path.exists() or path.is_symlink()):
             return
@@ -16418,6 +16422,7 @@ def add_path_item(items: List[dict], seen: set, category: str, path: Path, desc:
             if not path.is_dir() or path.is_symlink() or not dir_children(path):
                 return
         seen.add(key)
+        seen.add(real_key)
         items.append({"category": category, "kind": kind, "path": path, "desc": desc})
     except OSError:
         pass
@@ -17957,20 +17962,33 @@ def build_uninstall_plan(home: Path, os_name: str) -> dict:
         receipts = find_pkg_receipts()
 
     # 过滤被父目录覆盖的子项
-    remove_paths = [it["path"] for it in items]
+    # 注意：macOS 的 tempfile.gettempdir() 返回 /var/folders/...，而第 6 步 glob 返回
+    # /private/var/folders/...，两者通过符号链接指向同一真实目录。旧代码按字符串比较
+    # “other == it["path"]”，再用 resolve() 后的 is_within() 判定覆盖，会让同一目录的
+    # 两种写法互相判定为被对方覆盖，结果两份都丢弃（例如
+    # T/com.apple.WebKit.WebContent+com.tencent.workbuddy.mac 从未进入删除清单）。
+    # 这里统一按 realpath 去重：同一真实路径只保留最先出现的一项，真正被祖先目录覆盖的才丢弃。
+    def _real_path(p: Path) -> str:
+        try:
+            return os.path.realpath(str(p))
+        except OSError:
+            return str(p)
+
+    real_pairs = [(it, _real_path(it["path"])) for it in items]
     filtered = []
-    for it in items:
+    kept_real = set()
+    for it, real in real_pairs:
+        if real in kept_real:
+            continue
         parent_covered = False
-        for other in remove_paths:
-            if other == it["path"]:
+        for _other, other_real in real_pairs:
+            if other_real == real:
                 continue
-            try:
-                if is_within(it["path"], other) and it["path"] != other:
-                    parent_covered = True
-                    break
-            except Exception:
-                pass
+            if real.startswith(other_real.rstrip(os.sep) + os.sep):
+                parent_covered = True
+                break
         if not parent_covered:
+            kept_real.add(real)
             filtered.append(it)
     items = filtered
 
@@ -17989,6 +18007,22 @@ def build_uninstall_plan(home: Path, os_name: str) -> dict:
         "keychain": keychain_items,
         "receipts": receipts,
     }
+
+
+def is_mac_rebuildable_temp(p: Path) -> bool:
+    """系统临时目录（/private/var/folders、/private/tmp 及当前 TMPDIR）下的残留路径。"""
+    try:
+        real = os.path.realpath(str(p))
+    except OSError:
+        real = str(p)
+    prefixes = ["/private/var/folders/", "/private/tmp/"]
+    try:
+        td = os.path.realpath(tempfile.gettempdir())
+        if td and td != os.sep:
+            prefixes.append(td.rstrip(os.sep) + os.sep)
+    except OSError:
+        pass
+    return any(real.startswith(pre) for pre in prefixes)
 
 
 def print_uninstall_scan(plan: dict) -> None:
@@ -18301,6 +18335,22 @@ def main() -> int:
             print("• 浏览器清理过程中有错误（浏览器未退出会锁库）：")
             for err in b_errs[:20]:
                 print("    - " + err)
+
+        # WorkBuddy 退出或 macOS WebKit 的 XPC 服务收尾时，可能重新创建
+        # /private/var/folders/.../{T,C}/com.apple.WebKit.*+com.tencent.workbuddy.mac 这类临时容器目录，
+        # 紧接其后的复检就会误报“仍有残留”。这里对系统临时目录下的残留再定向重试清理几轮。
+        for _retry in range(3):
+            rebuilt = [it for it in build_uninstall_plan(home, os_name)["items"] if is_mac_rebuildable_temp(it["path"])]
+            if not rebuilt:
+                break
+            progressed = False
+            for it in rebuilt:
+                ok, _err = remove_target(it["path"])
+                if ok:
+                    progressed = True
+            if not progressed:
+                break
+            time.sleep(0.5)
 
         # 复检：本地文件 + CLI/扩展/安装目录 + Shell 配置 + 浏览器账号痕迹
         after = build_uninstall_plan(home, os_name)
