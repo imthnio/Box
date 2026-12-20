@@ -8,6 +8,8 @@
 sh -c 'set -e; if [ "$(id -u)" -eq 0 ]; then run=""; elif command -v sudo >/dev/null 2>&1; then run="sudo"; else echo "请用 root 运行，或先安装 sudo" >&2; exit 1; fi; if ! command -v bash >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then if command -v apk >/dev/null 2>&1; then $run apk add --no-cache bash curl ca-certificates || { v=$(sed -n "s|.*/alpine/\([^/]*\)/main.*|\1|p" /etc/apk/repositories 2>/dev/null | head -n 1); [ -n "$v" ] || { [ -f /etc/alpine-release ] && v="v$(cut -d. -f1,2 /etc/alpine-release)" || v=latest-stable; }; for m in http://dl-cdn.alpinelinux.org/alpine http://mirrors.aliyun.com/alpine http://mirrors.tuna.tsinghua.edu.cn/alpine http://mirror.leaseweb.com/alpine http://mirrors.edge.kernel.org/alpine; do $run apk add --no-cache --repositories-file /dev/null -X "$m/$v/main" -X "$m/$v/community" bash curl ca-certificates && break; done || true; }; elif command -v apt-get >/dev/null 2>&1; then { $run env DEBIAN_FRONTEND=noninteractive apt-get update -qq && $run env DEBIAN_FRONTEND=noninteractive apt-get install -y bash curl ca-certificates; } || true; elif command -v dnf >/dev/null 2>&1; then $run dnf install -y bash curl ca-certificates || true; elif command -v yum >/dev/null 2>&1; then $run yum install -y bash curl ca-certificates || true; elif command -v pacman >/dev/null 2>&1; then $run pacman -Sy --noconfirm bash curl ca-certificates || true; elif command -v zypper >/dev/null 2>&1; then $run zypper --non-interactive install bash curl ca-certificates || true; elif command -v opkg >/dev/null 2>&1; then { $run opkg update && $run opkg install bash curl ca-certificates; } || true; fi; fi; command -v bash >/dev/null 2>&1 || { echo "装不上 bash，请手动安装后再运行" >&2; exit 1; }; command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || { echo "装不上 curl / wget，请手动安装后再运行" >&2; exit 1; }; f=$(mktemp) || exit 1; trap '"'"'rm -f "$f"'"'"' EXIT; trap '"'"'rm -f "$f"; exit 130'"'"' INT; trap '"'"'rm -f "$f"; exit 143'"'"' TERM; dl() { if command -v curl >/dev/null 2>&1; then curl -fsSL --connect-timeout 10 --max-time 60 -o "$1" "$2"; else wget -q -T 30 -O "$1" "$2"; fi; }; ok=""; for u in https://raw.githubusercontent.com/imthnio/Box/main/install.sh https://cdn.jsdelivr.net/gh/imthnio/Box@main/install.sh; do if dl "$f" "$u" && [ -s "$f" ] && head -n 1 "$f" | grep -q "^#!/bin/bash" && grep -q "toolbox-onekey-begin" "$f"; then ok=1; break; fi; : > "$f"; done; [ -n "$ok" ] || { echo "下载失败：两个源都连不上，请检查网络后重试" >&2; exit 1; }; if [ -n "$run" ]; then sudo bash "$f"; else bash "$f"; fi'
 ```
 
+只读预演（`--dry-run` / `--scan`）不会自动安装任何软件，也不修改数据；缺少 Python 3 时会直接提示先安装，只有正式执行清理且确实缺少 Python 3.8+ 时才会自动安装。
+
 ## 配置 Codex CLI（菜单 11）
 
 在菜单输入 `11`，或运行 `fuwuqi codex`。使用 `sudo` 时，默认给发起命令的用户安装和配置。
@@ -15,6 +17,23 @@ sh -c 'set -e; if [ "$(id -u)" -eq 0 ]; then run=""; elif command -v sudo >/dev/
 - 首次使用会先尝试 [OpenAI 官方独立安装器](https://github.com/openai/codex#installing-and-running-codex-cli)，无需预装 Node.js 或 Homebrew。失败后依次尝试可用的 npm、Homebrew 和 GitHub 预编译包。
 - 工具箱会用目标用户的身份运行 `codex --version`。找不到能正常运行的 CLI 时会停止，不写入配置和密钥。已有可用版本时可跳过更新。
 - 写完配置后会用 `codex features list` 检查能否加载配置。首次使用官方账号时，在新终端运行 `codex login` 登录，再运行 `codex`。如果终端找不到命令，直接复制菜单末尾显示的完整路径命令。
+
+## 彻底清理本机 Codex（菜单 12）
+
+「彻底清理本机 Codex」把本机的 Codex CLI / ChatGPT 桌面客户端、本地数据、钥匙串凭证与浏览器里登录过的 ChatGPT / OpenAI 网页账号一并清除。**不可恢复**，执行前会先只读扫描并列出清理范围，再要求输入大写 `YES` 确认。
+
+在工具箱菜单输入 `12`，或直接命令行：
+
+```sh
+fuwuqi codex-clean                  # 先只读扫描，再交互确认后彻底清理
+fuwuqi codex-clean --dry-run        # 只读扫描：列出将清理的内容，不询问用户名、不装软件、不改任何东西
+fuwuqi codex-clean --user <用户名>  # 指定目标用户（默认当前用户 / sudo 的真实用户）
+```
+
+- 卸载 Codex CLI（npm / pnpm / yarn / bun / Homebrew / cargo 及残留可执行文件）与 Codex / ChatGPT 桌面客户端，删除 `~/.codex`、`~/.openai`、Library / XDG 下的全部数据与缓存。
+- 清理 macOS 钥匙串 / Linux Secret Service 中的 Codex / OpenAI / ChatGPT 凭证，以及 Shell 配置里的 `OPENAI_API_KEY`、`CODEX_*` 变量（清理前自动备份配置文件）。
+- 精准清理 Chrome / Edge / Brave / Arc / Firefox / Safari 等浏览器中 `chatgpt.com`、`openai.com` 等域名的 Cookies、保存的密码、历史、IndexedDB、Service Worker 与站点配置。域名按主机名边界匹配，`mychatgpt.com`、`chatgpt.com.evil.cn` 这类仅含子串的无关站点，以及其他网站的登录状态、书签和密码不受影响。
+- 交互执行时还可分别选择是否退出客户端/浏览器、是否清空含痕迹的 Chromium LocalStorage，以及是否清理 Shell 环境变量。
 
 ## dp无限N（菜单 13）
 
@@ -58,7 +77,7 @@ fuwuqi dsh-clean --home /path/to/.dsh   # 指定 DSH_HOME（默认 ~/.dsh 或环
 
 - **清理范围**：`~/.dsh/sessions`、`~/.dsh/storages/session_projcache`、`session_auto_resume*`、`~/.dsh/attachments`、本机记忆目录（`memories` / `memory` / `memory_stores` / `MEMORY.md`）、`workspace.json` 及默认工作区 `~/Documents/deepseek-harness/` 内的项目文件（外部工作区目录仅移出 DSH 列表、不删除原磁盘文件），以及桌面端前端会话缓存（`Local Storage` / `Session Storage` / `blob_storage`）。
 - **严格保留**：`~/.dsh/.credentials.yaml`（API 密钥与凭证）、`~/.dsh/storages/cua_permissions*`（控制电脑权限）、`Computer Use` 助手与系统权限、`profiles` / `plugins`（含 dp无限N）/ `skills` / `AGENTS.md`，以及桌面端 `settings.json` / `Cookies`。
-- **安全细节**：临时引擎使用 `mktemp` 随机文件名（兼容 macOS，避免固定路径被抢占）；拒绝把 `/` 或整个用户家目录当作 `DSH_HOME`；`dsh-spill*` 临时目录只清目标用户自己的；默认工作区内部已注册的子目录不会重复排期导致误报失败。
+- **安全细节**：临时引擎使用 `mktemp` 随机文件名（兼容 macOS，避免固定路径被抢占）；拒绝把 `/` 或整个用户家目录当作 `DSH_HOME`；拒绝 `DSH_HOME` 与默认工作区 `~/Documents/deepseek-harness/` 互相包含（否则清空工作区时会把凭证/插件/Profiles 一起误删，请把 `DSH_HOME` 设在默认工作区之外，例如 `~/.dsh`）；`dsh-spill*` 临时目录只清目标用户自己的；默认工作区内部已注册的子目录不会重复排期导致误报失败。
 - **回归测试**：`bash tests/test_dsh_clean.sh` 在临时 HOME 沙箱里构造 DSH 会话、记忆、附件、默认/外部工作区与桌面端缓存，验证清理范围、保留项、预演不删数据、`--keep-workspace-files`、危险路径拒绝，全程不触碰真实 `~/.dsh` 与进程。
 
 ## Workbuddy开启无限N（菜单 15）

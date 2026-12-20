@@ -781,9 +781,14 @@ run_as_user() {
 }
 
 ensure_python3() {
-    local ans_rc=0 run=""
+    local ans_rc=0 run="" no_install=0
+    [ "${1:-}" = "--no-install" ] && no_install=1
     if command -v python3 >/dev/null 2>&1; then
         return 0
+    fi
+    if [ "$no_install" -eq 1 ]; then
+        say_err "没有检测到 python3；只读扫描/预演不会自动安装软件，请先安装 python3 后重试。"
+        return 1
     fi
     say_warn "没有检测到 python3（写入配置和底部额度栏脚本需要 python3）。"
     ask_yes "现在自动安装 python3 吗？[Y/n]: " 1
@@ -2193,7 +2198,11 @@ clean_ai_clients() {
         return 1
     fi
 
-    ensure_python3 || return 1
+    if [ "$scan_only" -eq 1 ]; then
+        ensure_python3 --no-install || return 1
+    else
+        ensure_python3 || return 1
+    fi
     py_bin="$(command -v python3)"
 
     py_script="$(mktemp "${TMPDIR:-/tmp}/fuwuqi_ai_clean.XXXXXX")" || {
@@ -3633,11 +3642,12 @@ PY_CLEAN_AI_CLIENTS
 
 # ==================== 5. 清理本机垃圾 ====================
 clean_system_junk() {
-    local py_bin="" py_script="" rc=0 non_interactive=0
+    local py_bin="" py_script="" rc=0 non_interactive=0 read_only=0
     local arg=""
     for arg in "$@"; do
         case "$arg" in
-            --scan|--safe|--top|--disk) non_interactive=1 ;;
+            --scan|--top|--disk) non_interactive=1; read_only=1 ;;
+            --safe) non_interactive=1 ;;
         esac
     done
 
@@ -3646,7 +3656,11 @@ clean_system_junk() {
         return 1
     fi
 
-    ensure_python3 || return 1
+    if [ "$read_only" -eq 1 ]; then
+        ensure_python3 --no-install || return 1
+    else
+        ensure_python3 || return 1
+    fi
     py_bin="$(command -v python3)"
 
     py_script="$(mktemp "${TMPDIR:-/tmp}/fuwuqi_junk_clean.XXXXXX")" || {
@@ -11488,7 +11502,8 @@ purge_codex_all() {
         elif [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && id "$SUDO_USER" >/dev/null 2>&1; then
             default_user="$SUDO_USER"
         fi
-        if [ "$dry_run" -eq 1 ] && [ ! -t 0 ]; then
+        # --dry-run 是纯只读预演：始终用默认用户，不在终端里停下来询问用户名
+        if [ "$dry_run" -eq 1 ]; then
             user="$default_user"
         else
             read -rp "要清理哪个用户下的 Codex / ChatGPT 痕迹？[默认 ${default_user}]: " user || return 1
@@ -11514,7 +11529,11 @@ purge_codex_all() {
         return 1
     fi
 
-    ensure_python3 || return 1
+    if [ "$dry_run" -eq 1 ]; then
+        ensure_python3 --no-install || return 1
+    else
+        ensure_python3 || return 1
+    fi
     py_bin="$(command -v python3)"
 
     # 写入临时 Python 扫描/清理引擎
@@ -11602,23 +11621,45 @@ def path_size(path: Path) -> int:
         return 0
 
 
+def _domain_boundary_hit(low: str, dom: str) -> bool:
+    """按主机名边界匹配：允许子域、URL、LevelDB origin 目录（下划线分隔），拒绝仅含子串的无关站点。"""
+    host_chars = "abcdefghijklmnopqrstuvwxyz0123456789"
+    start = 0
+    n = len(low)
+    while True:
+        idx = low.find(dom, start)
+        if idx < 0:
+            return False
+        before = low[idx - 1] if idx > 0 else ""
+        end = idx + len(dom)
+        after = low[end] if end < n else ""
+        before_ok = (not before) or (before not in host_chars and before != "-")
+        after_ok = (not after) or (after not in host_chars and after not in ".-")
+        if before_ok and after_ok:
+            return True
+        start = idx + 1
+
+
 def host_matches(text: str) -> bool:
     if not text:
         return False
     low = text.lower()
-    for dom in TARGET_DOMAINS:
-        if dom in low:
-            return True
-    return False
+    if "://" in low:
+        # URL 只看主机名，避免查询参数 / 路径里出现目标域名就误删无关站点
+        try:
+            from urllib.parse import urlsplit
+
+            host = urlsplit(low).hostname or ""
+            if host:
+                return any(_domain_boundary_hit(host, dom) for dom in TARGET_DOMAINS)
+        except ValueError:
+            pass
+    return any(_domain_boundary_hit(low, dom) for dom in TARGET_DOMAINS)
 
 
 def sql_like_clause(col: str) -> tuple[str, list[str]]:
-    parts = []
-    params = []
-    for dom in TARGET_DOMAINS:
-        parts.append(f"LOWER({col}) LIKE ?")
-        params.append(f"%{dom}%")
-    return "(" + " OR ".join(parts) + ")", params
+    """SQLite 侧复用同一套边界匹配（连接上需注册 box_host_matches 函数）。"""
+    return f"box_host_matches({col})", []
 
 
 def find_codex_binaries(home: Path) -> list[Path]:
@@ -11952,6 +11993,11 @@ def sqlite_clean_table(db_path: Path, table_col_specs: list[tuple[str, list[str]
     try:
         uri = f"file:{db_path}?mode=ro" if dry_run else str(db_path)
         conn = sqlite3.connect(uri, uri=dry_run, timeout=5.0)
+        conn.create_function(
+            "box_host_matches",
+            1,
+            lambda value: 1 if isinstance(value, str) and host_matches(value) else 0,
+        )
         cur = conn.cursor()
         cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
         existing_tables = {r[0] for r in cur.fetchall()}
@@ -13955,7 +14001,11 @@ clean_dsh_chats() {
         return 1
     fi
 
-    ensure_python3 || return 1
+    if [ "$dry_run" -eq 1 ]; then
+        ensure_python3 --no-install || return 1
+    else
+        ensure_python3 || return 1
+    fi
     py_bin="$(command -v python3)"
 
     local engine_py=""
@@ -13970,7 +14020,6 @@ Strictly preserves API credentials, computer-use / system permissions, profiles,
 """
 from __future__ import annotations
 
-import glob
 import json
 import os
 import pwd
@@ -14329,6 +14378,21 @@ def main() -> int:
             return 2
     except OSError:
         pass
+
+    # 默认工作区（~/Documents/deepseek-harness）内的其他子目录会被当作 DSH 工作区项目清理；
+    # 若 DSH_HOME 设在默认工作区之内/之外重叠，必须拒绝，否则会把凭证、插件、Profiles 一起删掉。
+    if not keep_ws_files:
+        try:
+            default_ws_root = (home_dir / "Documents" / "deepseek-harness").resolve()
+            if is_within(dsh_home, default_ws_root) or is_within(default_ws_root, dsh_home):
+                print(
+                    f"DSH 目录不合法：{dsh_home}（与默认工作区 {default_ws_root} 重叠，"
+                    "清理工作区项目时会误删 DSH 凭证/插件/Profiles；请把 DSH_HOME 设在默认工作区之外，例如 ~/.dsh）",
+                    file=sys.stderr,
+                )
+                return 2
+        except OSError:
+            pass
 
     plan = collect_plan(home_dir, dsh_home, os_name, keep_ws_files, uid)
     items = plan["items"]
@@ -16289,7 +16353,6 @@ wbx_make_engine() {
 """WorkBuddy 维护引擎：彻底卸载 / 只清历史项目与本机聊天痕迹（保留个性化设置与 API 凭证）。"""
 from __future__ import annotations
 
-import fnmatch
 import glob
 import json
 import os
@@ -16303,7 +16366,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -16931,20 +16993,45 @@ SHELL_ENV_PATTERNS = (
 )
 
 
+def _domain_boundary_hit(low: str, dom: str) -> bool:
+    """按主机名边界匹配：允许子域、URL、LevelDB origin 目录（下划线分隔），拒绝仅含子串的无关站点。"""
+    host_chars = "abcdefghijklmnopqrstuvwxyz0123456789"
+    start = 0
+    n = len(low)
+    while True:
+        idx = low.find(dom, start)
+        if idx < 0:
+            return False
+        before = low[idx - 1] if idx > 0 else ""
+        end = idx + len(dom)
+        after = low[end] if end < n else ""
+        before_ok = (not before) or (before not in host_chars and before != "-")
+        after_ok = (not after) or (after not in host_chars and after not in ".-")
+        if before_ok and after_ok:
+            return True
+        start = idx + 1
+
+
 def host_matches(text: str) -> bool:
     if not text:
         return False
     low = text.lower()
-    return any(dom in low for dom in TARGET_DOMAINS)
+    if "://" in low:
+        # URL 只看主机名，避免查询参数 / 路径里出现目标域名就误删无关站点
+        try:
+            from urllib.parse import urlsplit
+
+            host = urlsplit(low).hostname or ""
+            if host:
+                return any(_domain_boundary_hit(host, dom) for dom in TARGET_DOMAINS)
+        except ValueError:
+            pass
+    return any(_domain_boundary_hit(low, dom) for dom in TARGET_DOMAINS)
 
 
 def sql_like_clause(col: str) -> Tuple[str, list]:
-    parts = []
-    params = []
-    for dom in TARGET_DOMAINS:
-        parts.append(f"LOWER({col}) LIKE ?")
-        params.append(f"%{dom}%")
-    return "(" + " OR ".join(parts) + ")", params
+    """SQLite 侧复用同一套边界匹配（连接上需注册 box_host_matches 函数）。"""
+    return f"box_host_matches({col})", []
 
 
 def sqlite_clean_table(db_path: Path, table_col_specs: List[Tuple[str, List[str]]], dry_run: bool) -> Tuple[int, str]:
@@ -16956,6 +17043,11 @@ def sqlite_clean_table(db_path: Path, table_col_specs: List[Tuple[str, List[str]
     try:
         uri = f"file:{db_path}?mode=ro" if dry_run else str(db_path)
         conn = sqlite3.connect(uri, uri=dry_run, timeout=5.0)
+        conn.create_function(
+            "box_host_matches",
+            1,
+            lambda value: 1 if isinstance(value, str) and host_matches(value) else 0,
+        )
         cur = conn.cursor()
         if not dry_run:
             try:
@@ -18172,8 +18264,6 @@ def bootout_launch_agents(paths: List[Path], uid: int, target_user: str) -> None
 
 def system_clean_macos(target_user: str, uid: int, apps: List[Path], prefs_domains: List[str], receipt_ids: List[str], keychain_items: List[dict]) -> Tuple[int, List[str]]:
     notes: List[str] = []
-    if not TEST_ROOT and apps and shutil.which("osascript"):
-        pass
     if TEST_ROOT:
         return 0, notes
     # 1) 先 unregister LaunchServices，再让 defaults/TCC/pkgutil/security 逐项清理。
@@ -18527,7 +18617,15 @@ purge_workbuddy_all() {
         return 1
     fi
     os_name="$(uname -s 2>/dev/null || echo unknown)"
-    py_bin="$(ddy_ensure_python "$user" 2>/dev/null || true)"
+    # 只读预演绝不触发系统装包；只有正式执行且确实缺少 Python 3.8+ 时才自动安装
+    py_bin="$(ddy_find_python "$user" 2>/dev/null || true)"
+    if [ -z "$py_bin" ]; then
+        if [ "$dry_run" -eq 1 ]; then
+            say_err "需要 Python 3.8+ 才能运行 WorkBuddy 只读扫描；只读预演不会自动安装软件，请先安装 python3 后重试。"
+            return 1
+        fi
+        py_bin="$(ddy_ensure_python "$user" 2>/dev/null || true)"
+    fi
     if [ -z "$py_bin" ]; then
         say_err "需要 Python 3.8+ 才能运行 WorkBuddy 维护引擎，请先安装 python3。"
         return 1
@@ -18676,7 +18774,15 @@ clean_workbuddy_history() {
         return 1
     fi
     os_name="$(uname -s 2>/dev/null || echo unknown)"
-    py_bin="$(ddy_ensure_python "$user" 2>/dev/null || true)"
+    # 只读预演绝不触发系统装包；只有正式执行且确实缺少 Python 3.8+ 时才自动安装
+    py_bin="$(ddy_find_python "$user" 2>/dev/null || true)"
+    if [ -z "$py_bin" ]; then
+        if [ "$dry_run" -eq 1 ]; then
+            say_err "需要 Python 3.8+ 才能运行 WorkBuddy 只读扫描；只读预演不会自动安装软件，请先安装 python3 后重试。"
+            return 1
+        fi
+        py_bin="$(ddy_ensure_python "$user" 2>/dev/null || true)"
+    fi
     if [ -z "$py_bin" ]; then
         say_err "需要 Python 3.8+ 才能运行 WorkBuddy 历史清理引擎，请先安装 python3。"
         return 1
