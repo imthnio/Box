@@ -95,23 +95,33 @@ fuwuqi ddy --no-watcher           # 本次成功部署后不安装后台自动�
 
 ## 彻底卸载 WorkBuddy（菜单 16）
 
-「彻底卸载 WorkBuddy」用于把本机 WorkBuddy 连同应用副本、全部项目、个人数据、API/登录凭证、缓存、日志、后台痕迹一并删除，目标是复检后不残留任何 WorkBuddy 痕迹。**不可恢复**，执行前会先列出完整删除清单。
+「彻底卸载 WorkBuddy」把本机 WorkBuddy 连同应用副本、已安装的 CLI/扩展、全部项目、个人数据、API/登录凭证、缓存、日志、后台痕迹、Shell 环境变量，以及浏览器里登录过的 WorkBuddy / CodeBuddy 网页账号一并删除，目标是复检后不残留任何 WorkBuddy 痕迹。**不可恢复**，执行前会先列出完整删除清单。
 
 在工具箱菜单输入 `16`，或直接命令行：
 
 ```sh
 fuwuqi wb-uninstall                 # 先预览，再交互确认后彻底卸载
-fuwuqi wb-uninstall --dry-run       # 只读扫描：列出全部将删除项，不删任何东西
-fuwuqi wb-uninstall --yes           # 免确认直接执行（仍先打印预览）
+fuwuqi wb-uninstall --dry-run       # 只读扫描：列出全部将删除项（含浏览器登录账号与 Shell 变量），不改任何东西
+fuwuqi wb-uninstall --yes           # 免确认直接执行（仍先打印预览；默认同时退出浏览器并清空相关 LocalStorage）
 fuwuqi wb-uninstall --user <用户名> # 指定 WorkBuddy 所属用户（默认当前用户 / sudo 的真实用户）
+fuwuqi wb-uninstall --keep-browsers # 不自动退出正在运行的浏览器（数据库被占用时会如实报告残留）
+fuwuqi wb-uninstall --keep-local-storage   # 保留含 WorkBuddy 痕迹的 Chromium LocalStorage/SessionStorage
+fuwuqi wb-uninstall --keep-shell-env       # 保留 ~/.zshrc、~/.bashrc 等里的 WORKBUDDY_* / WBX_* 变量
 ```
 
-- **删除应用本体**：`/Applications/WorkBuddy.app`、`WorkBuddy AI.app`、`WorkBuddyAI.app`、`~/Applications` 与 `/Users/Shared` 下的 WorkBuddy 应用副本，以及 `~/.Trash` 里残留的 WorkBuddy.app；先注销 LaunchServices 注册再删文件。
-- **删除全部数据与项目**：`~/.workbuddy`、`~/.workbuddy-ai`、`~/.workbuddy-cn`、`~/.workbuddy-key-fallback` 等 `~/.workbuddy*` 全部内容（聊天、项目、SQLite、设置、auth/API、登录凭证、插件、Skills、记忆、缓存）；`~/WorkBuddy`、`~/WorkBuddy AI`、`~/WorkBuddyAI` 默认工作区里的生成项目；本工具箱的 Workbuddy开启无限N 缓存、状态、PID、日志与后台守护（含旧版 LaunchAgent）。
-- **删除 macOS 用户级痕迹**：`~/Library/Application Support` 下 `WorkBuddy`、`WorkBuddyPatcher`、`com.tencent.workbuddy*`；`Caches`、`HTTPStorages`、`WebKit`、`Containers`、`Application Scripts`、`Saved Application State`、`Cookies`、`Group Containers`、`Logs`、`Preferences`（含 ByHost）、WorkBuddy 的 LaunchAgents、最近文稿记录（sfl4）、废纸篓副本。系统级 `/Library` 与 `/Users/Shared` 的 WorkBuddy 残留、临时目录里的 WorkBuddy 套接字/附件也会清理（`/Library` 需 root，工具箱主菜单本身以 root 运行）。
-- **删除凭证与系统记录**：macOS 钥匙串中 service/account 含 `workbuddy` 的通用/互联网密码凭证（只读元数据匹配，不输出密钥内容）、`pkgutil` 安装收据、`defaults` 偏好缓存、`tccutil reset All` 对应的隐私授权；Linux 上清理 XDG 数据/缓存/配置。
+- **删除应用本体与本机已安装软件**：`/Applications/WorkBuddy.app`、`WorkBuddy AI.app`、`WorkBuddyAI.app`、`~/Applications` 与 `/Users/Shared` 下的 WorkBuddy 应用副本，以及 `~/.Trash` 里残留的 WorkBuddy.app；先注销 LaunchServices 注册再删文件。同时卸载全局 npm / pnpm / yarn / bun / volta / nvm / fnm / asdf 里的 `workbuddy-cli`、`@workbuddy/cli`、`@workbuddy/cli-vnext`、名称含 `workbuddy` 的 `@workbuddy/*` 包与 `@tencent-ai/workbuddy-*` 包，删除 `workbuddy` / `workbuddy-cli` / `workbuddy-ai` 命令入口与确属 WorkBuddy CLI 的 `wb` 短别名，清理 Homebrew `Caskroom` / `Cellar` / `opt`、`/opt/WorkBuddy`、`/usr/local/lib` 等系统安装目录，以及 VS Code / Cursor / Windsurf / Trae 等编辑器里的 `*workbuddy*` 扩展和 Linux 桌面项 / 自启动 / 回收站残留；无关的 `wb` 命令、其他 npm 包与扩展不会动。
+- **删除全部数据与项目**：`~/.workbuddy`、`~/.workbuddy-ai`、`~/.workbuddy-cn`、`~/.workbuddy-key-fallback`、`~/.workbuddy-cli`（CLI 的 `auth.json` 与 sessions）等 `~/.workbuddy*` 全部内容（聊天、项目、SQLite、设置、auth/API、登录凭证、插件、Skills、记忆、缓存）；`~/WorkBuddy`、`~/WorkBuddy AI`、`~/WorkBuddyAI` 默认工作区里的生成项目；本工具箱的 Workbuddy开启无限N 缓存、状态、PID、日志与后台守护（含旧版 LaunchAgent）。
+- **删除 macOS 用户级痕迹**：`~/Library/Application Support` 下 `WorkBuddy`、`WorkBuddyPatcher`、`com.tencent.workbuddy*`；`Caches`、`HTTPStorages`、`WebKit`、`Containers`、`Application Scripts`、`Saved Application State`、`Cookies`、`Group Containers`、`Logs`、`Preferences`（含 ByHost）、WorkBuddy 的 LaunchAgents、最近文稿记录（sfl4）、废纸篓副本；`/private/var/folders` 下 `*workbuddy*` 系统临时缓存。系统级 `/Library` 与 `/Users/Shared` 的 WorkBuddy 残留、临时目录里的 WorkBuddy 套接字/附件也会清理（`/Library` 需 root，工具箱主菜单本身以 root 运行）。
+- **删除凭证与系统记录**：macOS 钥匙串中 service/account/server 含 `workbuddy`、`codebuddy`、`copilot.tencent.com`、`copilot-staging.qq.com` 等的通用/互联网密码（含 WorkBuddy Safe Storage 加密密钥与浏览器保存的 SSO 密码，只读元数据匹配，不输出密钥内容）；Linux 上 `secret-tool` 对应条目；`pkgutil` 安装收据、`defaults` 偏好缓存、`tccutil reset All` 对应的隐私授权；Linux 上清理 XDG 数据/缓存/配置。
+- **清理 Shell 环境变量与 API 密钥**：删除 `~/.zshrc`、`~/.zprofile`、`~/.zshenv`、`~/.bashrc`、`~/.bash_profile`、`~/.bash_login`、`~/.profile`、fish `config.fish` 中 `WORKBUDDY_*`、`WBX_*`、`WORK_BUDDY_*` 开头的 API 密钥/环境变量行（例如 `WORKBUDDY_API_KEY`），其它 PATH、别名与无关变量原样保留；**故意不保留含密钥的备份文件**。`--keep-shell-env` 可跳过。
+- **清理网页中登录的账号（参考菜单 12 Codex 清理的浏览器精准清理方式）**：扫描 Chrome / Chrome Beta / Canary / Dev / Chromium / Edge / Brave / Arc / Vivaldi / Opera / Opera GX / Dia / Comet / Thorium 与 Firefox / Zen / LibreWolf / Waterfox，以及 macOS Safari：
+  - 精准删除 `workbuddy.cn`、`workbuddy.ai`、`workbuddy.link`、`codebuddy.cn`、`codebuddy.ai`、`copilot.tencent.com`、`copilot-staging.tencent.com`、`staging-copilot.tencent.com`、`copilot-staging.qq.com`、`staging-copilot.qq.com`、`staging-codebuddy.tencent.com` 等域名的 Cookies（含 SSO 登录态）、保存的密码（Chromium `Login Data` 与 Firefox `logins.json`）、历史记录、下载记录、搜索词、站点权限、QuotaManager / SharedStorage / DIPS / Reporting / Trust Tokens、IndexedDB / databases / File System / Service Worker CacheStorage、Firefox `storage/default` 与 HSTS 状态、Safari BinaryCookies / HSTS.plist / WebsiteData 站点目录 / History.db / Cache.db；JSON 配置（Preferences、Network Persistent State、TransportSecurity）只摘除命中域名的键。其它网站的登录状态、Cookies、保存的密码、书签与历史不受影响。`workbuddy.com` 是同名的美国会计公司网站，**故意不在清理范围**。
+  - Chromium 的 `Local Storage` / `Session Storage` 是所有网站共用的 LevelDB，发现 WorkBuddy / CodeBuddy 痕迹时默认整目录清空（不影响 Cookies，但可能重置其他网站的前端本地草稿/偏好）；`--keep-local-storage` 可保留，此时复检会如实报告残留并返回非零。
+  - `--yes` 模式下默认自动退出正在运行的浏览器以释放 Cookies/SQLite 锁（可用 `--keep-browsers` 禁止）；交互模式下会逐项询问。数据库被占用或 Safari 受 macOS「完全磁盘访问」限制时会明确列出残留/手动处理路径并非零退出，不会假装已清干净。
+  - 浏览器 SQLite 清理启用 `PRAGMA secure_delete=ON` 并在提交后截断 WAL，避免已删 Cookie/密码明文残留在数据库空闲页。
 - **外部登记目录安全策略**：如果 WorkBuddy 历史中登记过用户自己的外部代码目录（如 `~/code/myproject`），它不属于 WorkBuddy 生成的数据。卸载只删除数据库中的登记、不删除这些外部原始代码，并在预览和结果中明确列出；`~/WorkBuddy` 下生成的项目文件则全部删除。
-- **复检**：卸载完成后重新扫描应用、`~/.workbuddy*`、默认工作区、Library、临时目录与凭证；仍有残留会逐项列出并返回非零。全程只使用 Python 标准库。
+- **复检**：卸载完成后重新扫描应用/CLI/扩展/安装目录、`~/.workbuddy*`、默认工作区、Library、临时目录、钥匙串、Shell 配置与上述所有浏览器数据库；仍有残留会逐项列出并返回非零。全程只使用 Python 标准库。
+- **与菜单 12 的关系**：菜单 12「彻底清理本机 Codex」清的是 Codex CLI / ChatGPT 桌面端、Keychain 与 chatgpt.com / openai.com 浏览器数据；菜单 16 沿用同一套浏览器精准清理框架（Chromium / Firefox / Safari 的 Cookies、保存的密码、历史、站点存储与 HSTS），换成 WorkBuddy 的软件清单与域名，并额外覆盖全局 CLI 包、编辑器扩展、Shell `WORKBUDDY_*` 环境变量与 `secure_delete` 安全擦除。
 
 ## 清理 WorkBuddy 历史项目（菜单 17）
 

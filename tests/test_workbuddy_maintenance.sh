@@ -36,9 +36,11 @@ check "菜单提示范围已更新为 0-17" "grep -q '请选择 \\[0-17\\]' '$SO
 CLOSE_CALLS=0
 LAUNCH_CALLS=0
 WATCH_REMOVE_CALLS=0
+CLOSE_BROWSER_CALLS=0
 ddy_close_workbuddy() { CLOSE_CALLS=$((CLOSE_CALLS + 1)); return 0; }
 ddy_launch_workbuddy() { LAUNCH_CALLS=$((LAUNCH_CALLS + 1)); return 0; }
 ddy_watch_remove() { WATCH_REMOVE_CALLS=$((WATCH_REMOVE_CALLS + 1)); return 0; }
+wbx_close_browsers() { CLOSE_BROWSER_CALLS=$((CLOSE_BROWSER_CALLS + 1)); return 0; }
 
 echo "== 构建隔离 WorkBuddy 全量痕迹夹具 =="
 W="$HOME/.workbuddy"
@@ -245,6 +247,234 @@ CLOSE_BEFORE=$CLOSE_CALLS
 clean_workbuddy_history --yes --no-restart > "$WORK/history-clean-again.out" 2>&1
 check "再次清理判定已是干净状态、幂等且不再关闭客户端" "[ $? -eq 0 ] && grep -q '当前已是.*干净状态' '$WORK/history-clean-again.out' && [ '$CLOSE_CALLS' -eq '$CLOSE_BEFORE' ]"
 
+echo "== 构建菜单16 新增夹具：已安装 CLI/扩展/系统安装目录/Shell 密钥/浏览器网页账号 =="
+# A) 已安装的 WorkBuddy CLI、全局 npm 包、编辑器扩展、Homebrew 与系统安装目录
+mkdir -p "$HOME/.local/bin" "$HOME/.bun/bin" "$HOME/.npm-global/lib/node_modules/workbuddy-cli/bin" \
+  "$HOME/.npm-global/lib/node_modules/@workbuddy/cli/bin" "$HOME/.npm-global/lib/node_modules/unrelated-tool" \
+  "$HOME/.vscode/extensions/tencent.workbuddy-ai-1.2.3" "$HOME/.vscode/extensions/other.ext-9.9.9" \
+  "$ROOT/opt/homebrew/Caskroom/workbuddy/1.0.0" "$ROOT/opt/homebrew/Caskroom/other-cask/1.0" \
+  "$ROOT/usr/local/lib/node_modules/@tencent-ai/workbuddy-cloud-sdk" "$ROOT/usr/local/bin" "$ROOT/opt/WorkBuddy"
+printf '#!/usr/bin/env node\n// workbuddy-cli entry\n' > "$HOME/.local/bin/workbuddy"; chmod +x "$HOME/.local/bin/workbuddy"
+printf '#!/bin/sh\nexec workbuddy "$@"\n' > "$HOME/.local/bin/wb"; chmod +x "$HOME/.local/bin/wb"
+printf 'UNRELATED_WB_KEEP\n' > "$HOME/.local/bin/wb-unrelated"; chmod +x "$HOME/.local/bin/wb-unrelated"
+printf 'WB_CLI_SOURCE_SHOULD_GO\n' > "$HOME/.npm-global/lib/node_modules/workbuddy-cli/bin/workbuddy.mjs"
+printf 'WB_SCOPE_CLI_SHOULD_GO\n' > "$HOME/.npm-global/lib/node_modules/@workbuddy/cli/bin/wb"
+printf 'UNRELATED_NPM_KEEP\n' > "$HOME/.npm-global/lib/node_modules/unrelated-tool/index.js"
+printf 'EXT_WORKBUDDY_SHOULD_GO\n' > "$HOME/.vscode/extensions/tencent.workbuddy-ai-1.2.3/extension.js"
+printf 'EXT_OTHER_KEEP\n' > "$HOME/.vscode/extensions/other.ext-9.9.9/extension.js"
+printf 'BREW_CASK_SHOULD_GO\n' > "$ROOT/opt/homebrew/Caskroom/workbuddy/1.0.0/app"
+printf 'BREW_OTHER_KEEP\n' > "$ROOT/opt/homebrew/Caskroom/other-cask/1.0/app"
+printf 'TENCENT_SDK_SHOULD_GO\n' > "$ROOT/usr/local/lib/node_modules/@tencent-ai/workbuddy-cloud-sdk/index.js"
+printf '#!/bin/sh\necho workbuddy\n' > "$ROOT/usr/local/bin/workbuddy"; chmod +x "$ROOT/usr/local/bin/workbuddy"
+printf 'SYSTEM_OPT_SHOULD_GO\n' > "$ROOT/opt/WorkBuddy/main.js"
+printf 'BUN_BIN_SHOULD_GO\n' > "$HOME/.bun/bin/workbuddy"; chmod +x "$HOME/.bun/bin/workbuddy"
+
+# B) Shell 配置中的 WorkBuddy API 密钥与环境变量（应删除命中行、保留其他行、不留含密钥备份）
+cat > "$HOME/.zshrc" <<'ZSHRC'
+export PATH="/opt/other/bin:$PATH"
+export WORKBUDDY_API_KEY="wb-secret-key-should-go"
+export WORKBUDDY_SHOW_REASONING=1
+export UNRELATED_API_KEY="keep-me"
+alias ll='ls -la'
+ZSHRC
+printf 'export WBX_SESSION_TOKEN=wbx-secret-should-go\nexport EDITOR=vim\n' > "$HOME/.bashrc"
+
+# C/D/E) 浏览器夹具：Chrome / Firefox / Safari（含其它网站数据，必须完整保留）
+python3 - "$HOME" <<'PYFIXBROWSER'
+import json, plistlib, sqlite3, sys
+from pathlib import Path
+
+home = Path(sys.argv[1])
+
+def mkdirs(*paths):
+    for p in paths:
+        Path(p).mkdir(parents=True, exist_ok=True)
+
+def w(path, text):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(text, encoding="utf-8")
+
+# ---------- Chrome Default ----------
+chrome = home / "Library/Application Support/Google/Chrome"
+ch = chrome / "Default"
+mkdirs(ch / "Network",
+       ch / "IndexedDB/https_www.workbuddy.cn_0.indexeddb.leveldb",
+       ch / "IndexedDB/https_example.org_0.indexeddb.leveldb",
+       ch / "Service Worker/CacheStorage/https_www.workbuddy.cn_abc",
+       ch / "Service Worker/CacheStorage/https_example.org_abc",
+       ch / "Local Storage/leveldb", ch / "Session Storage",
+       ch / "Cache/Cache_Data", ch / "Code Cache")
+w(ch / "IndexedDB/https_www.workbuddy.cn_0.indexeddb.leveldb/CURRENT", "workbuddy idb\n")
+w(ch / "IndexedDB/https_example.org_0.indexeddb.leveldb/CURRENT", "KEEP_IDB\n")
+w(ch / "Service Worker/CacheStorage/https_www.workbuddy.cn_abc/index.txt", "https://www.workbuddy.cn/\n")
+w(ch / "Service Worker/CacheStorage/https_example.org_abc/index.txt", "https://example.org/\n")
+(ch / "Local Storage/leveldb/000003.log").write_bytes(b"\x00\x01_https://www.workbuddy.cn\x00wb-secret-localstorage\x00")
+(ch / "Session Storage/000003.log").write_bytes(b"\x00_https://sso.codebuddy.cn\x00session-secret\x00")
+w(ch / "Cache/Cache_Data/entry.bin", "cached workbuddy response\n")
+w(ch / "Code Cache/code.bin", "cached workbuddy js\n")
+
+c = sqlite3.connect(str(ch / "Network/Cookies"))
+c.executescript("CREATE TABLE cookies(host_key TEXT, name TEXT, value TEXT);")
+c.executemany("INSERT INTO cookies VALUES (?,?,?)", [
+    (".workbuddy.cn", "wb_session", "COOKIE_SECRET_WB_SHOULD_GO"),
+    ("www.workbuddy.cn", "wb_ui", "COOKIE_UI_SECRET_SHOULD_GO"),
+    (".codebuddy.cn", "cb_session", "COOKIE_CB_SECRET_SHOULD_GO"),
+    ("sso.copilot.tencent.com", "copilot_sess", "COOKIE_COPILOT_SECRET_SHOULD_GO"),
+    ("sso.codebuddy.cn", "sso_sess", "COOKIE_SSO_SECRET_SHOULD_GO"),
+    (".example.org", "keep_sess", "EXAMPLE_COOKIE_KEEP"),
+])
+c.commit(); c.close()
+c = sqlite3.connect(str(ch / "Cookies"))
+c.executescript("CREATE TABLE cookies(host_key TEXT, name TEXT, value TEXT);")
+c.executemany("INSERT INTO cookies VALUES (?,?,?)", [
+    ("api.workbuddy.cn", "wb_api", "COOKIE_LEGACY_SECRET_SHOULD_GO"),
+    (".example.org", "legacy_keep", "EXAMPLE_LEGACY_COOKIE_KEEP"),
+])
+c.commit(); c.close()
+
+c = sqlite3.connect(str(ch / "History"))
+c.executescript("""
+CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT);
+CREATE TABLE visits(id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER);
+CREATE TABLE downloads(id INTEGER PRIMARY KEY, tab_url TEXT, site_url TEXT, referrer TEXT);
+CREATE TABLE downloads_url_chains(id INTEGER PRIMARY KEY, url TEXT);
+CREATE TABLE keyword_search_terms(keyword_id INTEGER, term TEXT, normalized_term TEXT);
+""")
+c.executemany("INSERT INTO urls VALUES (?,?,?)", [
+    (1, "https://www.workbuddy.cn/chat/HISTORY_SECRET_WB", "WorkBuddy secret chat"),
+    (2, "https://www.codebuddy.cn/login/HISTORY_SECRET_CB", "CodeBuddy login"),
+    (3, "https://sso.copilot.tencent.com/oauth", "Copilot SSO"),
+    (4, "https://example.org/docs", "KEEP_HISTORY"),
+])
+c.executemany("INSERT INTO visits VALUES (?,?,?)", [(1,1,100),(2,2,200),(3,3,300),(4,4,400)])
+c.executemany("INSERT INTO downloads VALUES (?,?,?,?)", [
+    (1, "https://www.workbuddy.cn/download/secret-installer.dmg", "https://www.workbuddy.cn", "https://www.workbuddy.cn"),
+    (2, "https://example.org/keep.zip", "https://example.org", "https://example.org"),
+])
+c.executemany("INSERT INTO downloads_url_chains VALUES (?,?)", [(1, "https://www.workbuddy.cn/download/secret-installer.dmg"), (2, "https://example.org/keep.zip")])
+c.executemany("INSERT INTO keyword_search_terms VALUES (?,?,?)", [(1, "www.workbuddy.cn secret query", "www.workbuddy.cn secret query"), (2, "example.org keep query", "example.org keep query")])
+c.commit(); c.close()
+
+c = sqlite3.connect(str(ch / "Login Data"))
+c.executescript("CREATE TABLE logins(origin_url TEXT, action_url TEXT, signon_realm TEXT, username_value TEXT, password_value BLOB);")
+c.executemany("INSERT INTO logins VALUES (?,?,?,?,?)", [
+    ("https://www.workbuddy.cn/login", "https://www.workbuddy.cn/login", "https://www.workbuddy.cn", "wb-user@example.org", b"SAVED_PASSWORD_SECRET_WB"),
+    ("https://sso.copilot.tencent.com/login", "https://sso.copilot.tencent.com/login", "https://sso.copilot.tencent.com", "copilot-user", b"SAVED_PASSWORD_COPILOT"),
+    ("https://example.org/login", "https://example.org/login", "https://example.org", "keep-user", b"KEEP_PASSWORD"),
+])
+c.commit(); c.close()
+
+c = sqlite3.connect(str(ch / "QuotaManager"))
+c.executescript("CREATE TABLE buckets(storage_key TEXT, host TEXT);")
+c.executemany("INSERT INTO buckets VALUES (?,?)", [("https://www.workbuddy.cn", "www.workbuddy.cn"), ("https://example.org", "example.org")])
+c.commit(); c.close()
+
+w(ch / "Preferences", json.dumps({
+    "profile": {"content_settings": {"exceptions": {"cookies": {
+        "https://www.workbuddy.cn:443,*": {"setting": 1},
+        "https://codebuddy.cn:443,*": {"setting": 1},
+        "https://example.org:443,*": {"setting": 1},
+    }}}},
+    "keep_top_level": "KEEP_PREF",
+}, ensure_ascii=False))
+w(ch / "Network/Network Persistent State", json.dumps({
+    "networks": {"network_list": [
+        {"server": "https://www.workbuddy.cn:443", "secret": "NPS_SECRET_SHOULD_GO"},
+        {"server": "https://example.org:443", "keep": "KEEP_NPS"},
+    ]},
+    "keep": "KEEP_NPS_TOP",
+}))
+w(ch / "Network/TransportSecurity", json.dumps({
+    "sts": {"www.workbuddy.cn": {"expiry": 999999}, "codebuddy.cn": {"expiry": 888888}, "example.org": {"expiry": 777777}}
+}))
+
+# Chrome Profile 1：只含无关网站，必须保持原样
+p1 = chrome / "Profile 1"
+mkdirs(p1 / "Cache/Cache_Data")
+w(p1 / "Preferences", json.dumps({"only": "example.org"}))
+c = sqlite3.connect(str(p1 / "Cookies"))
+c.executescript("CREATE TABLE cookies(host_key TEXT, name TEXT, value TEXT);")
+c.execute("INSERT INTO cookies VALUES ('.example.org','p1_keep','P1_COOKIE_KEEP')")
+c.commit(); c.close()
+c = sqlite3.connect(str(p1 / "History"))
+c.executescript("CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT);")
+c.execute("INSERT INTO urls VALUES (1, 'https://unrelated-site.test/page', 'UNRELATED_PROFILE_BYTES_KEEP')")
+c.commit(); c.close()
+w(p1 / "Cache/Cache_Data/cache.bin", "UNRELATED_PROFILE_CACHE_KEEP")
+
+# ---------- Firefox ----------
+ff = home / "Library/Application Support/Firefox/Profiles/test.default"
+mkdirs(ff / "storage/default/https+++www.workbuddy.cn",
+       ff / "storage/default/https+++sso.codebuddy.cn",
+       ff / "storage/default/https+++example.org",
+       ff / "cache2/entries")
+w(ff / "storage/default/https+++www.workbuddy.cn/idb", "FF_WB_STORAGE_SHOULD_GO\n")
+w(ff / "storage/default/https+++sso.codebuddy.cn/idb", "FF_SSO_STORAGE_SHOULD_GO\n")
+w(ff / "storage/default/https+++example.org/idb", "FF_EXAMPLE_KEEP\n")
+w(ff / "cache2/entries/ABC", "FF_CACHE_SECRET_SHOULD_GO\n")
+
+c = sqlite3.connect(str(ff / "cookies.sqlite"))
+c.executescript("CREATE TABLE moz_cookies(host TEXT, baseDomain TEXT, name TEXT, value TEXT);")
+c.executemany("INSERT INTO moz_cookies VALUES (?,?,?,?)", [
+    (".workbuddy.cn", "workbuddy.cn", "ff_wb", "FF_COOKIE_SECRET_WB"),
+    ("www.codebuddy.cn", "codebuddy.cn", "ff_cb", "FF_COOKIE_SECRET_CB"),
+    ("sso.copilot.tencent.com", "copilot.tencent.com", "ff_cp", "FF_COOKIE_SECRET_CP"),
+    (".example.org", "example.org", "ff_keep", "FF_COOKIE_KEEP"),
+])
+c.commit(); c.close()
+
+c = sqlite3.connect(str(ff / "places.sqlite"))
+c.executescript("""
+CREATE TABLE moz_places(id INTEGER PRIMARY KEY, url TEXT, rev_host TEXT, title TEXT);
+CREATE TABLE moz_origins(id INTEGER PRIMARY KEY, host TEXT);
+CREATE TABLE moz_historyvisits(id INTEGER PRIMARY KEY, place_id INTEGER);
+""")
+c.executemany("INSERT INTO moz_places VALUES (?,?,?,?)", [
+    (1, "https://www.workbuddy.cn/ff-history", "cn.workbuddy.www.", "FF_WB_HISTORY_SECRET"),
+    (2, "https://example.org/ff-keep", "gro.elpmaxe.", "FF_KEEP_HISTORY"),
+])
+c.executemany("INSERT INTO moz_origins VALUES (?,?)", [(1, "www.workbuddy.cn"), (2, "example.org")])
+c.executemany("INSERT INTO moz_historyvisits VALUES (?,?)", [(1,1),(2,2)])
+c.commit(); c.close()
+
+c = sqlite3.connect(str(ff / "permissions.sqlite"))
+c.executescript("CREATE TABLE moz_perms(origin TEXT, type TEXT);")
+c.executemany("INSERT INTO moz_perms VALUES (?,?)", [("https://www.workbuddy.cn", "notifications"), ("https://example.org", "notifications")])
+c.commit(); c.close()
+
+c = sqlite3.connect(str(ff / "content-prefs.sqlite"))
+c.executescript("CREATE TABLE groups(id INTEGER PRIMARY KEY, name TEXT);")
+c.executemany("INSERT INTO groups VALUES (?,?)", [(1, "www.workbuddy.cn"), (2, "example.org")])
+c.commit(); c.close()
+
+c = sqlite3.connect(str(ff / "webappsstore.sqlite"))
+c.executescript("CREATE TABLE webappsstore2(originKey TEXT, scope TEXT, key TEXT);")
+c.executemany("INSERT INTO webappsstore2 VALUES (?,?,?)", [("www.workbuddy.cn:443", "https://www.workbuddy.cn", "wb_key"), ("example.org:443", "https://example.org", "keep_key")])
+c.commit(); c.close()
+
+w(ff / "logins.json", json.dumps({"logins": [
+    {"host": "https://www.workbuddy.cn", "username": "ff-wb-user", "encrypted": "FF_LOGIN_SECRET_WB"},
+    {"host": "https://sso.codebuddy.cn", "username": "ff-sso-user", "encrypted": "FF_LOGIN_SECRET_SSO"},
+    {"host": "https://example.org", "username": "ff-keep-user", "encrypted": "FF_LOGIN_KEEP"},
+], "version": 3}))
+w(ff / "SiteSecurityServiceState.txt", "www.workbuddy.cn:443,0,0,0,999\n.example.org:443,0,0,0,999\n")
+
+# ---------- Safari ----------
+saf = home / "Library/Containers/com.apple.Safari/Data/Library"
+mkdirs(saf / "Cookies", saf / "WebKit/WebsiteData/ResourceLoadStatistics/hash_wb",
+       saf / "WebKit/WebsiteData/ResourceLoadStatistics/hash_sso",
+       saf / "WebKit/WebsiteData/ResourceLoadStatistics/hash_example",
+       saf / "Caches/com.apple.Safari/WebKitCache")
+w(saf / "WebKit/WebsiteData/ResourceLoadStatistics/hash_wb/origin", "https://www.workbuddy.cn\n")
+w(saf / "WebKit/WebsiteData/ResourceLoadStatistics/hash_sso/origin", "https://sso.codebuddy.cn\n")
+w(saf / "WebKit/WebsiteData/ResourceLoadStatistics/hash_example/origin", "https://example.org\n")
+w(saf / "Caches/com.apple.Safari/WebKitCache/wb.cache", "SAFARI_CACHE_SHOULD_GO\n")
+mkdirs(home / "Library/Cookies")
+(home / "Library/Cookies/HSTS.plist").write_bytes(plistlib.dumps({
+    "sts": {"www.workbuddy.cn": {"expiry": 1}, "codebuddy.cn": {"expiry": 2}, "example.org": {"expiry": 3}}
+}, fmt=plistlib.FMT_BINARY))
+PYFIXBROWSER
+
 echo "== 菜单16 彻底卸载：只读预演与拒绝非交互未确认 =="
 # 历史已清空后再登记一次外部工作区，专门验证卸载阶段“解除登记但不误删外部代码目录”的提示。
 python3 - "$W/workbuddy.db" "$ROOT/external-mycode" <<'PYFIXTURE'
@@ -257,15 +487,23 @@ check "彻底卸载 --dry-run 返回成功" "[ '$UD_RC' -eq 0 ]" "rc=$UD_RC"
 check "预演列出应用本体/WorkBuddy数据/项目/Library缓存/LaunchAgent" "grep -q '应用程序包.*WorkBuddy.app' '$WORK/uninstall-dry.out' && grep -q '用户目录 (.workbuddy)' '$WORK/uninstall-dry.out' && grep -q 'Workbuddy开启无限N 后台自动更新 LaunchAgent' '$WORK/uninstall-dry.out' && grep -q 'WorkBuddyPatcher' '$WORK/uninstall-dry.out' && grep -q '应用缓存' '$WORK/uninstall-dry.out'"
 check "预演列出外部目录但声明不删" "grep -q '安全提示' '$WORK/uninstall-dry.out' && grep -q '$ROOT/external-mycode' '$WORK/uninstall-dry.out'"
 check "预演不关闭客户端、不删任何内容" "[ '$CLOSE_CALLS' -eq '$CLOSE_BEFORE' ] && [ -s '$ROOT/Applications/WorkBuddy.app/Contents/Info.plist' ] && [ -s '$W/settings.json' ] && [ -s '$HOME/.local/share/fuwuqi/ddy-infinite-n/cache.bin' ]"
+check "预演列出已安装 CLI 全局包/命令入口/Tencent SDK/Homebrew Cask/系统目录/编辑器扩展" "grep -q '全局 Node 包 (workbuddy-cli)' '$WORK/uninstall-dry.out' && grep -q '全局 Node 包 (@workbuddy/cli)' '$WORK/uninstall-dry.out' && grep -q '命令行入口 (workbuddy)' '$WORK/uninstall-dry.out' && grep -q 'workbuddy-cloud-sdk' '$WORK/uninstall-dry.out' && grep -q 'Caskroom/workbuddy' '$WORK/uninstall-dry.out' && grep -q 'opt/WorkBuddy' '$WORK/uninstall-dry.out' && grep -q '已安装扩展 (tencent.workbuddy-ai-1.2.3)' '$WORK/uninstall-dry.out'"
+check "预演列出浏览器 Chrome/Firefox/Safari 网页登录账号痕迹" "grep -q 'Google Chrome \[Default\]：Cookies/历史/保存的密码等 15 条' '$WORK/uninstall-dry.out' && grep -q '含 LocalStorage/SessionStorage' '$WORK/uninstall-dry.out' && grep -q 'Firefox \[test.default\]：Cookies/历史/登录记录等 11 条' '$WORK/uninstall-dry.out' && grep -q 'Safari：登录 Cookies 0 条，历史/缓存/HSTS 记录 2 条，站点存储目录 2 个' '$WORK/uninstall-dry.out'"
+check "预演列出 Shell 配置里的 WORKBUDDY_* 与 WBX_* 行" "grep -q '\[Shell 环境变量\] 2 个配置文件' '$WORK/uninstall-dry.out' && grep -q '.zshrc（第 2, 3 行）' '$WORK/uninstall-dry.out' && grep -q '.bashrc（第 1 行）' '$WORK/uninstall-dry.out'"
+check "机器可读行不出现在用户可见输出中" "! grep -q '__WBX_LS_COUNT__' '$WORK/uninstall-dry.out'"
+check "预演不删 CLI/扩展/浏览器数据/Shell 密钥" "grep -q 'WB_CLI_SOURCE_SHOULD_GO' '$HOME/.npm-global/lib/node_modules/workbuddy-cli/bin/workbuddy.mjs' && [ -x '$HOME/.local/bin/workbuddy' ] && [ -s '$HOME/.vscode/extensions/tencent.workbuddy-ai-1.2.3/extension.js' ] && grep -q 'COOKIE_SECRET_WB_SHOULD_GO' '$HOME/Library/Application Support/Google/Chrome/Default/Network/Cookies' && grep -q 'WORKBUDDY_API_KEY=\"wb-secret-key-should-go\"' '$HOME/.zshrc'"
 purge_workbuddy_all </dev/null > "$WORK/uninstall-notty.out" 2>&1
 check "非交互未 --yes 时拒绝卸载，应用与密钥仍在" "[ $? -ne 0 ] && grep -q '需要交互确认' '$WORK/uninstall-notty.out' && [ -s '$ROOT/Applications/WorkBuddy.app/Contents/Info.plist' ] && [ -s '$W/auth/workbuddy-desktop.info' ]"
 
 echo "== 菜单16 彻底卸载：正式执行与复检 =="
+CLOSE_BROWSER_BEFORE=$CLOSE_BROWSER_CALLS
 purge_workbuddy_all --yes > "$WORK/uninstall.out" 2>&1
 UN_RC=$?
 check "彻底卸载执行返回成功" "[ '$UN_RC' -eq 0 ]" "rc=$UN_RC"
 check "卸载前停止 WorkBuddy 并移除 Workbuddy开启无限N 后台守护" "[ '$CLOSE_CALLS' -eq $((CLOSE_BEFORE + 1)) ] && [ '$WATCH_REMOVE_CALLS' -eq 1 ]"
 check "输出删除统计与复检通过" "grep -q '已删除 .*WorkBuddy' '$WORK/uninstall.out' && grep -q '复检通过：未发现 WorkBuddy' '$WORK/uninstall.out'"
+check "彻底卸载 --yes 默认退出浏览器并清除相关 LocalStorage" "[ '$CLOSE_BROWSER_CALLS' -eq $((CLOSE_BROWSER_BEFORE + 1)) ] && grep -q '已清理浏览器网页登录数据' '$WORK/uninstall.out' && grep -q '已彻底清空 1 个 Chromium 配置档中含 WorkBuddy / CodeBuddy 痕迹的 LocalStorage 与 SessionStorage' '$WORK/uninstall.out' && grep -q '已清理 2 个 Shell 配置文件中的 WORKBUDDY_\* 环境变量/API 密钥行' '$WORK/uninstall.out'"
+check "复检输出明确包含 已安装 CLI、Shell 与浏览器登录账号" "grep -q '复检通过：未发现 WorkBuddy 应用、已安装 CLI' '$WORK/uninstall.out' && grep -q 'Shell 环境变量或浏览器网页登录账号残留' '$WORK/uninstall.out'"
 check "应用本体、~/Applications 副本、废纸篓副本全部删除" "[ ! -e '$ROOT/Applications/WorkBuddy.app' ] && [ ! -e '$HOME/Applications/WorkBuddy AI.app' ] && [ ! -e '$HOME/.Trash/WorkBuddy.app' ]"
 check "~/.workbuddy*（含 API/auth/项目/设置）全部删除" "[ ! -e '$W' ] && [ ! -e '$HOME/.workbuddy-key-fallback' ] && [ ! -e '$HOME/.workbuddy-key-fallback-dir' ]"
 check "~/WorkBuddy 项目目录全部删除" "[ ! -e '$HOME/WorkBuddy' ]"
@@ -277,12 +515,207 @@ check "Workbuddy开启无限N 工具缓存与状态在彻底卸载时删除" "[ 
 check "临时套接字与 /Users/Shared 的 WorkBuddy 日志删除" "[ ! -e '$ROOT/tmp/workbuddy-sandbox-center-123' ] && [ ! -e '$ROOT/Users/Shared/WorkBuddyCrash.log' ]"
 check "无关应用/用户文件/外部原始代码/系统共享文件/临时文件完整保留" "grep -q 'OTHER_APP_KEEP' '$ROOT/Applications/Other.app/Contents/keep.txt' && grep -q 'UNRELATED_HOME_FILE_KEEP' '$HOME/notes.txt' && grep -q 'EXTERNAL_USER_CODE_KEEP' '$ROOT/external-mycode/keep.txt' && grep -q 'UNRELATED_PREFS_KEEP' '$HOME/Library/Preferences/com.apple.unrelated.plist' && grep -q 'SYSTEM_SHARED_UNRELATED_KEEP' '$ROOT/Users/Shared/unrelated.log' && grep -q 'UNRELATED_TEMP_KEEP' '$ROOT/tmp/keep.tmp'"
 check "外部目录保留在输出提示中" "grep -q '不属于 WorkBuddy 数据，按安全策略未删除' '$WORK/uninstall.out' && grep -q '$ROOT/external-mycode' '$WORK/uninstall.out'"
+check "WorkBuddy CLI 全局包、命令行入口、Tencent SDK、Cask、系统安装目录与编辑器扩展全部删除" "[ ! -e '$HOME/.npm-global/lib/node_modules/workbuddy-cli' ] && [ ! -e '$HOME/.npm-global/lib/node_modules/@workbuddy/cli' ] && [ ! -e '$HOME/.local/bin/workbuddy' ] && [ ! -e '$HOME/.local/bin/wb' ] && [ ! -e '$HOME/.bun/bin/workbuddy' ] && [ ! -e '$ROOT/usr/local/bin/workbuddy' ] && [ ! -e '$ROOT/usr/local/lib/node_modules/@tencent-ai/workbuddy-cloud-sdk' ] && [ ! -e '$ROOT/opt/homebrew/Caskroom/workbuddy' ] && [ ! -e '$ROOT/opt/WorkBuddy' ] && [ ! -e '$HOME/.vscode/extensions/tencent.workbuddy-ai-1.2.3' ]"
+check "无关 CLI/npm 包/编辑器扩展/其他 Cask 保留" "grep -q UNRELATED_WB_KEEP '$HOME/.local/bin/wb-unrelated' && grep -q UNRELATED_NPM_KEEP '$HOME/.npm-global/lib/node_modules/unrelated-tool/index.js' && grep -q EXT_OTHER_KEEP '$HOME/.vscode/extensions/other.ext-9.9.9/extension.js' && grep -q BREW_OTHER_KEEP '$ROOT/opt/homebrew/Caskroom/other-cask/1.0/app'"
+check "Shell 配置命中行已删除、其他行与权限保留、无含密钥备份" "! grep -q 'WORKBUDDY_\|WBX_' '$HOME/.zshrc' '$HOME/.bashrc' && grep -q 'export EDITOR=vim' '$HOME/.bashrc' && grep -q 'export PATH=' '$HOME/.zshrc' && grep -q 'UNRELATED_API_KEY' '$HOME/.zshrc' && grep -q \"alias ll='ls -la'\" '$HOME/.zshrc' && ! grep -rIl 'wb-secret-key-should-go\|wbx-secret-should-go' '$HOME' >/dev/null 2>&1"
+python3 - "$HOME" <<'PYVERIFYBROWSER' > "$WORK/browser-verify.out" 2>&1
+import json, plistlib, sqlite3, sys
+from pathlib import Path
+
+home = Path(sys.argv[1])
+res = {}
+
+def q(db, sql):
+    c = sqlite3.connect(str(db))
+    try:
+        return c.execute(sql).fetchall()
+    finally:
+        c.close()
+
+def has_target(text):
+    low = str(text).lower()
+    return any(d in low for d in ("workbuddy.cn", "workbuddy.ai", "workbuddy.link", "codebuddy.cn", "codebuddy.ai", "copilot.tencent.com", "copilot-staging", "staging-copilot", "staging-codebuddy"))
+
+# ---------------- Chrome ----------------
+ch = home / "Library/Application Support/Google/Chrome/Default"
+errs = []
+hosts = [r[0] for r in q(ch / "Network/Cookies", "SELECT host_key FROM cookies")]
+if hosts != [".example.org"]:
+    errs.append(f"Network/Cookies hosts={hosts}")
+hosts2 = [r[0] for r in q(ch / "Cookies", "SELECT host_key FROM cookies")]
+if hosts2 != [".example.org"]:
+    errs.append(f"Cookies hosts={hosts2}")
+urls = [r[0] for r in q(ch / "History", "SELECT url FROM urls")]
+if urls != ["https://example.org/docs"]:
+    errs.append(f"History urls={urls}")
+if q(ch / "History", "SELECT count(*) FROM visits")[0][0] != 1:
+    errs.append("History visits not cleaned")
+if q(ch / "History", "SELECT count(*) FROM downloads")[0][0] != 1:
+    errs.append("History downloads not cleaned")
+if [r[0] for r in q(ch / "History", "SELECT url FROM downloads_url_chains")] != ["https://example.org/keep.zip"]:
+    errs.append("downloads_url_chains wrong")
+if [r[0] for r in q(ch / "History", "SELECT term FROM keyword_search_terms")] != ["example.org keep query"]:
+    errs.append("keyword_search_terms wrong")
+logins = [r[0] for r in q(ch / "Login Data", "SELECT origin_url FROM logins")]
+if logins != ["https://example.org/login"]:
+    errs.append(f"Login Data origins={logins}")
+buckets = [r[0] for r in q(ch / "QuotaManager", "SELECT host FROM buckets")]
+if buckets != ["example.org"]:
+    errs.append(f"QuotaManager buckets={buckets}")
+pref = (ch / "Preferences").read_text(encoding="utf-8")
+if "workbuddy" in pref.lower() or "codebuddy" in pref.lower() or "KEEP_PREF" not in pref or "example.org" not in pref:
+    errs.append(f"Preferences wrong: {pref[:200]}")
+nps = (ch / "Network/Network Persistent State").read_text(encoding="utf-8")
+if "workbuddy" in nps.lower() or "KEEP_NPS" not in nps or "example.org" not in nps:
+    errs.append(f"NPS wrong: {nps[:200]}")
+ts = (ch / "Network/TransportSecurity").read_text(encoding="utf-8")
+if "workbuddy" in ts.lower() or "codebuddy" in ts.lower() or "example.org" not in ts:
+    errs.append(f"TransportSecurity wrong: {ts[:200]}")
+if (ch / "IndexedDB/https_www.workbuddy.cn_0.indexeddb.leveldb").exists():
+    errs.append("IndexedDB workbuddy dir remains")
+if not (ch / "IndexedDB/https_example.org_0.indexeddb.leveldb/CURRENT").is_file():
+    errs.append("IndexedDB example dir lost")
+if (ch / "Service Worker/CacheStorage/https_www.workbuddy.cn_abc").exists():
+    errs.append("ServiceWorker workbuddy storage remains")
+if not (ch / "Service Worker/CacheStorage/https_example.org_abc/index.txt").is_file():
+    errs.append("ServiceWorker example storage lost")
+if (ch / "Local Storage/leveldb").exists() or (ch / "Session Storage").exists():
+    errs.append("LocalStorage/SessionStorage not wiped")
+if (ch / "Cache/Cache_Data").exists() and any((ch / "Cache/Cache_Data").iterdir()):
+    errs.append("Cache_Data not cleared")
+if (ch / "Cache").exists() and any((ch / "Cache").iterdir()):
+    errs.append("Cache not cleared")
+if any((ch / "Code Cache").iterdir()):
+    errs.append("Code Cache not cleared")
+raw_cookie = (ch / "Network/Cookies").read_bytes()
+raw_login = (ch / "Login Data").read_bytes()
+for secret in (b"COOKIE_SECRET_WB_SHOULD_GO", b"COOKIE_CB_SECRET_SHOULD_GO", b"COOKIE_COPILOT_SECRET_SHOULD_GO"):
+    if secret in raw_cookie:
+        errs.append(f"cookie secret remains in raw DB: {secret!r}")
+if b"SAVED_PASSWORD_SECRET_WB" in raw_login or b"SAVED_PASSWORD_COPILOT" in raw_login:
+    errs.append("saved password secret remains in raw DB")
+res["OK_CHROME"] = not errs
+if errs:
+    print("FAIL_CHROME " + "; ".join(errs))
+
+# ---------------- Chrome unrelated profile ----------------
+errs2 = []
+p1 = home / "Library/Application Support/Google/Chrome/Profile 1"
+if [r[0] for r in q(p1 / "Cookies", "SELECT value FROM cookies")] != ["P1_COOKIE_KEEP"]:
+    errs2.append("Profile1 cookie lost")
+if q(p1 / "History", "SELECT url, title FROM urls") != [("https://unrelated-site.test/page", "UNRELATED_PROFILE_BYTES_KEEP")]:
+    errs2.append("Profile1 History modified")
+if (p1 / "Cache/Cache_Data/cache.bin").read_text(encoding="utf-8") != "UNRELATED_PROFILE_CACHE_KEEP":
+    errs2.append("Profile1 cache modified")
+if json.loads((p1 / "Preferences").read_text(encoding="utf-8")) != {"only": "example.org"}:
+    errs2.append("Profile1 Preferences modified")
+res["OK_OTHER_SITES"] = not errs2
+if errs2:
+    print("FAIL_OTHER_SITES " + "; ".join(errs2))
+else:
+    # 其它网站保留：Firefox / Safari
+    ff0 = home / "Library/Application Support/Firefox/Profiles/test.default"
+    checks = [
+        ([r[0] for r in q(ff0 / "cookies.sqlite", "SELECT host FROM moz_cookies")] == [".example.org"], "FF keep cookie lost"),
+        ([r[0] for r in q(ff0 / "places.sqlite", "SELECT url FROM moz_places")] == ["https://example.org/ff-keep"], "FF keep history lost"),
+        ([r[0] for r in q(ff0 / "places.sqlite", "SELECT host FROM moz_origins")] == ["example.org"], "FF moz_origins wrong"),
+        (q(ff0 / "places.sqlite", "SELECT count(*) FROM moz_historyvisits")[0][0] == 1, "FF visits wrong"),
+        ([r[0] for r in q(ff0 / "permissions.sqlite", "SELECT origin FROM moz_perms")] == ["https://example.org"], "FF permissions wrong"),
+        ([r[0] for r in q(ff0 / "content-prefs.sqlite", "SELECT name FROM groups")] == ["example.org"], "FF content-prefs wrong"),
+        ([r[0] for r in q(ff0 / "webappsstore.sqlite", "SELECT scope FROM webappsstore2")] == ["https://example.org"], "FF webappsstore wrong"),
+    ]
+    for ok, msg in checks:
+        if not ok:
+            errs2.append(msg)
+    logins_ff = json.loads((ff0 / "logins.json").read_text(encoding="utf-8"))["logins"]
+    if len(logins_ff) != 1 or logins_ff[0].get("host") != "https://example.org":
+        errs2.append(f"FF logins wrong: {logins_ff}")
+    if not (ff0 / "storage/default/https+++example.org/idb").is_file():
+        errs2.append("FF example storage lost")
+    if not (home / "Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData/ResourceLoadStatistics/hash_example/origin").is_file():
+        errs2.append("Safari example origin lost")
+    res["OK_OTHER_SITES"] = not errs2
+    if errs2:
+        print("FAIL_OTHER_SITES " + "; ".join(errs2))
+
+# ---------------- Firefox ----------------
+ferrs = []
+c_hosts = [r[0] for r in q(ff0 / "cookies.sqlite", "SELECT host FROM moz_cookies")]
+if c_hosts != [".example.org"]:
+    ferrs.append(f"moz_cookies hosts={c_hosts}")
+if [r[0] for r in q(ff0 / "places.sqlite", "SELECT host FROM moz_origins")] != ["example.org"]:
+    ferrs.append("moz_origins not cleaned")
+if q(ff0 / "places.sqlite", "SELECT count(*) FROM moz_historyvisits")[0][0] != 1:
+    ferrs.append("moz_historyvisits not cleaned")
+if len(json.loads((ff0 / "logins.json").read_text(encoding="utf-8"))["logins"]) != 1:
+    ferrs.append("logins.json not cleaned")
+if (ff0 / "storage/default/https+++www.workbuddy.cn").exists() or (ff0 / "storage/default/https+++sso.codebuddy.cn").exists():
+    ferrs.append("FF target storage remains")
+if (ff0 / "cache2/entries").exists():
+    ferrs.append("FF cache2 entries remain")
+s3 = (ff0 / "SiteSecurityServiceState.txt").read_text(encoding="utf-8")
+if "workbuddy" in s3.lower() or "example.org" not in s3:
+    ferrs.append(f"FF HSTS wrong: {s3!r}")
+raw_ff_cookie = (ff0 / "cookies.sqlite").read_bytes()
+for secret in (b"FF_COOKIE_SECRET_WB", b"FF_COOKIE_SECRET_CB", b"FF_COOKIE_SECRET_CP"):
+    if secret in raw_ff_cookie:
+        ferrs.append(f"FF cookie secret remains in raw DB: {secret!r}")
+if b"FF_LOGIN_SECRET_WB" in (ff0 / "logins.json").read_bytes():
+    ferrs.append("FF login secret remains")
+res["OK_FIREFOX"] = not ferrs
+if ferrs:
+    print("FAIL_FIREFOX " + "; ".join(ferrs))
+
+# ---------------- Safari ----------------
+serrs = []
+hsts = plistlib.loads((home / "Library/Cookies/HSTS.plist").read_bytes())
+if set(hsts.get("sts", {}).keys()) != {"example.org"}:
+    serrs.append(f"HSTS keys={list(hsts.get('sts', {}).keys())}")
+wd = home / "Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData/ResourceLoadStatistics"
+if (wd / "hash_wb").exists() or (wd / "hash_sso").exists():
+    serrs.append("Safari target origin dirs remain")
+if not (wd / "hash_example/origin").is_file():
+    serrs.append("Safari example origin lost")
+if (home / "Library/Containers/com.apple.Safari/Data/Library/Caches/com.apple.Safari/WebKitCache/wb.cache").exists():
+    serrs.append("Safari cache remains")
+res["OK_SAFARI"] = not serrs
+if serrs:
+    print("FAIL_SAFARI " + "; ".join(serrs))
+
+# ---------------- 全局秘密与备份残留 ----------------
+gerrs = []
+for p in home.rglob("*"):
+    try:
+        if p.is_file() and p.stat().st_size < 3_000_000:
+            data = p.read_bytes()
+            for secret in (b"wb-secret-key-should-go", b"wbx-secret-should-go"):
+                if secret in data:
+                    gerrs.append(f"secret remains in {p}")
+    except OSError:
+        pass
+if list(home.rglob("*.wbx-bak*")) or list(home.rglob("*.wbx.bak*")):
+    gerrs.append("shell backup remains")
+res["OK_NO_SECRET"] = not gerrs
+if gerrs:
+    print("FAIL_NO_SECRET " + "; ".join(gerrs[:5]))
+
+for k in ("OK_CHROME", "OK_FIREFOX", "OK_SAFARI", "OK_OTHER_SITES", "OK_NO_SECRET"):
+    if res.get(k):
+        print(k)
+PYVERIFYBROWSER
+check "Chrome 登录 Cookie（含 SSO/Copilot/CodeBuddy）、保存的密码、历史、下载、站点配置、IndexedDB、SW、缓存全部精准清除" "grep -q '^OK_CHROME$' '$WORK/browser-verify.out'"
+check "Chrome LocalStorage/SessionStorage 中 WorkBuddy 痕迹已清空，无关 Profile 1 原样保留" "grep -q '^OK_OTHER_SITES$' '$WORK/browser-verify.out' && [ ! -e '$HOME/Library/Application Support/Google/Chrome/Default/Local Storage/leveldb' ] && [ -s '$HOME/Library/Application Support/Google/Chrome/Profile 1/History' ]"
+check "Firefox Cookies/历史/权限/站点存储/saved logins/logins.json/HSTS/cache2 全部精准清除" "grep -q '^OK_FIREFOX$' '$WORK/browser-verify.out'"
+check "Safari HSTS 与 WebsiteData 站点目录精准清除，其它网站 origin 保留" "grep -q '^OK_SAFARI$' '$WORK/browser-verify.out' && grep -q '^OK_OTHER_SITES$' '$WORK/browser-verify.out'"
+check "沙箱用户目录中不再残留任何 Shell API 密钥或含密钥备份" "grep -q '^OK_NO_SECRET$' '$WORK/browser-verify.out'"
 purge_workbuddy_all --dry-run > "$WORK/uninstall-clean-again.out" 2>&1
 check "卸载后复扫：已是未安装状态" "[ $? -eq 0 ] && grep -q '已是未安装状态' '$WORK/uninstall-clean-again.out'"
 
 echo "== 静态新增防护 =="
 check "macOS TCC 重置以目标用户身份执行" "grep -q '_as_user(\[\"tccutil\", \"reset\", \"All\", dom\], target_user)' '$SOURCE_FILE'"
 check "历史清理已纳入 file-history/changes/blob_storage/Crashpad" "grep -q '(\"file-history\",' '$SOURCE_FILE' && grep -q '(\"changes-detail\",' '$SOURCE_FILE' && grep -q '(\"changes-index\",' '$SOURCE_FILE' && grep -q '(\"app/session/blob_storage\",' '$SOURCE_FILE' && grep -q '(\"app/Crashpad\",' '$SOURCE_FILE'"
+check "卸载引擎包含已安装软件/Shell 环境变量/浏览器精准清理与 secure_delete" "grep -q 'def clean_chromium_profile' '$SOURCE_FILE' && grep -q 'def clean_firefox_logins' '$SOURCE_FILE' && grep -q 'def clean_safari' '$SOURCE_FILE' && grep -q 'def clean_shell_env_hits' '$SOURCE_FILE' && grep -q 'def _add_installed_software' '$SOURCE_FILE' && grep -q 'PRAGMA secure_delete=ON' '$SOURCE_FILE'"
+check "关闭浏览器前有沙箱保护，避免测试误杀真实浏览器" "grep -q 'wbx_close_browsers()' '$SOURCE_FILE' && grep -q 'BOX_WORKBUDDY_TEST_ROOT:-' '$SOURCE_FILE'"
 
 echo "== 帮助与参数 =="
 clean_workbuddy_history --user > "$WORK/missing-user-c.out" 2>&1
@@ -295,6 +728,7 @@ purge_workbuddy_all --user= > "$WORK/empty-user-u.out" 2>&1
 check "彻底卸载 --user= 空值返回 2" "[ $? -eq 2 ] && grep -q -- '--user 后面需要一个用户名' '$WORK/empty-user-u.out'"
 purge_workbuddy_all --help > "$WORK/help-u.out" 2>&1
 check "卸载帮助包含菜单16、--dry-run 与删除范围" "[ $? -eq 0 ] && grep -q '彻底卸载 WorkBuddy（菜单 16）' '$WORK/help-u.out' && grep -q '\\-\\-dry-run' '$WORK/help-u.out'"
+check "卸载帮助包含新开关与扩大后的清理范围" "grep -q '\-\-keep-browsers' '$WORK/help-u.out' && grep -q '\-\-keep-local-storage' '$WORK/help-u.out' && grep -q '\-\-keep-shell-env' '$WORK/help-u.out' && grep -q 'workbuddy-cli' '$WORK/help-u.out' && grep -q '浏览器' '$WORK/help-u.out' && grep -q 'copilot.tencent.com' '$WORK/help-u.out'"
 clean_workbuddy_history --help > "$WORK/help-c.out" 2>&1
 check "历史清理帮助包含菜单17、保留项与 --keep-workspace-files" "[ $? -eq 0 ] && grep -q '清理 WorkBuddy 历史项目（菜单 17）' '$WORK/help-c.out' && grep -q 'keep-workspace-files' '$WORK/help-c.out' && grep -q '会保留' '$WORK/help-c.out'"
 clean_workbuddy_history --totally-unknown > "$WORK/unknown-c.out" 2>&1

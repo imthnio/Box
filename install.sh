@@ -16290,13 +16290,16 @@ wbx_make_engine() {
 from __future__ import annotations
 
 import fnmatch
+import glob
 import json
 import os
+import plistlib
 import pwd
 import re
 import shutil
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16695,6 +16698,1150 @@ def clean_history_plan(plan: dict, uid: int, gid: int) -> Tuple[int, List[str], 
     return ok_count, errors, freed, rows
 
 
+# ==================== 彻底卸载：已安装软件 / CLI / 编辑器扩展 / 安装目录 ====================
+
+def _norm_roots(home: Path) -> Dict[str, List[Path]]:
+    """系统级安装根的列表；测试沙箱把 / 映射到 TEST_ROOT 下，绝不碰真实系统目录。"""
+    if TEST_ROOT:
+        tr = Path(TEST_ROOT)
+        return {
+            "shared": [tr / "Users" / "Shared"],
+            "brew": [tr / "opt" / "homebrew", tr / "usr" / "local"],
+            "opt": [tr / "opt", tr / "usr" / "local" / "lib", tr / "usr" / "lib"],
+            "bin": [tr / "usr" / "local" / "bin", tr / "opt" / "homebrew" / "bin", tr / "usr" / "bin"],
+        }
+    return {
+        "shared": [Path("/Users/Shared")],
+        "brew": [Path("/opt/homebrew"), Path("/usr/local")],
+        "opt": [Path("/opt"), Path("/usr/local/lib"), Path("/usr/lib")],
+        "bin": [Path("/usr/local/bin"), Path("/opt/homebrew/bin"), Path("/usr/bin")],
+    }
+
+
+def _looks_like_workbuddy_cli(path: Path) -> bool:
+    """判断入口文件/软链是否属于 WorkBuddy CLI；通用的 wb 命令不能误删。"""
+    try:
+        seen = set()
+        p = path
+        for _ in range(8):
+            s = str(p)
+            if s in seen:
+                break
+            seen.add(s)
+            if "workbuddy" in s.lower():
+                return True
+            if p.is_symlink():
+                target = os.readlink(p)
+                if "workbuddy" in target.lower():
+                    return True
+                p = Path(target) if os.path.isabs(target) else (p.parent / target)
+                continue
+            break
+        if p.is_file() and p.stat().st_size <= 2 * 1024 * 1024:
+            with p.open("rb") as fh:
+                head = fh.read(65536)
+            low = head.lower()
+            return b"workbuddy" in low
+    except OSError:
+        pass
+    return False
+
+
+def _node_module_roots(home: Path) -> List[Path]:
+    roots: List[Path] = []
+    for base in _norm_roots(home)["brew"]:
+        roots.append(base / "lib" / "node_modules")
+    roots += [
+        home / ".npm-global" / "lib" / "node_modules",
+        home / ".npm" / "lib" / "node_modules",
+        home / ".bun" / "install" / "global" / "node_modules",
+        home / ".volta" / "tools" / "image" / "node" / "current" / "lib" / "node_modules",
+        home / ".config" / "yarn" / "global" / "node_modules",
+        home / ".yarn" / "global" / "node_modules",
+        home / ".local" / "share" / "pnpm" / "global" / "node_modules",
+    ]
+    if not TEST_ROOT:
+        roots += [
+            Path("/usr/local/lib/node_modules"),
+            Path("/opt/homebrew/lib/node_modules"),
+            Path("/usr/lib/node_modules"),
+        ]
+    for pat in (
+        str(home / ".nvm/versions/node/*/lib/node_modules"),
+        str(home / ".fnm/node-versions/*/installation/lib/node_modules"),
+        str(home / ".asdf/installs/nodejs/*/lib/node_modules"),
+        str(home / ".volta/tools/image/node/*/lib/node_modules"),
+        str(home / ".local/share/pnpm/global/*/node_modules"),
+        str(home / "Library/pnpm/global/*/node_modules"),
+        str(home / ".pnpm-global/*/node_modules"),
+    ):
+        for m in glob.glob(pat):
+            roots.append(Path(m))
+    out: List[Path] = []
+    seen = set()
+    for r in roots:
+        s = str(r)
+        if s not in seen and r.is_dir():
+            seen.add(s)
+            out.append(r)
+    return out
+
+
+def _extra_npm_global_roots(target_user: str) -> List[Path]:
+    if TEST_ROOT:
+        return []
+    npm = shutil.which("npm")
+    if not npm:
+        return []
+    try:
+        cmd = [npm, "root", "-g"]
+        if os.geteuid() == 0 and target_user and target_user != "root":
+            cmd = ["sudo", "-u", target_user, "-H", npm, "root", "-g"]
+        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=8).strip()
+        if out and os.path.isdir(out):
+            return [Path(out)]
+    except Exception:
+        pass
+    return []
+
+
+def _add_installed_software(add, items: List[dict], seen: set, home: Path, os_name: str, target_user: str = "") -> None:
+    """把本机安装的 WorkBuddy 软件、CLI 包、编辑器扩展、安装目录加入删除计划。"""
+    # 1) 全局 npm / pnpm / yarn / bun / volta / nvm 等安装的 WorkBuddy CLI 与官方包
+    pkg_roots = _node_module_roots(home)
+    for extra in _extra_npm_global_roots(target_user):
+        if all(str(extra) != str(r) for r in pkg_roots):
+            pkg_roots.append(extra)
+    for root in pkg_roots:
+        for name in ("workbuddy-cli", "@workbuddy/cli", "@workbuddy/cli-vnext"):
+            p = root / name
+            if p.exists() or p.is_symlink():
+                add("WorkBuddy CLI / 全局安装的软件包", p, f"全局 Node 包 ({name})")
+        for scope in ("@workbuddy", "@tencent-ai"):
+            sd = root / scope
+            if sd.is_dir() and not sd.is_symlink():
+                for child in dir_children(sd):
+                    if "workbuddy" in child.name.lower():
+                        add("WorkBuddy CLI / 全局安装的软件包", child, f"全局 Node 包 ({scope}/{child.name})")
+
+    # 2) 命令行入口（workbuddy / workbuddy-cli / workbuddy-ai；wb 只在确认属于 WorkBuddy 时删除）
+    bin_roots: List[Path] = []
+    for b in list(_norm_roots(home)["bin"]) + [
+        home / ".local" / "bin",
+        home / ".npm-global" / "bin",
+        home / ".volta" / "bin",
+        home / ".yarn" / "bin",
+        home / ".bun" / "bin",
+        home / ".local" / "share" / "pnpm",
+        home / "Library" / "pnpm",
+        home / ".config" / "yarn" / "global" / "node_modules" / ".bin",
+        home / "bin",
+    ]:
+        if b not in bin_roots:
+            bin_roots.append(b)
+    for pat in (
+        str(home / ".nvm/versions/node/*/bin"),
+        str(home / ".fnm/node-versions/*/installation/bin"),
+        str(home / ".asdf/installs/nodejs/*/bin"),
+        str(home / ".volta/tools/image/node/*/bin"),
+    ):
+        for m in glob.glob(pat):
+            bin_roots.append(Path(m))
+    for broot in bin_roots:
+        if not broot.is_dir():
+            continue
+        try:
+            for child in dir_children(broot):
+                low = child.name.lower()
+                if low in ("workbuddy", "workbuddy-cli", "workbuddy-ai"):
+                    add("WorkBuddy CLI / 已安装的命令行入口", child, f"命令行入口 ({child.name})")
+                elif low in ("wb", "wbx") and _looks_like_workbuddy_cli(child):
+                    add("WorkBuddy CLI / 已安装的命令行入口", child, f"WorkBuddy CLI 短别名 ({child.name})")
+        except OSError:
+            pass
+
+    # 3) Homebrew Caskroom / Cellar / opt 与 /opt、/usr/local/lib 下的安装目录
+    for base in _norm_roots(home)["brew"]:
+        for sub in ("Caskroom", "Cellar", "opt"):
+            scan_named_children(items, seen, "WorkBuddy 系统级安装目录", base / sub, "安装目录", lambda n: name_is_workbuddy(n))
+    for base in _norm_roots(home)["opt"]:
+        if base.is_dir():
+            for child in dir_children(base):
+                if name_is_workbuddy(child.name):
+                    add("WorkBuddy 系统级安装目录", child, f"系统安装目录 ({child})")
+
+    # 4) 编辑器 / IDE 里安装的 WorkBuddy 扩展
+    for ed in (".vscode", ".vscode-insiders", ".vscode-server", ".cursor", ".windsurf", ".trae", ".trae-cn", ".qoder", ".kiro"):
+        scan_named_children(items, seen, "编辑器/IDE 中的 WorkBuddy 扩展", home / ed / "extensions", "已安装扩展", lambda n: "workbuddy" in n.lower())
+
+    # 5) Linux 桌面入口 / 自启动 / 回收站
+    if os_name == "Linux":
+        for rel in (".local/share/applications", ".config/autostart", ".config/systemd/user", ".local/share/Trash/files", ".local/share/Trash/info"):
+            scan_named_children(items, seen, "Linux 桌面项与回收站", home / rel, "桌面/自启动/回收站残留")
+        for base in (Path("/usr/share/applications"), Path("/etc/systemd/system"), Path("/usr/lib/systemd/user"), Path("/etc/xdg/autostart")):
+            scan_named_children(items, seen, "Linux 系统级桌面/服务项", base, "系统级桌面/服务项")
+
+    # 6) macOS 系统临时目录（/private/var/folders）里的 WorkBuddy 残留
+    if os_name == "Darwin" and not TEST_ROOT:
+        for pat in (
+            "/private/var/folders/*/*/C/*workbuddy*",
+            "/private/var/folders/*/*/T/*workbuddy*",
+            "/private/var/folders/*/*/C/com.tencent.workbuddy*",
+            "/private/var/folders/*/*/T/com.tencent.workbuddy*",
+        ):
+            for m in glob.glob(pat):
+                add("WorkBuddy 系统临时缓存", Path(m), "系统临时目录残留")
+
+
+# ==================== 彻底卸载：浏览器网页登录账号 / Cookies / 密码 / 历史 / 本地存储 ====================
+# 注意：workbuddy.com 是同名的美国会计公司，与腾讯 WorkBuddy 无关，故意不在列表里。
+TARGET_DOMAINS = (
+    "workbuddy.cn",
+    "workbuddy.ai",
+    "workbuddy.link",
+    "codebuddy.cn",
+    "codebuddy.ai",
+    "copilot.tencent.com",
+    "copilot-staging.tencent.com",
+    "staging-copilot.tencent.com",
+    "copilot-staging.qq.com",
+    "staging-copilot.qq.com",
+    "staging-codebuddy.tencent.com",
+)
+
+KEYCHAIN_KEYWORDS = (
+    "workbuddy",
+    "codebuddy",
+    "copilot.tencent.com",
+    "copilot-staging.tencent.com",
+    "staging-copilot.tencent.com",
+    "copilot-staging.qq.com",
+    "staging-codebuddy.tencent.com",
+)
+
+SHELL_ENV_PATTERNS = (
+    re.compile(r"^\s*(?:export\s+|set\s+-[a-zA-Z]*x\s+|setenv\s+)?WORKBUDDY_[A-Z0-9_]+[\s=]"),
+    re.compile(r"^\s*(?:export\s+|set\s+-[a-zA-Z]*x\s+|setenv\s+)?WBX_[A-Z0-9_]+[\s=]"),
+    re.compile(r"^\s*(?:export\s+|set\s+-[a-zA-Z]*x\s+)?WORK_BUDDY_[A-Z0-9_]+[\s=]"),
+)
+
+
+def host_matches(text: str) -> bool:
+    if not text:
+        return False
+    low = text.lower()
+    return any(dom in low for dom in TARGET_DOMAINS)
+
+
+def sql_like_clause(col: str) -> Tuple[str, list]:
+    parts = []
+    params = []
+    for dom in TARGET_DOMAINS:
+        parts.append(f"LOWER({col}) LIKE ?")
+        params.append(f"%{dom}%")
+    return "(" + " OR ".join(parts) + ")", params
+
+
+def sqlite_clean_table(db_path: Path, table_col_specs: List[Tuple[str, List[str]]], dry_run: bool) -> Tuple[int, str]:
+    """按域名删除指定 SQLite 表的记录；写模式启用 secure_delete 并在提交后截断 WAL。"""
+    if not db_path.is_file():
+        return 0, ""
+    total = 0
+    conn = None
+    try:
+        uri = f"file:{db_path}?mode=ro" if dry_run else str(db_path)
+        conn = sqlite3.connect(uri, uri=dry_run, timeout=5.0)
+        cur = conn.cursor()
+        if not dry_run:
+            try:
+                cur.execute("PRAGMA secure_delete=ON")
+            except sqlite3.Error:
+                pass
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        existing_tables = {r[0] for r in cur.fetchall()}
+        for tbl, cols in table_col_specs:
+            if tbl not in existing_tables:
+                continue
+            cur.execute(f'PRAGMA table_info("{tbl}")')
+            existing_cols = {r[1] for r in cur.fetchall()}
+            use_cols = [c for c in cols if c in existing_cols]
+            if not use_cols:
+                continue
+            clauses = []
+            params = []
+            for c in use_cols:
+                cl, pr = sql_like_clause(f'"{c}"')
+                clauses.append(cl)
+                params.extend(pr)
+            where = " OR ".join(clauses)
+            if dry_run:
+                cur.execute(f'SELECT COUNT(*) FROM "{tbl}" WHERE {where}', params)
+                total += int(cur.fetchone()[0] or 0)
+            else:
+                cur.execute(f'DELETE FROM "{tbl}" WHERE {where}', params)
+                total += max(0, cur.rowcount)
+        if not dry_run and total > 0:
+            conn.commit()
+            try:
+                cur.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+    except Exception as exc:  # noqa: BLE001 - 每个库独立收集错误
+        return total, str(exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return total, ""
+
+
+def scan_leveldb_has_targets(dir_path: Path) -> bool:
+    if not dir_path.is_dir():
+        return False
+    needles = [d.encode("ascii") for d in TARGET_DOMAINS]
+    try:
+        for fp in dir_path.iterdir():
+            if not fp.is_file() or fp.suffix.lower() not in (".ldb", ".log", ".sst"):
+                continue
+            try:
+                data = fp.read_bytes().lower()
+                if any(n in data for n in needles):
+                    return True
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return False
+
+
+def prune_json_domain_keys(obj) -> int:
+    """递归删除 JSON 里键名/域名列表项/服务器条目命中目标域名的记录。"""
+    removed = 0
+    if isinstance(obj, dict):
+        for k in list(obj.keys()):
+            if isinstance(k, str) and host_matches(k):
+                del obj[k]
+                removed += 1
+            else:
+                removed += prune_json_domain_keys(obj[k])
+    elif isinstance(obj, list):
+        new_list = []
+        changed = False
+        for item in obj:
+            if isinstance(item, str) and host_matches(item):
+                removed += 1
+                changed = True
+                continue
+            if isinstance(item, dict):
+                srv = item.get("server") or item.get("origin") or item.get("host") or ""
+                if isinstance(srv, str) and host_matches(srv):
+                    removed += 1
+                    changed = True
+                    continue
+                removed += prune_json_domain_keys(item)
+            new_list.append(item)
+        if changed:
+            obj[:] = new_list
+    return removed
+
+
+def atomic_write_preserve(target: Path, data: bytes) -> None:
+    st = target.stat()
+    tmp = target.with_name(f".{target.name}.wbxtmp.{os.getpid()}")
+    tmp.write_bytes(data)
+    try:
+        os.chmod(tmp, st.st_mode & 0o7777)
+    except OSError:
+        pass
+    try:
+        if os.geteuid() == 0:
+            os.chown(tmp, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+    os.replace(tmp, target)
+
+
+def clean_chromium_profile(label: str, prof: Path, dry_run: bool, wipe_ls: bool) -> dict:
+    stats = {
+        "label": label,
+        "db_rows": 0,
+        "origin_dirs": 0,
+        "json_entries": 0,
+        "caches_cleared": 0,
+        "ls_detected": False,
+        "ls_wiped": False,
+        "errors": [],
+    }
+    db_targets = [
+        (prof / "Cookies", [("cookies", ["host_key"])]),
+        (prof / "Network" / "Cookies", [("cookies", ["host_key"])]),
+        (prof / "History", [
+            ("urls", ["url"]),
+            ("downloads", ["tab_url", "site_url", "referrer"]),
+            ("downloads_url_chains", ["url"]),
+            ("keyword_search_terms", ["term", "normalized_term"]),
+        ]),
+        (prof / "Login Data", [("logins", ["origin_url", "action_url", "signon_realm"])]),
+        (prof / "Login Data For Account", [("logins", ["origin_url", "action_url", "signon_realm"])]),
+        (prof / "QuotaManager", [("buckets", ["storage_key", "host"])]),
+        (prof / "WebStorage" / "QuotaManager", [("buckets", ["storage_key", "host"])]),
+        (prof / "Network" / "Reporting and NEL", [
+            ("nel_policies", ["origin_host"]),
+            ("reporting_endpoint_groups", ["origin_host"]),
+            ("reporting_endpoints", ["origin_host", "url"]),
+        ]),
+        (prof / "Network" / "Trust Tokens", [
+            ("trust_tokens_issuer_config", ["issuer"]),
+            ("trust_tokens_toplevel_config", ["top_level"]),
+        ]),
+        (prof / "DIPS", [("bounces", ["site"])]),
+        (prof / "SharedStorage", [
+            ("values_mapping", ["context_origin"]),
+            ("per_origin_mapping", ["context_origin"]),
+        ]),
+        (prof / "Shortcuts", [("omni_box_shortcuts", ["url", "fill_into_edit", "contents"])]),
+        (prof / "Top Sites", [("top_sites", ["url"])]),
+        (prof / "Favicons", [("icon_mapping", ["page_url"])]),
+    ]
+    for db_path, specs in db_targets:
+        cnt, err = sqlite_clean_table(db_path, specs, dry_run)
+        stats["db_rows"] += cnt
+        if err:
+            stats["errors"].append(f"{db_path.name}: {err}")
+
+    if not dry_run and (prof / "History").is_file() and stats["db_rows"] > 0:
+        try:
+            conn = sqlite3.connect(str(prof / "History"), timeout=5.0)
+            try:
+                conn.execute("DELETE FROM visits WHERE url NOT IN (SELECT id FROM urls)")
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    # 按站点隔离的目录：IndexedDB / databases / File System / Shared Storage
+    for sub in ("IndexedDB", "databases", "File System", "Shared Storage"):
+        base = prof / sub
+        if not base.is_dir():
+            continue
+        try:
+            for item in base.iterdir():
+                if host_matches(item.name):
+                    stats["origin_dirs"] += 1
+                    if not dry_run:
+                        if item.is_dir() and not item.is_symlink():
+                            shutil.rmtree(item, ignore_errors=True)
+                        else:
+                            try:
+                                item.unlink()
+                            except OSError:
+                                pass
+        except OSError:
+            pass
+
+    # Service Worker CacheStorage：目录名或 index.txt 命中域名
+    cs_dir = prof / "Service Worker" / "CacheStorage"
+    if cs_dir.is_dir():
+        try:
+            for origin_dir in cs_dir.iterdir():
+                if not origin_dir.is_dir():
+                    continue
+                matched = host_matches(origin_dir.name)
+                if not matched:
+                    idx_file = origin_dir / "index.txt"
+                    if idx_file.is_file():
+                        try:
+                            matched = host_matches(idx_file.read_text(encoding="utf-8", errors="ignore"))
+                        except OSError:
+                            pass
+                if matched:
+                    stats["origin_dirs"] += 1
+                    if not dry_run:
+                        shutil.rmtree(origin_dir, ignore_errors=True)
+        except OSError:
+            pass
+
+    # JSON 配置只摘除命中域名的键/条目，其它网站设置保持原样
+    for jf in (
+        prof / "Preferences",
+        prof / "Secure Preferences",
+        prof / "Network" / "Network Persistent State",
+        prof / "Network" / "TransportSecurity",
+    ):
+        if not jf.is_file():
+            continue
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        removed = prune_json_domain_keys(data)
+        if removed > 0:
+            stats["json_entries"] += removed
+            if not dry_run:
+                try:
+                    atomic_write_preserve(jf, json.dumps(data, ensure_ascii=False).encode("utf-8"))
+                except OSError as exc:
+                    stats["errors"].append(f"{jf.name}: {exc}")
+
+    # Chromium 的 Local Storage / Session Storage 是所有站点共用的 LevelDB：检测到目标域名后整目录清空
+    ls_dir = prof / "Local Storage" / "leveldb"
+    ss_dir = prof / "Session Storage"
+    if scan_leveldb_has_targets(ls_dir) or scan_leveldb_has_targets(ss_dir):
+        stats["ls_detected"] = True
+        if not dry_run and wipe_ls:
+            for d in (ls_dir, ss_dir):
+                if d.is_dir():
+                    shutil.rmtree(d, ignore_errors=True)
+            stats["ls_wiped"] = True
+
+    has_trace = (
+        stats["db_rows"] > 0
+        or stats["origin_dirs"] > 0
+        or stats["json_entries"] > 0
+        or stats["ls_detected"]
+    )
+    if has_trace:
+        for rel in ("Cache/Cache_Data", "Cache", "Code Cache", "Service Worker/ScriptCache", "GPUCache"):
+            cdir = prof / rel
+            if cdir.is_dir():
+                stats["caches_cleared"] += 1
+                if not dry_run:
+                    for child in list(cdir.iterdir()):
+                        try:
+                            if child.is_dir() and not child.is_symlink():
+                                shutil.rmtree(child, ignore_errors=True)
+                            else:
+                                child.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+    return stats
+
+
+def clean_firefox_logins(prof: Path, dry_run: bool) -> Tuple[int, str]:
+    lf = prof / "logins.json"
+    if not lf.is_file():
+        return 0, ""
+    try:
+        data = json.loads(lf.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return 0, str(exc)
+    if not isinstance(data, dict) or not isinstance(data.get("logins"), list):
+        return 0, ""
+    kept = []
+    removed = 0
+    for item in data["logins"]:
+        if not isinstance(item, dict):
+            kept.append(item)
+            continue
+        blob = " ".join(str(item.get(k, "")) for k in ("host", "origin", "formSubmitURL", "httpRealm", "hostname"))
+        if host_matches(blob):
+            removed += 1
+        else:
+            kept.append(item)
+    if removed and not dry_run:
+        data["logins"] = kept
+        try:
+            atomic_write_preserve(lf, json.dumps(data, ensure_ascii=False).encode("utf-8"))
+        except OSError as exc:
+            return removed, str(exc)
+    return removed, ""
+
+
+def clean_firefox_profile(label: str, prof: Path, dry_run: bool) -> dict:
+    stats = {"label": label, "db_rows": 0, "origin_dirs": 0, "caches_cleared": 0, "errors": []}
+    db_targets = [
+        (prof / "cookies.sqlite", [("moz_cookies", ["host", "baseDomain"])]),
+        (prof / "places.sqlite", [("moz_places", ["url", "rev_host"]), ("moz_origins", ["host"])]),
+        (prof / "permissions.sqlite", [("moz_perms", ["origin"])]),
+        (prof / "content-prefs.sqlite", [("groups", ["name"])]),
+        (prof / "webappsstore.sqlite", [("webappsstore2", ["originKey", "scope"])]),
+    ]
+    for db_path, specs in db_targets:
+        cnt, err = sqlite_clean_table(db_path, specs, dry_run)
+        stats["db_rows"] += cnt
+        if err:
+            stats["errors"].append(f"{db_path.name}: {err}")
+
+    logins_removed, login_err = clean_firefox_logins(prof, dry_run)
+    stats["db_rows"] += logins_removed
+    if login_err:
+        stats["errors"].append(f"logins.json: {login_err}")
+
+    if not dry_run and (prof / "places.sqlite").is_file() and stats["db_rows"] > 0:
+        try:
+            conn = sqlite3.connect(str(prof / "places.sqlite"), timeout=5.0)
+            try:
+                conn.execute("DELETE FROM moz_historyvisits WHERE place_id NOT IN (SELECT id FROM moz_places)")
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    # Firefox 按来源隔离的 LocalStorage / IndexedDB / Cache 目录
+    st_default = prof / "storage" / "default"
+    if st_default.is_dir():
+        try:
+            for item in st_default.iterdir():
+                if host_matches(item.name):
+                    stats["origin_dirs"] += 1
+                    if not dry_run:
+                        if item.is_dir() and not item.is_symlink():
+                            shutil.rmtree(item, ignore_errors=True)
+                        else:
+                            try:
+                                item.unlink()
+                            except OSError:
+                                pass
+        except OSError:
+            pass
+
+    for fname in ("SiteSecurityServiceState.txt", "SiteSecurityServiceState.bin"):
+        sf = prof / fname
+        if sf.is_file():
+            try:
+                lines = sf.read_text(encoding="utf-8", errors="ignore").splitlines(keepends=True)
+                kept = [l for l in lines if not host_matches(l)]
+                if len(kept) < len(lines):
+                    stats["db_rows"] += (len(lines) - len(kept))
+                    if not dry_run:
+                        sf.write_text("".join(kept), encoding="utf-8")
+            except OSError:
+                pass
+
+    if stats["db_rows"] > 0 or stats["origin_dirs"] > 0:
+        c2 = prof / "cache2" / "entries"
+        if c2.is_dir():
+            stats["caches_cleared"] += 1
+            if not dry_run:
+                shutil.rmtree(c2, ignore_errors=True)
+    return stats
+
+
+def clean_binarycookies_file(bc_path: Path, dry_run: bool) -> Tuple[int, bool, str]:
+    """从 macOS Safari .binarycookies 中按域名精确摘除 Cookie。返回 (删除数, TCC 阻止, 错误)。"""
+    if not bc_path.exists():
+        return 0, False, ""
+    try:
+        data = bc_path.read_bytes()
+    except PermissionError:
+        return 0, True, "permission denied"
+    except OSError as exc:
+        return 0, False, str(exc)
+    if len(data) < 8 or data[:4] != b"cook":
+        return 0, False, ""
+    try:
+        num_pages = struct.unpack(">I", data[4:8])[0]
+        header_end = 8 + 4 * num_pages
+        if len(data) < header_end:
+            return 0, False, ""
+        page_sizes = struct.unpack(f">{num_pages}I", data[8:header_end])
+        off = header_end
+        new_pages = []
+        removed = 0
+        for ps in page_sizes:
+            if off + ps > len(data):
+                return 0, False, "truncated binarycookies page"
+            page = data[off:off + ps]
+            off += ps
+            if len(page) < 12:
+                new_pages.append(page)
+                continue
+            page_hdr = page[0:4]
+            num_c = struct.unpack("<I", page[4:8])[0]
+            offs_end = 8 + 4 * num_c
+            if len(page) < offs_end:
+                new_pages.append(page)
+                continue
+            c_offs = struct.unpack(f"<{num_c}I", page[8:offs_end])
+            kept_blobs = []
+            page_removed = 0
+            for idx, co in enumerate(c_offs):
+                if co + 20 > len(page):
+                    continue
+                c_size = struct.unpack("<I", page[co:co + 4])[0]
+                if c_size < 20 or co + c_size > len(page):
+                    c_end = c_offs[idx + 1] if idx + 1 < len(c_offs) else len(page)
+                    blob = page[co:c_end]
+                else:
+                    blob = page[co:co + c_size]
+                url_off = struct.unpack("<I", blob[16:20])[0]
+                dom = ""
+                if url_off < len(blob):
+                    nul = blob.find(b"\x00", url_off)
+                    if nul != -1:
+                        dom = blob[url_off:nul].decode("utf-8", errors="ignore")
+                if host_matches(dom):
+                    removed += 1
+                    page_removed += 1
+                else:
+                    kept_blobs.append(blob)
+            if page_removed == 0:
+                new_pages.append(page)
+            elif kept_blobs:
+                new_num = len(kept_blobs)
+                first_cookie_off = 8 + 4 * new_num + 4
+                new_offs = []
+                cur_off = first_cookie_off
+                for b in kept_blobs:
+                    new_offs.append(cur_off)
+                    cur_off += len(b)
+                rebuilt = (
+                    page_hdr
+                    + struct.pack("<I", new_num)
+                    + struct.pack(f"<{new_num}I", *new_offs)
+                    + b"\x00\x00\x00\x00"
+                    + b"".join(kept_blobs)
+                )
+                new_pages.append(rebuilt)
+        if removed == 0 or dry_run:
+            return removed, False, ""
+        trailer = data[off:]
+        checksum = 0
+        for p in new_pages:
+            for b in p[::4]:
+                checksum = (checksum + b) & 0xFFFFFFFF
+        out = bytearray()
+        out += b"cook"
+        out += struct.pack(">I", len(new_pages))
+        if new_pages:
+            out += struct.pack(f">{len(new_pages)}I", *[len(p) for p in new_pages])
+            for p in new_pages:
+                out += p
+        if len(trailer) >= 4:
+            out += struct.pack(">I", checksum) + trailer[4:]
+        else:
+            out += struct.pack(">I", checksum)
+        atomic_write_preserve(bc_path, bytes(out))
+        return removed, False, ""
+    except PermissionError:
+        return 0, True, "permission denied"
+    except Exception as exc:  # noqa: BLE001
+        return 0, False, str(exc)
+
+
+def clean_hsts_plist(plist_path: Path, dry_run: bool) -> Tuple[int, bool]:
+    if not plist_path.is_file():
+        return 0, False
+    try:
+        obj = plistlib.loads(plist_path.read_bytes())
+    except PermissionError:
+        return 0, True
+    except Exception:
+        return 0, False
+    if not isinstance(obj, dict):
+        return 0, False
+    removed = 0
+    for top_key in list(obj.keys()):
+        val = obj[top_key]
+        if isinstance(top_key, str) and host_matches(top_key):
+            del obj[top_key]
+            removed += 1
+        elif isinstance(val, dict):
+            for k in list(val.keys()):
+                if isinstance(k, str) and host_matches(k):
+                    del val[k]
+                    removed += 1
+    if removed > 0 and not dry_run:
+        try:
+            atomic_write_preserve(plist_path, plistlib.dumps(obj, fmt=plistlib.FMT_BINARY))
+        except PermissionError:
+            return removed, True
+        except Exception:
+            pass
+    return removed, False
+
+
+def clean_safari(home: Path, dry_run: bool) -> dict:
+    stats = {
+        "label": "Safari",
+        "cookies": 0,
+        "db_rows": 0,
+        "origin_dirs": 0,
+        "caches_cleared": 0,
+        "tcc_blocked": False,
+        "errors": [],
+    }
+    sc = home / "Library" / "Containers" / "com.apple.Safari" / "Data" / "Library"
+    cookie_files = [
+        sc / "Cookies" / "Cookies.binarycookies",
+        home / "Library" / "Cookies" / "Cookies.binarycookies",
+        home / "Library" / "HTTPStorages" / "com.apple.Safari.binarycookies",
+    ]
+    for extra_bc in glob.glob(str(sc / "WebKit" / "WebsiteData" / "*" / "Cookies.binarycookies")):
+        cookie_files.append(Path(extra_bc))
+    seen_bc = set()
+    for bc in cookie_files:
+        s_bc = str(bc)
+        if s_bc in seen_bc:
+            continue
+        seen_bc.add(s_bc)
+        cnt, blocked, err = clean_binarycookies_file(bc, dry_run)
+        stats["cookies"] += cnt
+        if blocked:
+            stats["tcc_blocked"] = True
+        elif err:
+            stats["errors"].append(f"{bc.name}: {err}")
+
+    for hp in (sc / "Cookies" / "HSTS.plist", home / "Library" / "Cookies" / "HSTS.plist"):
+        cnt, blocked = clean_hsts_plist(hp, dry_run)
+        stats["db_rows"] += cnt
+        if blocked:
+            stats["tcc_blocked"] = True
+
+    for d in (
+        home / "Library" / "Safari" / "LocalStorage",
+        home / "Library" / "Safari" / "Databases",
+        sc / "Safari" / "LocalStorage",
+        sc / "Safari" / "Databases",
+    ):
+        if not d.exists():
+            continue
+        try:
+            for item in d.iterdir():
+                if host_matches(item.name):
+                    stats["origin_dirs"] += 1
+                    if not dry_run:
+                        if item.is_dir() and not item.is_symlink():
+                            shutil.rmtree(item, ignore_errors=True)
+                        else:
+                            item.unlink(missing_ok=True)
+        except PermissionError:
+            stats["tcc_blocked"] = True
+        except OSError:
+            pass
+
+    # Safari WebKit WebsiteData：origin 文件里以 UTF-8 / UTF-16 存储域名
+    for wd in (
+        sc / "WebKit" / "WebsiteData",
+        home / "Library" / "WebKit" / "com.apple.Safari" / "WebsiteData",
+    ):
+        if not wd.exists():
+            continue
+        try:
+            for root, dirs, files in os.walk(wd):
+                if "origin" in files:
+                    of = Path(root) / "origin"
+                    try:
+                        raw = of.read_bytes()
+                        text = (
+                            raw.decode("utf-8", errors="ignore")
+                            + " "
+                            + raw.decode("utf-16-le", errors="ignore")
+                            + " "
+                            + raw.decode("utf-16-be", errors="ignore")
+                        )
+                        if host_matches(text):
+                            stats["origin_dirs"] += 1
+                            if not dry_run:
+                                root_p = Path(root)
+                                parent_p = root_p.parent
+                                shutil.rmtree(root_p, ignore_errors=True)
+                                try:
+                                    if parent_p.is_dir() and not any(parent_p.iterdir()):
+                                        parent_p.rmdir()
+                                except OSError:
+                                    pass
+                            dirs[:] = []
+                    except PermissionError:
+                        stats["tcc_blocked"] = True
+                    except OSError:
+                        pass
+        except PermissionError:
+            stats["tcc_blocked"] = True
+        except OSError:
+            pass
+
+    safari_dbs = [
+        (sc / "HTTPStorages" / "com.apple.Safari" / "httpstorages.sqlite", [
+            ("alt_services", ["host", "alternateHost", "partition"]),
+        ]),
+        (sc / "WebKit" / "WebsiteData" / "ResourceLoadStatistics" / "observations.db", [
+            ("ObservedDomains", ["registrableDomain"]),
+            ("TopLevelDomains", ["topLevelDomain"]),
+        ]),
+        (sc / "Caches" / "com.apple.Safari" / "Cache.db", [
+            ("cfurl_cache_response", ["request_key"]),
+        ]),
+        (home / "Library" / "Safari" / "History.db", [
+            ("history_items", ["url"]),
+        ]),
+    ]
+    for db_path, specs in safari_dbs:
+        if not db_path.exists():
+            continue
+        try:
+            cnt, err = sqlite_clean_table(db_path, specs, dry_run)
+            stats["db_rows"] += cnt
+            if err and ("permission" in err.lower() or "unable to open" in err.lower() or "authorization" in err.lower()):
+                stats["tcc_blocked"] = True
+            elif err:
+                stats["errors"].append(f"{db_path.name}: {err}")
+            elif not dry_run and cnt > 0:
+                if db_path.name == "History.db":
+                    conn = sqlite3.connect(str(db_path), timeout=5.0)
+                    try:
+                        conn.execute("DELETE FROM history_visits WHERE history_item NOT IN (SELECT id FROM history_items)")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                elif db_path.name == "Cache.db":
+                    conn = sqlite3.connect(str(db_path), timeout=5.0)
+                    try:
+                        conn.execute("DELETE FROM cfurl_cache_blob_data WHERE entry_ID NOT IN (SELECT entry_ID FROM cfurl_cache_response)")
+                        conn.execute("DELETE FROM cfurl_cache_receiver_data WHERE entry_ID NOT IN (SELECT entry_ID FROM cfurl_cache_response)")
+                        conn.commit()
+                    finally:
+                        conn.close()
+        except PermissionError:
+            stats["tcc_blocked"] = True
+        except Exception:
+            pass
+
+    if stats["cookies"] > 0 or stats["db_rows"] > 0 or stats["origin_dirs"] > 0:
+        for cdir in (
+            sc / "Caches" / "com.apple.Safari" / "WebKitCache",
+            sc / "Caches" / "com.apple.Safari" / "fsCachedData",
+        ):
+            if cdir.is_dir():
+                stats["caches_cleared"] += 1
+                if not dry_run:
+                    for child in list(cdir.iterdir()):
+                        try:
+                            if child.is_dir() and not child.is_symlink():
+                                shutil.rmtree(child, ignore_errors=True)
+                            else:
+                                child.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+    return stats
+
+
+def discover_chromium_profiles(home: Path, os_name: str) -> List[Tuple[str, Path]]:
+    if os_name == "Darwin":
+        base = home / "Library" / "Application Support"
+        roots = [
+            ("Google Chrome", base / "Google" / "Chrome"),
+            ("Chrome Canary", base / "Google" / "Chrome Canary"),
+            ("Chrome Beta", base / "Google" / "Chrome Beta"),
+            ("Chrome Dev", base / "Google" / "Chrome Dev"),
+            ("Chromium", base / "Chromium"),
+            ("Microsoft Edge", base / "Microsoft Edge"),
+            ("Brave", base / "BraveSoftware" / "Brave-Browser"),
+            ("Arc", base / "Arc" / "User Data"),
+            ("Vivaldi", base / "Vivaldi"),
+            ("Opera", base / "com.operasoftware.Opera"),
+            ("Opera GX", base / "com.operasoftware.OperaGX"),
+            ("Dia", base / "Dia" / "User Data"),
+            ("Comet", base / "Comet"),
+            ("Thorium", base / "Thorium"),
+        ]
+    else:
+        cfg = home / ".config"
+        roots = [
+            ("Google Chrome", cfg / "google-chrome"),
+            ("Chrome Beta", cfg / "google-chrome-beta"),
+            ("Chrome Unstable", cfg / "google-chrome-unstable"),
+            ("Chromium", cfg / "chromium"),
+            ("Microsoft Edge", cfg / "microsoft-edge"),
+            ("Brave", cfg / "BraveSoftware" / "Brave-Browser"),
+            ("Vivaldi", cfg / "vivaldi"),
+            ("Opera", cfg / "opera"),
+            ("Thorium", cfg / "thorium"),
+        ]
+    profiles = []
+    for name, root in roots:
+        if not root.is_dir():
+            continue
+        if (root / "Cookies").is_file() or (root / "Network" / "Cookies").is_file() or (root / "Preferences").is_file():
+            profiles.append((f"{name} (Root)", root))
+        try:
+            for child in sorted(root.iterdir()):
+                if child.is_dir() and (child.name == "Default" or child.name.startswith("Profile ") or child.name in ("Guest Profile", "System Profile")):
+                    profiles.append((f"{name} [{child.name}]", child))
+        except OSError:
+            pass
+    return profiles
+
+
+def discover_firefox_profiles(home: Path, os_name: str) -> List[Tuple[str, Path]]:
+    if os_name == "Darwin":
+        base = home / "Library" / "Application Support"
+        roots = [
+            ("Firefox", base / "Firefox" / "Profiles"),
+            ("Zen", base / "zen" / "Profiles"),
+            ("LibreWolf", base / "LibreWolf" / "Profiles"),
+            ("Waterfox", base / "Waterfox" / "Profiles"),
+        ]
+    else:
+        roots = [
+            ("Firefox", home / ".mozilla" / "firefox"),
+            ("Zen", home / ".zen"),
+            ("LibreWolf", home / ".librewolf"),
+            ("Waterfox", home / ".waterfox"),
+        ]
+    profiles = []
+    for name, root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for child in sorted(root.iterdir()):
+                if child.is_dir() and ((child / "cookies.sqlite").is_file() or (child / "places.sqlite").is_file() or (child / "storage").is_dir()):
+                    profiles.append((f"{name} [{child.name}]", child))
+        except OSError:
+            pass
+    return profiles
+
+
+def run_browser_clean(home: Path, os_name: str, dry_run: bool, wipe_ls: bool = False) -> dict:
+    chromium = []
+    for lbl, prof in discover_chromium_profiles(home, os_name):
+        chromium.append(clean_chromium_profile(lbl, prof, dry_run, wipe_ls))
+    firefox = []
+    for lbl, prof in discover_firefox_profiles(home, os_name):
+        firefox.append(clean_firefox_profile(lbl, prof, dry_run))
+    safari = clean_safari(home, dry_run) if os_name == "Darwin" else None
+    return {"chromium": chromium, "firefox": firefox, "safari": safari, "wipe_ls": wipe_ls, "dry_run": dry_run}
+
+
+def browser_ls_profiles(browser: dict) -> List[str]:
+    return [r["label"] for r in browser.get("chromium", []) if r.get("ls_detected")]
+
+
+def browser_has_hits(browser: dict) -> bool:
+    if not browser:
+        return False
+    for r in browser.get("chromium", []):
+        if r["db_rows"] or r["origin_dirs"] or r["json_entries"] or r["ls_detected"]:
+            return True
+    for r in browser.get("firefox", []):
+        if r["db_rows"] or r["origin_dirs"]:
+            return True
+    s = browser.get("safari")
+    if s and (s["cookies"] or s["db_rows"] or s["origin_dirs"] or s.get("tcc_blocked")):
+        return True
+    return False
+
+
+def browser_errors(browser: dict) -> List[str]:
+    errs: List[str] = []
+    if not browser:
+        return errs
+    for r in browser.get("chromium", []) + browser.get("firefox", []):
+        for e in r.get("errors", []):
+            errs.append(f"{r['label']} -> {e}")
+    s = browser.get("safari")
+    if s:
+        for e in s.get("errors", []):
+            errs.append(f"Safari -> {e}")
+    return errs
+
+
+def browser_totals(browser: dict) -> Dict[str, int]:
+    out = {"db_rows": 0, "origin_dirs": 0, "json_entries": 0, "caches_cleared": 0, "ls_wiped": 0, "safari_tcc": 0}
+    if not browser:
+        return out
+    for r in browser.get("chromium", []):
+        out["db_rows"] += r.get("db_rows", 0)
+        out["origin_dirs"] += r.get("origin_dirs", 0)
+        out["json_entries"] += r.get("json_entries", 0)
+        out["caches_cleared"] += r.get("caches_cleared", 0)
+        if r.get("ls_wiped"):
+            out["ls_wiped"] += 1
+    for r in browser.get("firefox", []):
+        out["db_rows"] += r.get("db_rows", 0)
+        out["origin_dirs"] += r.get("origin_dirs", 0)
+        out["caches_cleared"] += r.get("caches_cleared", 0)
+    s = browser.get("safari")
+    if s:
+        out["db_rows"] += s.get("db_rows", 0) + s.get("cookies", 0)
+        out["origin_dirs"] += s.get("origin_dirs", 0)
+        out["caches_cleared"] += s.get("caches_cleared", 0)
+        if s.get("tcc_blocked"):
+            out["safari_tcc"] = 1
+    return out
+
+
+def print_browser_summary(browser: dict, indent: str = "    ") -> None:
+    if not browser:
+        return
+    any_hit = False
+    for r in browser.get("chromium", []):
+        if r["db_rows"] or r["origin_dirs"] or r["json_entries"] or r["ls_detected"] or r["errors"]:
+            any_hit = True
+            ls_note = "，含 LocalStorage/SessionStorage" if r["ls_detected"] else ""
+            print(f"{indent}- {r['label']}：Cookies/历史/保存的密码等 {r['db_rows']} 条，站点存储目录 {r['origin_dirs']} 个，站点配置 {r['json_entries']} 项{ls_note}")
+            for e in r["errors"][:3]:
+                print(f"{indent}    ! {e}（若浏览器未退出会锁住数据库）")
+    for r in browser.get("firefox", []):
+        if r["db_rows"] or r["origin_dirs"] or r["errors"]:
+            any_hit = True
+            print(f"{indent}- {r['label']}：Cookies/历史/登录记录等 {r['db_rows']} 条，站点存储目录 {r['origin_dirs']} 个")
+            for e in r["errors"][:3]:
+                print(f"{indent}    ! {e}")
+    s = browser.get("safari")
+    if s and (s["cookies"] or s["db_rows"] or s["origin_dirs"] or s.get("tcc_blocked") or s["errors"]):
+        any_hit = True
+        tcc_note = "（部分目录受 macOS 隐私保护：请给终端完全磁盘访问权限，或在 Safari 设置→隐私→管理网站数据中搜索 workbuddy / codebuddy / copilot 并移除）" if s.get("tcc_blocked") else ""
+        print(f"{indent}- Safari：登录 Cookies {s['cookies']} 条，历史/缓存/HSTS 记录 {s['db_rows']} 条，站点存储目录 {s['origin_dirs']} 个{tcc_note}")
+        for e in s["errors"][:3]:
+            print(f"{indent}    ! {e}")
+    if not any_hit:
+        print(f"{indent}（未在主流浏览器中检测到 WorkBuddy / CodeBuddy / Copilot 网页登录账号痕迹）")
+
+
+def find_shell_env_hits(home: Path) -> List[Tuple[Path, List[int]]]:
+    rc_files = [
+        home / ".zshrc",
+        home / ".zprofile",
+        home / ".zshenv",
+        home / ".bashrc",
+        home / ".bash_profile",
+        home / ".bash_login",
+        home / ".profile",
+        home / ".config" / "fish" / "config.fish",
+    ]
+    hits: List[Tuple[Path, List[int]]] = []
+    for rc in rc_files:
+        if not rc.is_file():
+            continue
+        try:
+            lines = rc.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        matched_nums = [idx for idx, line in enumerate(lines, 1) if any(p.search(line) for p in SHELL_ENV_PATTERNS)]
+        if matched_nums:
+            hits.append((rc, matched_nums))
+    return hits
+
+
+def clean_shell_env_hits(hits: List[Tuple[Path, List[int]]], uid: int, gid: int) -> Tuple[int, List[str]]:
+    """删除 Shell 配置里 WORKBUDDY_* / WBX_* 变量行。故意不留含密钥的备份。"""
+    cleaned = 0
+    errors: List[str] = []
+    for rc, _ in hits:
+        try:
+            mode = rc.stat().st_mode & 0o7777
+            lines = rc.read_text(encoding="utf-8", errors="ignore").splitlines(keepends=True)
+            kept = [l for l in lines if not any(p.search(l) for p in SHELL_ENV_PATTERNS)]
+            if len(kept) == len(lines):
+                continue
+            rc.write_text("".join(kept), encoding="utf-8")
+            try:
+                os.chmod(rc, mode)
+            except OSError:
+                pass
+            safe_chown(rc, uid, gid)
+            cleaned += 1
+        except OSError as exc:
+            errors.append(f"{rc}: {exc}")
+    return cleaned, errors
+
+
+
 def build_uninstall_plan(home: Path, os_name: str) -> dict:
     items: List[dict] = []
     seen: set = set()
@@ -16722,6 +17869,9 @@ def build_uninstall_plan(home: Path, os_name: str) -> dict:
     if os_name == "Linux":
         for base in (".config", ".cache", ".local/share", ".local/state"):
             scan_named_children(items, seen, "WorkBuddy 数据、项目与个人配置", home / base, "Linux 应用数据")
+
+    # 1b) 本机已安装的软件：WorkBuddy CLI 全局包与命令入口、Homebrew 安装目录、编辑器扩展、桌面项
+    _add_installed_software(add, items, seen, home, os_name, os.environ.get("WBX_TARGET_USER", ""))
 
     # 2) macOS ~/Library 与其它用户痕迹
     if os_name == "Darwin":
@@ -16843,21 +17993,34 @@ def build_uninstall_plan(home: Path, os_name: str) -> dict:
 
 def print_uninstall_scan(plan: dict) -> None:
     items = plan["items"]
-    if not items and not plan["keychain"] and not plan["receipts"]:
+    browser = plan.get("browser")
+    shell_hits = plan.get("shell", [])
+    has_browser = browser_has_hits(browser) if browser else False
+    if not items and not plan["keychain"] and not plan["receipts"] and not has_browser and not shell_hits:
         print("✓ 未检测到 WorkBuddy 应用、数据、项目、缓存或登录凭证残留；本机已是未安装状态。")
         return
-    print(f"检测到 {len(items)} 项 WorkBuddy 文件/目录，共 {fmt_bytes(plan['total_bytes'])}，将全部永久删除：")
-    last_cat = None
-    for it in items:
-        if it["category"] != last_cat:
-            print(f"\n  [{it['category']}]")
-            last_cat = it["category"]
-        print(f"    - {it['desc']} ({fmt_bytes(it['size'])})")
-        print(f"      路径：{it['path']}")
+    if items:
+        print(f"检测到 {len(items)} 项 WorkBuddy 文件/目录，共 {fmt_bytes(plan['total_bytes'])}，将全部永久删除：")
+        last_cat = None
+        for it in items:
+            if it["category"] != last_cat:
+                print(f"\n  [{it['category']}]")
+                last_cat = it["category"]
+            print(f"    - {it['desc']} ({fmt_bytes(it['size'])})")
+            print(f"      路径：{it['path']}")
+    else:
+        print("未检测到 WorkBuddy 本地文件残留，但检测到以下账户/配置痕迹：")
     if plan["keychain"]:
-        print(f"\n  [macOS 钥匙串] {len(plan['keychain'])} 项 WorkBuddy 登录/加密凭证将删除（不显示密钥内容）")
+        print(f"\n  [macOS 钥匙串] {len(plan['keychain'])} 项 WorkBuddy / CodeBuddy / Copilot 登录/加密凭证将删除（不显示密钥内容）")
     if plan["receipts"]:
         print("\n  [安装收据] " + ", ".join(plan["receipts"]))
+    if shell_hits:
+        print(f"\n  [Shell 环境变量] {len(shell_hits)} 个配置文件含 WorkBuddy 变量，将删除命中行：")
+        for rc, nums in shell_hits:
+            print(f"    - {rc}（第 {', '.join(map(str, nums))} 行）")
+    if browser is not None:
+        print("\n  [浏览器网页登录账号与痕迹]（Cookies / 保存的密码 / 历史 / IndexedDB / Service Worker / 本地存储）")
+        print_browser_summary(browser)
     if plan["external"]:
         print("\n  [安全提示：以下外部目录只是登记在 WorkBuddy 里，并非 ~/WorkBuddy 生成的项目文件，不会删除]")
         for path in plan["external"]:
@@ -16891,7 +18054,7 @@ def find_keychain_items(_os_name: str, target_user: str) -> List[dict]:
         if not current_class:
             return
         blob = " ".join(str(v) for v in current_attrs.values()).lower()
-        if "workbuddy" in blob:
+        if any(k in blob for k in KEYCHAIN_KEYWORDS):
             items.append({"class": current_class, "attrs": dict(current_attrs)})
         current_class = ""
         current_attrs = {}
@@ -17052,13 +18215,26 @@ def main() -> int:
 
     if mode == "uninstall-scan":
         plan = build_uninstall_plan(home, os_name)
+        browser = run_browser_clean(home, os_name, dry_run=True)
+        plan["browser"] = browser
+        plan["shell"] = find_shell_env_hits(home)
         print_uninstall_scan(plan)
+        print(f"__WBX_LS_COUNT__={len(browser_ls_profiles(browser))}")
         return 0
 
     if mode == "uninstall-clean":
+        opts = {}
+        for part in (option or "").split(","):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                opts[k.strip()] = v.strip()
+        wipe_ls = opts.get("ls", "1") == "1"
+        do_env = opts.get("env", "1") == "1"
         plan = build_uninstall_plan(home, os_name)
         items = plan["items"]
-        if not items and not plan["keychain"] and not plan["receipts"]:
+        pre_browser = run_browser_clean(home, os_name, dry_run=True)
+        pre_shell = find_shell_env_hits(home)
+        if not items and not plan["keychain"] and not plan["receipts"] and not browser_has_hits(pre_browser) and not pre_shell:
             print("✓ 未检测到 WorkBuddy 残留，本机已是未安装状态。")
             return 0
         prefs_domains = []
@@ -17100,10 +18276,39 @@ def main() -> int:
             for err in errors:
                 print("    - " + err)
         print(f"已删除 {ok_count} 项 WorkBuddy 应用/数据/项目/缓存，释放约 {fmt_bytes(freed)}。")
-        # 复检：重新按相同根目录扫描，若还有残留则明确列出并非零退出。
+
+        # 清理 Shell 配置里的 WorkBuddy API 密钥/环境变量行（不留含密钥备份）
+        cleaned_rc = 0
+        env_errors: List[str] = []
+        if do_env and pre_shell:
+            cleaned_rc, env_errors = clean_shell_env_hits(pre_shell, uid, gid)
+            if cleaned_rc:
+                print(f"• 已清理 {cleaned_rc} 个 Shell 配置文件中的 WORKBUDDY_* 环境变量/API 密钥行（未保留含密钥备份）")
+        for err in env_errors:
+            print("    - Shell 清理失败：" + err)
+
+        # 清理所有主流浏览器里的 WorkBuddy / CodeBuddy / Copilot 网页登录账号、Cookies、保存的密码、历史与本地存储
+        browser_result = run_browser_clean(home, os_name, dry_run=False, wipe_ls=wipe_ls)
+        totals = browser_totals(browser_result)
+        b_errs = browser_errors(browser_result)
+        if any(totals.values()):
+            print(f"• 已清理浏览器网页登录数据：Cookies/历史/保存的密码等 {totals['db_rows']} 条，站点存储目录 {totals['origin_dirs']} 个，站点配置 {totals['json_entries']} 项，关联缓存目录 {totals['caches_cleared']} 处")
+        if totals["ls_wiped"]:
+            print(f"• 已彻底清空 {totals['ls_wiped']} 个 Chromium 配置档中含 WorkBuddy / CodeBuddy 痕迹的 LocalStorage 与 SessionStorage")
+        if totals["safari_tcc"]:
+            print("• Safari 部分目录受 macOS 隐私保护（TCC）限制未清到：请给终端完全磁盘访问权限后重跑，或在 Safari 设置→隐私→管理网站数据里搜索 workbuddy / codebuddy / copilot 并移除。")
+        if b_errs:
+            print("• 浏览器清理过程中有错误（浏览器未退出会锁库）：")
+            for err in b_errs[:20]:
+                print("    - " + err)
+
+        # 复检：本地文件 + CLI/扩展/安装目录 + Shell 配置 + 浏览器账号痕迹
         after = build_uninstall_plan(home, os_name)
+        after_browser = run_browser_clean(home, os_name, dry_run=True)
+        after_shell = find_shell_env_hits(home)
         left = after["items"]
-        if left or after["keychain"] or after["receipts"]:
+        browser_left = browser_has_hits(after_browser)
+        if left or after["keychain"] or after["receipts"] or browser_left or after_shell:
             print("✗ 复检仍有残留：")
             for it in left:
                 print("    - " + str(it["path"]))
@@ -17111,10 +18316,15 @@ def main() -> int:
                 print(f"    - 钥匙串仍有 {len(after['keychain'])} 项")
             if after["receipts"]:
                 print("    - 安装收据：" + ", ".join(after["receipts"]))
+            if after_shell:
+                print("    - Shell 配置仍有 WORKBUDDY_* 环境变量：" + ", ".join(str(rc) for rc, _ in after_shell))
+            if browser_left:
+                print("    - 浏览器仍有 WorkBuddy / CodeBuddy / Copilot 网页登录账号或本地存储痕迹：")
+                print_browser_summary(after_browser, "      ")
             return 1
-        if errors:
+        if errors or env_errors or b_errs:
             return 1
-        print("✓ 复检通过：未发现 WorkBuddy 应用、项目、个人配置、缓存、日志、后台项或登录凭证残留。")
+        print("✓ 复检通过：未发现 WorkBuddy 应用、已安装 CLI、项目、个人配置、缓存、日志、后台项、Shell 环境变量或浏览器网页登录账号残留。")
         if plan["external"]:
             print("• 以下外部目录只是曾被 WorkBuddy 登记，不属于 WorkBuddy 数据，按安全策略未删除：")
             for path in plan["external"]:
@@ -17136,17 +18346,50 @@ wbx_uninstall_usage() {
 
 用法：
   fuwuqi wb-uninstall                交互预览并确认后彻底卸载
-  fuwuqi wb-uninstall --dry-run      只扫描并列出将删除的应用、项目、数据、缓存与凭证，不删任何东西
-  fuwuqi wb-uninstall --yes          免确认直接执行（用于自动化；仍会先输出预览）
+  fuwuqi wb-uninstall --dry-run      只扫描并列出将删除的应用、软件、项目、数据、缓存、凭证与网页登录账号，不删任何东西
+  fuwuqi wb-uninstall --yes          免确认直接执行（仍先打印预览；默认同时退出浏览器并清空相关 LocalStorage）
 选项：
   --user <用户名>                    指定 WorkBuddy 所属用户（默认当前用户 / sudo 的真实用户）
+  --close-browsers / --keep-browsers 清理前自动退出 / 不退出正在运行的浏览器（默认：交互询问，--yes 时自动退出）
+  --wipe-local-storage / --keep-local-storage  是否清空含 WorkBuddy 痕迹的 Chromium LocalStorage/SessionStorage（默认清空）
+  --keep-shell-env                   保留 Shell 配置中的 WORKBUDDY_* 变量（默认删除）
   -h, --help                         显示本帮助
 
-会删除：WorkBuddy 应用本体（含废纸篓副本）、~/.workbuddy* 全部数据（含项目/聊天/API/登录）、~/WorkBuddy 项目、
-        ~/Library 下 WorkBuddy/WorkBuddyPatcher/com.tencent.workbuddy* 偏好/缓存/日志/WebKit/HTTPStorage/容器、
-        临时文件与套接字、系统级 WorkBuddy 残留、macOS 钥匙串 WorkBuddy 凭证、pkg 收据与 TCC 授权记录，
-        以及本工具箱的 Workbuddy开启无限N 后台守护（含旧版 LaunchAgent）、缓存与状态。外部登记的非 WorkBuddy 原始代码目录只解除登记、不删。
+会删除：WorkBuddy 应用本体（含废纸篓副本）、已安装的 WorkBuddy CLI 全局 npm 包（workbuddy-cli / @workbuddy/cli）与命令入口、
+        Homebrew Caskroom/Cellar 安装目录、/opt 等系统安装目录、编辑器中的 WorkBuddy 扩展、Linux 桌面项/自启动项；
+        ~/.workbuddy* 全部数据（含项目/聊天/API/登录）、~/WorkBuddy 项目、~/Library 下 WorkBuddy/WorkBuddyPatcher/com.tencent.workbuddy*
+        偏好/缓存/日志/WebKit/HTTPStorage/容器、临时文件与套接字、系统级 WorkBuddy 残留；
+        macOS 钥匙串中 WorkBuddy / CodeBuddy / Copilot 的登录密码与加密凭证、pkg 收据与 TCC 授权记录；
+        Shell 配置（~/.zshrc、~/.bashrc 等）里的 WORKBUDDY_* / WBX_* API 密钥与环境变量行；
+        全部主流浏览器（Chrome / Edge / Brave / Arc / Vivaldi / Opera / Firefox / Zen / Safari 等）中 workbuddy.cn、workbuddy.ai、
+        codebuddy.cn、codebuddy.ai、copilot.tencent.com 等域名的网页登录 Cookies、保存的密码、历史记录、IndexedDB、
+        Service Worker、站点配置与本地存储（其他网站的登录状态、书签和密码不受影响）；
+        以及本工具箱的 Workbuddy开启无限N 后台守护（含旧版 LaunchAgent）、缓存与状态。
+        外部登记的非 WorkBuddy 原始代码目录只解除登记、不删。
 WBX_UNINSTALL_HELP
+}
+
+# 优雅关闭会锁住 Cookies / 登录数据库的浏览器；沙箱测试直接跳过（测试里会打桩计数）。
+wbx_close_browsers() {
+    local user="$1" bapp bproc
+    [ -n "${BOX_WORKBUDDY_TEST_ROOT:-}" ] && return 0
+    say_info "正在关闭运行中的浏览器以释放 Cookies / 登录数据库…"
+    if [ "$(uname -s)" = "Darwin" ]; then
+        for bapp in "Google Chrome" "Google Chrome Canary" "Google Chrome Beta" "Google Chrome Dev" "Chromium" "Microsoft Edge" "Brave Browser" "Arc" "Vivaldi" "Opera" "Opera GX" "Dia" "Comet" "Thorium" "Firefox" "Zen" "LibreWolf" "Waterfox" "Safari"; do
+            run_as_user "$user" "$(printf 'osascript -e %q >/dev/null 2>&1 || true' "tell application \"${bapp}\" to quit")"
+        done
+        sleep 2
+        pkill -TERM -u "$user" -x "Safari" >/dev/null 2>&1 || true
+        pkill -TERM -u "$user" -f 'com\.apple\.WebKit\.(Networking|WebContent|GPU)' >/dev/null 2>&1 || true
+        pkill -TERM -u "$user" -x "nsurlstoraged" >/dev/null 2>&1 || true
+        sleep 1
+    else
+        for bproc in chrome chromium chromium-browser google-chrome google-chrome-beta msedge brave vivaldi opera firefox zen librewolf waterfox; do
+            pkill -TERM -u "$user" -x "$bproc" >/dev/null 2>&1 || true
+        done
+        sleep 2
+    fi
+    return 0
 }
 
 wbx_clean_usage() {
@@ -17177,12 +18420,19 @@ WBX_CLEAN_HELP
 purge_workbuddy_all() {
     local dry_run=0 auto_yes=0 target_user="" arg="" user="" home_dir="" os_name="" py_bin="" engine_py=""
     local scan_out="" scan_rc=0 rc=0
+    local close_browsers="" wipe_ls="" clean_env="" wbx_ls_count="0" clean_opt=""
     while [ $# -gt 0 ]; do
         arg="$1"
         shift
         case "$arg" in
             --dry-run|--scan|-n) dry_run=1 ;;
             --yes|-y|--force) auto_yes=1 ;;
+            --close-browsers) close_browsers=1 ;;
+            --keep-browsers|--no-close-browsers) close_browsers=0 ;;
+            --wipe-local-storage) wipe_ls=1 ;;
+            --keep-local-storage) wipe_ls=0 ;;
+            --keep-shell-env) clean_env=0 ;;
+            --clean-shell-env) clean_env=1 ;;
             --user)
                 if [ $# -lt 1 ] || [ -z "${1:-}" ] || [ "${1#-}" != "$1" ]; then
                     say_err "--user 后面需要一个用户名"
@@ -17241,11 +18491,13 @@ purge_workbuddy_all() {
     fi
 
     echo ""
-    say_warn "【彻底卸载】将永久删除 WorkBuddy 的应用、项目、全部数据、API/登录凭证、缓存和后台守护，不可恢复。"
+    say_warn "【彻底卸载】将永久删除 WorkBuddy 的应用、已安装 CLI/扩展、项目、全部数据、API/登录凭证、缓存、Shell 环境变量与浏览器里的网页登录账号，不可恢复。"
     echo ""
     scan_out="$("$py_bin" "$engine_py" uninstall-scan "$user" "$home_dir" "$os_name" 2>&1)"
     scan_rc=$?
-    printf '%s\n' "$scan_out"
+    wbx_ls_count="$(printf '%s\n' "$scan_out" | sed -n 's/^__WBX_LS_COUNT__=//p' | tail -n 1)"
+    [ -n "$wbx_ls_count" ] || wbx_ls_count="0"
+    printf '%s\n' "$scan_out" | grep -v '^__WBX_LS_COUNT__='
     if [ "$scan_rc" -ne 0 ]; then
         rm -f "$engine_py"; ERR_FILE=""
         say_err "扫描 WorkBuddy 卸载范围失败（退出码 ${scan_rc}），未做任何删除。"
@@ -17253,7 +18505,7 @@ purge_workbuddy_all() {
     fi
     if [ "$dry_run" -eq 1 ]; then
         rm -f "$engine_py"; ERR_FILE=""
-        say_info "以上为只读预演结果，未删除任何文件、项目、偏好或凭证。"
+        say_info "以上为只读预演结果，未删除任何文件、项目、偏好、凭证或浏览器数据。"
         return 0
     fi
     if [ "$auto_yes" -eq 0 ]; then
@@ -17262,7 +18514,34 @@ purge_workbuddy_all() {
             rm -f "$engine_py"; ERR_FILE=""
             return 0
         fi
+        if [ -z "$close_browsers" ]; then
+            if ask_yes "清理前是否自动退出正在运行的浏览器（Chrome/Edge/Safari/Firefox 等）以释放 Cookies/登录数据库锁？[Y/n]: " 1; then
+                close_browsers=1
+            else
+                close_browsers=0
+            fi
+        fi
+        if [ -z "$wipe_ls" ] && [ "${wbx_ls_count:-0}" -gt 0 ]; then
+            say_info "检测到 ${wbx_ls_count} 个 Chromium 配置档的 LocalStorage/SessionStorage 含 WorkBuddy / CodeBuddy 痕迹。"
+            say_info "Chromium 把所有网站的 LocalStorage 合存在同一个 LevelDB；清空可做到 100% 无痕，其他网站 Cookies 不受影响。"
+            if ask_yes "是否一并清空这些配置档的 LocalStorage 与 SessionStorage？[Y/n]: " 1; then
+                wipe_ls=1
+            else
+                wipe_ls=0
+            fi
+        fi
+        if [ -z "$clean_env" ]; then
+            if ask_yes "是否删除 Shell 配置（~/.zshrc、~/.bashrc 等）中的 WORKBUDDY_* / WBX_* API 密钥与环境变量行？[Y/n]: " 1; then
+                clean_env=1
+            else
+                clean_env=0
+            fi
+        fi
     fi
+    [ -n "$close_browsers" ] || close_browsers=1
+    [ -n "$wipe_ls" ] || wipe_ls=1
+    [ -n "$clean_env" ] || clean_env=1
+    clean_opt="ls=${wipe_ls},env=${clean_env}"
 
     echo ""
     say_info "正在停止 WorkBuddy、移除 Workbuddy开启无限N 后台守护并执行彻底卸载…"
@@ -17272,11 +18551,19 @@ purge_workbuddy_all() {
         say_err "无法完全退出 WorkBuddy，已中止卸载；请手动退出客户端后重试。"
         return 1
     fi
-    "$py_bin" "$engine_py" uninstall-clean "$user" "$home_dir" "$os_name"
+    if [ "$close_browsers" -eq 1 ]; then
+        wbx_close_browsers "$user" || true
+    fi
+    if [ "$os_name" = "Linux" ] && [ -z "${BOX_WORKBUDDY_TEST_ROOT:-}" ] && command -v secret-tool >/dev/null 2>&1; then
+        for kw in workbuddy codebuddy copilot.tencent.com sso.codebuddy.cn; do
+            run_as_user "$user" "$(printf 'secret-tool clear service %q >/dev/null 2>&1 || true' "$kw")" || true
+        done
+    fi
+    "$py_bin" "$engine_py" uninstall-clean "$user" "$home_dir" "$os_name" "$clean_opt"
     rc=$?
     rm -f "$engine_py"; ERR_FILE=""
     if [ "$rc" -eq 0 ]; then
-        say_ok "WorkBuddy 已彻底卸载；应用、项目、个人配置/API、缓存、钥匙串凭证与后台项已清理并复检通过。"
+        say_ok "WorkBuddy 已彻底卸载；应用与 CLI、项目、个人配置/API、缓存、Shell 环境变量、钥匙串凭证、后台项及浏览器网页登录账号已清理并复检通过。"
     else
         say_err "WorkBuddy 卸载未完全成功（退出码 ${rc}）；请查看上方残留/权限错误，必要时用 sudo 重试。"
     fi
