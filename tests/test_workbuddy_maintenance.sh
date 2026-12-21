@@ -720,6 +720,54 @@ check "沙箱用户目录中不再残留任何 Shell API 密钥或含密钥备�
 purge_workbuddy_all --dry-run > "$WORK/uninstall-clean-again.out" 2>&1
 check "卸载后复扫：已是未安装状态" "[ $? -eq 0 ] && grep -q '已是未安装状态' '$WORK/uninstall-clean-again.out'"
 
+echo "== 菜单16 卸载收尾：系统临时目录被 WebKit XPC 重建后的重试与复检 =="
+# 回归：macOS 上 WorkBuddy 退出后 WebKit XPC 会在 /private/var/folders/.../T 重建
+# com.apple.WebKit.*+com.tencent.workbuddy.mac 容器。引擎会重试删除并 time.sleep(0.5)，
+# 早期版本漏了 import time，只在这条分支抛 NameError，导致复检没跑、界面报“卸载未完全成功”。
+wbx_make_engine > "$WORK/engine_retry.py" || bad "导出卸载引擎失败"
+RETRY_HOME="$WORK/retryhome"
+RETRY_TMP="$ROOT/tmp/com.apple.WebKit.WebContent+com.tencent.workbuddy.mac"
+mkdir -p "$RETRY_HOME" "$RETRY_TMP"
+printf 'rebuilt-by-webkit\n' > "$RETRY_TMP/container.plist"
+python3 - "$WORK/engine_retry.py" "$RETRY_HOME" "$ROOT" "$(id -un)" > "$WORK/uninstall-rebuild.out" 2>&1 <<'PYRETRY'
+import importlib.util
+import os
+import shutil
+import sys
+from pathlib import Path
+
+engine, home, root, user = sys.argv[1:5]
+os.environ["BOX_WORKBUDDY_TEST_ROOT"] = root
+spec = importlib.util.spec_from_file_location("wbx_retry_engine", engine)
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+target = Path(root) / "tmp" / "com.apple.WebKit.WebContent+com.tencent.workbuddy.mac"
+orig_remove = m.remove_target
+state = {"removals": 0, "recreated": False}
+
+def flaky_remove(path):
+    ok, err = orig_remove(path)
+    if ok and Path(path) == target:
+        state["removals"] += 1
+        if not state["recreated"]:
+            # 模拟 WebKit XPC 服务在清理后立刻重建同名临时容器。
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "rebuilt.plist").write_text("rebuilt once\n", encoding="utf-8")
+            state["recreated"] = True
+            print("__RETRY_SIM__ recreated once", flush=True)
+    return ok, err
+
+m.remove_target = flaky_remove
+sys.argv = [engine, "uninstall-clean", user, home, "Darwin", "ls=1,env=1"]
+rc = m.main()
+print(f"__RETRY_SIM__ removed={state['removals']} recreated={state['recreated']}")
+sys.exit(rc)
+PYRETRY
+RETRY_RC=$?
+check "临时容器被重建后走重试分支不抛 NameError 并完成复检" "[ '$RETRY_RC' -eq 0 ] && grep -q '__RETRY_SIM__ removed=2 recreated=True' '$WORK/uninstall-rebuild.out' && grep -q '复检通过：未发现 WorkBuddy' '$WORK/uninstall-rebuild.out'" "rc=$RETRY_RC"
+check "重试后重建的临时容器确实被删干净" "[ ! -e '$RETRY_TMP' ]"
+
 echo "== 静态新增防护 =="
 check "macOS TCC 重置以目标用户身份执行" "grep -q '_as_user(\[\"tccutil\", \"reset\", \"All\", dom\], target_user)' '$SOURCE_FILE'"
 check "历史清理已纳入 file-history/changes/blob_storage/Crashpad" "grep -q '(\"file-history\",' '$SOURCE_FILE' && grep -q '(\"changes-detail\",' '$SOURCE_FILE' && grep -q '(\"changes-index\",' '$SOURCE_FILE' && grep -q '(\"app/session/blob_storage\",' '$SOURCE_FILE' && grep -q '(\"app/Crashpad\",' '$SOURCE_FILE'"
