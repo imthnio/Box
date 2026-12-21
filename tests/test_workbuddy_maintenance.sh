@@ -767,6 +767,29 @@ PYRETRY
 RETRY_RC=$?
 check "临时容器被重建后走重试分支不抛 NameError 并完成复检" "[ '$RETRY_RC' -eq 0 ] && grep -q '__RETRY_SIM__ removed=2 recreated=True' '$WORK/uninstall-rebuild.out' && grep -q '复检通过：未发现 WorkBuddy' '$WORK/uninstall-rebuild.out'" "rc=$RETRY_RC"
 check "重试后重建的临时容器确实被删干净" "[ ! -e '$RETRY_TMP' ]"
+python3 - "$WORK/engine_retry.py" "$WORK/rm-fail-case" > "$WORK/remove-target-check.out" 2>&1 <<'PYRMTARGET'
+import importlib.util
+import sys
+from pathlib import Path
+
+engine, case = sys.argv[1:3]
+spec = importlib.util.spec_from_file_location("wbx_rm_engine", engine)
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+d = Path(case)
+d.mkdir(parents=True, exist_ok=True)
+(d / "still-here").write_text("x", encoding="utf-8")
+orig_rmtree = m.shutil.rmtree
+# 模拟旧版 onerror 吞掉 rmdir 的 Operation not permitted：rmtree 没报错，但目录原封不动。
+m.shutil.rmtree = lambda *a, **k: None
+ok, err = m.remove_target(d)
+print("STILL_THERE", ok, bool(err), d.exists())
+m.shutil.rmtree = orig_rmtree
+ok2, err2 = m.remove_target(d)
+print("REAL_REMOVE", ok2, err2 == "", not d.exists())
+PYRMTARGET
+check "受保护目录删不掉时 remove_target 返回失败并带原因，不再谎报已删除；可删目录仍正常删除" "grep -q '^STILL_THERE False True True$' '$WORK/remove-target-check.out' && grep -q '^REAL_REMOVE True True True$' '$WORK/remove-target-check.out'"
 
 echo "== 静态新增防护 =="
 check "macOS TCC 重置以目标用户身份执行" "grep -q '_as_user(\[\"tccutil\", \"reset\", \"All\", dom\], target_user)' '$SOURCE_FILE'"

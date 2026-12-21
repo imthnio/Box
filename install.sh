@@ -16467,15 +16467,24 @@ def remove_target(path: Path) -> Tuple[bool, str]:
     try:
         if path.is_symlink() or path.is_file():
             path.unlink()
+            if os.path.lexists(str(path)):
+                return False, "删除后仍存在"
             return True, ""
         if path.is_dir():
             def _onerror(func, p, _exc):
-                try:
-                    os.chmod(p, stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
-                    func(p)
-                except Exception:
-                    pass
+                # macOS WebKit XPC 留下的临时容器会带 sunlnk 标志与 com.apple.rootless 扩展属性，
+                # 普通用户无法删除。先尽力清掉不可删除标志（root 下可能成功），再 chmod 重试；
+                # 仍然失败必须把异常抛出去，不能像旧版那样 pass 掉，否则会谎报“已删除”。
+                if shutil.which("chflags"):
+                    try:
+                        subprocess.run(["chflags", "nosunlnk", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+                    except Exception:
+                        pass
+                os.chmod(p, stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
+                func(p)
             shutil.rmtree(str(path), onerror=_onerror)
+            if os.path.lexists(str(path)):
+                return False, "删除后仍存在（可能被系统进程重建，或受 macOS sunlnk / com.apple.rootless 保护）"
             return True, ""
         return False, "not found"
     except Exception as exc:  # noqa: BLE001 - 逐项收集错误，不中断其它清理

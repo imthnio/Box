@@ -139,7 +139,8 @@ fuwuqi wb-uninstall --keep-shell-env       # 保留 ~/.zshrc、~/.bashrc 等里�
   - `--yes` 模式下默认自动退出正在运行的浏览器以释放 Cookies/SQLite 锁（可用 `--keep-browsers` 禁止）；交互模式下会逐项询问。数据库被占用或 Safari 受 macOS「完全磁盘访问」限制时会明确列出残留/手动处理路径并非零退出，不会假装已清干净。
   - 浏览器 SQLite 清理启用 `PRAGMA secure_delete=ON` 并在提交后截断 WAL，避免已删 Cookie/密码明文残留在数据库空闲页。
 - **外部登记目录安全策略**：如果 WorkBuddy 历史中登记过用户自己的外部代码目录（如 `~/code/myproject`），它不属于 WorkBuddy 生成的数据。卸载只删除数据库中的登记、不删除这些外部原始代码，并在预览和结果中明确列出；`~/WorkBuddy` 下生成的项目文件则全部删除。
-- **复检**：卸载完成后重新扫描应用/CLI/扩展/安装目录、`~/.workbuddy*`、默认工作区、Library、临时目录、钥匙串、Shell 配置与上述所有浏览器数据库；仍有残留会逐项列出并返回非零。全程只使用 Python 标准库。
+- **复检**：卸载完成后重新扫描应用/CLI/扩展/安装目录、`~/.workbuddy*`、默认工作区、Library、临时目录、钥匙串、Shell 配置与上述所有浏览器数据库；仍有残留会逐项列出并返回非零，删除失败的项目不会再被误报为“已删除”。全程只使用 Python 标准库。
+- **macOS WebKit 临时容器**：WorkBuddy 退出后，WebKit XPC 可能在 `/private/var/folders/.../T/com.apple.WebKit.*+com.workbuddy.workbuddy-ai` 留下空目录，并被 macOS 标成 `sunlnk` 与 `com.apple.rootless`，普通用户无法删除。卸载器会重试清理并如实报告残留；这些是系统托管的空容器（不含应用、聊天、账号或凭证），重启后系统会回收，或在 `sudo fuwuqi wb-uninstall --yes` 下由 root 清理。
 - **与菜单 12 的关系**：菜单 12「彻底清理本机 Codex」清的是 Codex CLI / ChatGPT 桌面端、Keychain 与 chatgpt.com / openai.com 浏览器数据；菜单 16 沿用同一套浏览器精准清理框架（Chromium / Firefox / Safari 的 Cookies、保存的密码、历史、站点存储与 HSTS），换成 WorkBuddy 的软件清单与域名，并额外覆盖全局 CLI 包、编辑器扩展、Shell `WORKBUDDY_*` 环境变量与 `secure_delete` 安全擦除。
 
 ## 清理 WorkBuddy 历史项目（菜单 17）
