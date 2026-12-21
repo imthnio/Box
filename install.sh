@@ -18144,16 +18144,56 @@ def is_mac_rebuildable_temp(p: Path) -> bool:
     return any(real.startswith(pre) for pre in prefixes)
 
 
+MACOS_UF_UNDELETABLE = 0x100000  # sunlnk：WebKit 给自家沙箱临时容器打的“不可删除”标志
+
+
+def is_macos_managed_webkit_temp(p: Path) -> bool:
+    """macOS 系统托管的 WebKit 空沙箱容器：sunlnk 标志 + com.apple.rootless 扩展属性，且目录为空。
+
+    这类目录由 WebKit XPC 为任意使用 WKWebView 的应用创建（Safari、Finder、WorkBuddy 等同款），
+    普通用户甚至 rootless 规则下都不能 unlink/rmdir，也不含任何应用数据。重启后系统会回收，
+    因此不能把它们当成“卸载失败/残留数据”。只要目录非空或缺少系统保护标记，就不算托管容器。
+    """
+    try:
+        if not is_mac_rebuildable_temp(p):
+            return False
+        name = p.name
+        if not name.startswith("com.apple.WebKit.") or "+" not in name:
+            return False
+        bundle = name.split("+", 1)[1].lower()
+        if WORKBUDDY_TOKEN not in bundle:
+            return False
+        if p.is_symlink() or not p.is_dir():
+            return False
+        st = os.lstat(str(p))
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        if not (getattr(st, "st_flags", 0) & MACOS_UF_UNDELETABLE):
+            return False
+        with os.scandir(str(p)) as entries:
+            if next(entries, None) is not None:
+                return False
+        if not shutil.which("xattr"):
+            return False
+        probe = subprocess.run(["xattr", "-p", "com.apple.rootless", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+        return probe.returncode == 0
+    except Exception:
+        return False
+
+
 def print_uninstall_scan(plan: dict) -> None:
-    items = plan["items"]
+    all_items = plan["items"]
+    managed = [it for it in all_items if is_macos_managed_webkit_temp(it["path"])]
+    items = [it for it in all_items if it not in managed]
     browser = plan.get("browser")
     shell_hits = plan.get("shell", [])
     has_browser = browser_has_hits(browser) if browser else False
-    if not items and not plan["keychain"] and not plan["receipts"] and not has_browser and not shell_hits:
+    if not items and not managed and not plan["keychain"] and not plan["receipts"] and not has_browser and not shell_hits:
         print("✓ 未检测到 WorkBuddy 应用、数据、项目、缓存或登录凭证残留；本机已是未安装状态。")
         return
     if items:
-        print(f"检测到 {len(items)} 项 WorkBuddy 文件/目录，共 {fmt_bytes(plan['total_bytes'])}，将全部永久删除：")
+        actionable_bytes = sum(it["size"] for it in items)
+        print(f"检测到 {len(items)} 项 WorkBuddy 文件/目录，共 {fmt_bytes(actionable_bytes)}，将全部永久删除：")
         last_cat = None
         for it in items:
             if it["category"] != last_cat:
@@ -18161,6 +18201,8 @@ def print_uninstall_scan(plan: dict) -> None:
                 last_cat = it["category"]
             print(f"    - {it['desc']} ({fmt_bytes(it['size'])})")
             print(f"      路径：{it['path']}")
+    elif managed:
+        print("✓ 未检测到需要清理的 WorkBuddy 应用、数据、项目或凭证；只有 macOS 系统托管的空沙箱容器（见下）。")
     else:
         print("未检测到 WorkBuddy 本地文件残留，但检测到以下账户/配置痕迹：")
     if plan["keychain"]:
@@ -18174,6 +18216,10 @@ def print_uninstall_scan(plan: dict) -> None:
     if browser is not None:
         print("\n  [浏览器网页登录账号与痕迹]（Cookies / 保存的密码 / 历史 / IndexedDB / Service Worker / 本地存储）")
         print_browser_summary(browser)
+    if managed:
+        print(f"\n  [macOS 托管的 WebKit 空沙箱容器] {len(managed)} 项（0 B，sunlnk + com.apple.rootless 保护，不含聊天/账号/凭证；普通权限不可删，重启后由系统回收，不计为卸载残留）")
+        for it in managed:
+            print(f"    - {it['path']}")
     if plan["external"]:
         print("\n  [安全提示：以下外部目录只是登记在 WorkBuddy 里，并非 ~/WorkBuddy 生成的项目文件，不会删除]")
         for path in plan["external"]:
@@ -18383,14 +18429,18 @@ def main() -> int:
         do_env = opts.get("env", "1") == "1"
         plan = build_uninstall_plan(home, os_name)
         items = plan["items"]
+        # macOS WebKit 托管的空沙箱容器带 sunlnk + com.apple.rootless，普通用户删不掉且不含任何数据；
+        # 单独归类，不把它们计入删除失败或卸载残留。
+        managed_webkit = [it for it in items if is_macos_managed_webkit_temp(it["path"])]
+        actionable_items = [it for it in items if it not in managed_webkit]
         pre_browser = run_browser_clean(home, os_name, dry_run=True)
         pre_shell = find_shell_env_hits(home)
-        if not items and not plan["keychain"] and not plan["receipts"] and not browser_has_hits(pre_browser) and not pre_shell:
+        if not actionable_items and not managed_webkit and not plan["keychain"] and not plan["receipts"] and not browser_has_hits(pre_browser) and not pre_shell:
             print("✓ 未检测到 WorkBuddy 残留，本机已是未安装状态。")
             return 0
         prefs_domains = []
         launch_plists: List[Path] = []
-        for it in items:
+        for it in actionable_items:
             p: Path = it["path"]
             namelow = p.name.lower()
             if ".plist" in namelow and "preferences" in str(p).lower():
@@ -18404,7 +18454,7 @@ def main() -> int:
         freed = 0
         ok_count = 0
         errors: List[str] = []
-        for it in items:
+        for it in actionable_items:
             p = it["path"]
             sz = it["size"]
             ok, err = remove_target(p)
@@ -18413,6 +18463,14 @@ def main() -> int:
                 ok_count += 1
             else:
                 errors.append(f"{p}: {err}")
+        for it in managed_webkit:
+            p = it["path"]
+            # 普通权限必定 EPERM，直接归类为系统托管空容器；root 运行时仍尽力清一次（可能成功）。
+            if os.geteuid() == 0:
+                ok, _err = remove_target(p)
+                if ok:
+                    freed += it["size"]
+                    ok_count += 1
         # 清理空的 fuwuqi 父目录（只有 ddy 子目录，不含 dp 等其它工具）
         for rel in (".local/share/fuwuqi", ".local/state/fuwuqi"):
             parent = home / rel
@@ -18457,7 +18515,7 @@ def main() -> int:
         # /private/var/folders/.../{T,C}/com.apple.WebKit.*+com.tencent.workbuddy.mac 这类临时容器目录，
         # 紧接其后的复检就会误报“仍有残留”。这里对系统临时目录下的残留再定向重试清理几轮。
         for _retry in range(3):
-            rebuilt = [it for it in build_uninstall_plan(home, os_name)["items"] if is_mac_rebuildable_temp(it["path"])]
+            rebuilt = [it for it in build_uninstall_plan(home, os_name)["items"] if is_mac_rebuildable_temp(it["path"]) and not is_macos_managed_webkit_temp(it["path"])]
             if not rebuilt:
                 break
             progressed = False
@@ -18473,7 +18531,17 @@ def main() -> int:
         after = build_uninstall_plan(home, os_name)
         after_browser = run_browser_clean(home, os_name, dry_run=True)
         after_shell = find_shell_env_hits(home)
-        left = after["items"]
+        left = []
+        managed_left: List[Path] = []
+        for it in after["items"]:
+            if is_macos_managed_webkit_temp(it["path"]):
+                managed_left.append(it["path"])
+            else:
+                left.append(it)
+        if managed_left:
+            print(f"• {len(managed_left)} 项 macOS WebKit 托管的空沙箱容器受 sunlnk / com.apple.rootless 保护，不含任何应用数据，重启后由系统回收，不计为卸载残留：")
+            for path in managed_left:
+                print(f"    - {path}")
         browser_left = browser_has_hits(after_browser)
         if left or after["keychain"] or after["receipts"] or browser_left or after_shell:
             print("✗ 复检仍有残留：")
@@ -18492,6 +18560,8 @@ def main() -> int:
         if errors or env_errors or b_errs:
             return 1
         print("✓ 复检通过：未发现 WorkBuddy 应用、已安装 CLI、项目、个人配置、缓存、日志、后台项、Shell 环境变量或浏览器网页登录账号残留。")
+        if managed_left:
+            print("✓ 卸载已完成；上述 macOS 托管空容器不属于 WorkBuddy 数据，无需处理。")
         if plan["external"]:
             print("• 以下外部目录只是曾被 WorkBuddy 登记，不属于 WorkBuddy 数据，按安全策略未删除：")
             for path in plan["external"]:

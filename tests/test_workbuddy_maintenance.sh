@@ -791,6 +791,81 @@ print("REAL_REMOVE", ok2, err2 == "", not d.exists())
 PYRMTARGET
 check "受保护目录删不掉时 remove_target 返回失败并带原因，不再谎报已删除；可删目录仍正常删除" "grep -q '^STILL_THERE False True True$' '$WORK/remove-target-check.out' && grep -q '^REAL_REMOVE True True True$' '$WORK/remove-target-check.out'"
 
+echo "== 菜单16：macOS 托管 WebKit 空沙箱容器不阻塞卸载成功 =="
+# 真实环境：WorkBuddy 退出后 /private/var/folders/.../T 留下
+# com.apple.WebKit.{GPU,Networking,WebContent}+com.workbuddy.workbuddy-ai，空目录带 sunlnk(0x100000)
+# 与 com.apple.rootless。普通用户 rmdir 返回 EPERM，属于系统托管空壳，不该让整个卸载返回 1。
+mkdir -p "$WORK/managed-unit/com.apple.WebKit.GPU+com.workbuddy.workbuddy-ai"
+python3 - "$WORK/engine_retry.py" "$WORK/managed-unit/com.apple.WebKit.GPU+com.workbuddy.workbuddy-ai" > "$WORK/managed-classify.out" 2>&1 <<'PYCLASSIFY'
+import importlib.util
+import stat
+import sys
+import types
+from pathlib import Path
+
+engine, d = sys.argv[1:3]
+d = Path(d)
+spec = importlib.util.spec_from_file_location("wbx_managed_unit", engine)
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+orig_lstat, orig_which, orig_run, orig_rebuild = m.os.lstat, m.shutil.which, m.subprocess.run, m.is_mac_rebuildable_temp
+try:
+    m.is_mac_rebuildable_temp = lambda p: True
+    m.shutil.which = lambda name: "/usr/bin/xattr" if name == "xattr" else orig_which(name)
+    m.subprocess.run = lambda *a, **k: types.SimpleNamespace(returncode=0)
+    m.os.lstat = lambda path: types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_flags=0x100000)
+    print("EMPTY_SUNLNK_ROOTLESS", m.is_macos_managed_webkit_temp(d))
+    (d / "chat.db").write_text("payload", encoding="utf-8")
+    print("NONEMPTY_NOT_MANAGED", m.is_macos_managed_webkit_temp(d))
+    (d / "chat.db").unlink()
+    m.os.lstat = lambda path: types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_flags=0)
+    print("NO_SUNLNK_NOT_MANAGED", m.is_macos_managed_webkit_temp(d))
+    m.os.lstat = orig_lstat
+    print("REAL_UNPROTECTED_NOT_MANAGED", m.is_macos_managed_webkit_temp(d))
+finally:
+    m.os.lstat, m.shutil.which, m.subprocess.run, m.is_mac_rebuildable_temp = orig_lstat, orig_which, orig_run, orig_rebuild
+PYCLASSIFY
+check "托管容器判定：仅空目录 + sunlnk + com.apple.rootless + WorkBuddy WebKit 名称才算，非空/无标志/普通目录都不算" "grep -q '^EMPTY_SUNLNK_ROOTLESS True$' '$WORK/managed-classify.out' && grep -q '^NONEMPTY_NOT_MANAGED False$' '$WORK/managed-classify.out' && grep -q '^NO_SUNLNK_NOT_MANAGED False$' '$WORK/managed-classify.out' && grep -q '^REAL_UNPROTECTED_NOT_MANAGED False$' '$WORK/managed-classify.out'"
+
+MANAGED_HOME="$WORK/managedhome"
+MANAGED_TMP="$ROOT/tmp/com.apple.WebKit.WebContent+com.workbuddy.workbuddy-ai"
+mkdir -p "$MANAGED_HOME" "$MANAGED_TMP"
+python3 - "$WORK/engine_retry.py" "$MANAGED_HOME" "$ROOT" "$(id -un)" > "$WORK/uninstall-managed.out" 2>&1 <<'PYMANAGED'
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+engine, home, root, user = sys.argv[1:5]
+os.environ["BOX_WORKBUDDY_TEST_ROOT"] = root
+spec = importlib.util.spec_from_file_location("wbx_managed_e2e", engine)
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+target = Path(root) / "tmp" / "com.apple.WebKit.WebContent+com.workbuddy.workbuddy-ai"
+orig_helper, orig_remove = m.is_macos_managed_webkit_temp, m.remove_target
+m.is_macos_managed_webkit_temp = lambda p: Path(p) == target
+
+def deny(path):
+    if Path(path) == target:
+        return False, "[Errno 1] Operation not permitted: '" + str(path) + "'"
+    return orig_remove(path)
+
+m.remove_target = deny
+sys.argv = [engine, "uninstall-scan", user, home, "Darwin", ""]
+scan_rc = m.main()
+print(f"__SCAN_RC__={scan_rc}")
+sys.argv = [engine, "uninstall-clean", user, home, "Darwin", "ls=1,env=1"]
+clean_rc = m.main()
+print(f"__CLEAN_RC__={clean_rc} target_still_there={target.exists()}")
+sys.exit(clean_rc)
+PYMANAGED
+MANAGED_RC=$?
+check "只剩系统托管空容器时卸载返回成功，不再报 EPERM / 复检仍有残留" "[ '$MANAGED_RC' -eq 0 ] && grep -q '^__SCAN_RC__=0$' '$WORK/uninstall-managed.out' && grep -q '^__CLEAN_RC__=0 target_still_there=True$' '$WORK/uninstall-managed.out' && ! grep -q '复检仍有残留' '$WORK/uninstall-managed.out' && ! grep -q 'Operation not permitted' '$WORK/uninstall-managed.out'"
+check "预演把系统托管空容器单独说明，不谎称会全部永久删除" "grep -q '只有 macOS 系统托管的空沙箱容器' '$WORK/uninstall-managed.out' && grep -q '不计为卸载残留' '$WORK/uninstall-managed.out'"
+check "正式卸载明确说明系统托管空容器不含数据、不计残留，并输出复检通过" "grep -q '不计为卸载残留' '$WORK/uninstall-managed.out' && grep -q '复检通过：未发现 WorkBuddy' '$WORK/uninstall-managed.out' && grep -q '卸载已完成；上述 macOS 托管空容器不属于 WorkBuddy 数据' '$WORK/uninstall-managed.out'"
+
 echo "== 静态新增防护 =="
 check "macOS TCC 重置以目标用户身份执行" "grep -q '_as_user(\[\"tccutil\", \"reset\", \"All\", dom\], target_user)' '$SOURCE_FILE'"
 check "历史清理已纳入 file-history/changes/blob_storage/Crashpad" "grep -q '(\"file-history\",' '$SOURCE_FILE' && grep -q '(\"changes-detail\",' '$SOURCE_FILE' && grep -q '(\"changes-index\",' '$SOURCE_FILE' && grep -q '(\"app/session/blob_storage\",' '$SOURCE_FILE' && grep -q '(\"app/Crashpad\",' '$SOURCE_FILE'"
