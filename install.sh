@@ -21,6 +21,7 @@
 #  15. Workbuddy开启无限N（WorkBuddy 全自动破甲：更新补丁器、注入校验并重启客户端）
 #  16. 彻底卸载 WorkBuddy（应用本体、项目、数据、API/登录凭证、缓存、后台项全部删除）
 #  17. 清理 WorkBuddy 历史项目（清聊天/项目/会话缓存与记忆；保留个性化设置、API 与 Workbuddy开启无限N）
+#  18. 反重力无限N（Antigravity CLI / agy 一键装甲，自动跟随 Minglink/Antigravity-jailbreak 上游最新版）
 #
 # 第 2 项只改系统账号的密码，用来进服务商网页控制台，或在本机 su、sudo。
 # SSH 配置保持原样，原来用密钥登录就还用密钥。
@@ -18979,10 +18980,874 @@ clean_workbuddy_history() {
 }
 
 # ==================== 主菜单 ====================
+# ==================== 18. 反重力无限N（Antigravity CLI / agy 装甲） ====================
+# 上游：Minglink/Antigravity-jailbreak。Box 负责下载上游最新 main、打 CLI-only 兼容补丁、
+# 安装/校验上游 L6 agy CLI 层，并写按需启动 wrapper；不注册 launchd / 登录项 / 后台活动。
+AGY_INFINITE_DISPLAY="反重力无限N"
+AGY_INFINITE_DEFAULT_REPO="Minglink/Antigravity-jailbreak"
+AGY_INFINITE_DEFAULT_REF="main"
+AGY_INFINITE_PORT=50100
+
+agy_inf_upstream_repo() {
+    printf '%s\n' "${AGY_INFINITE_REPO:-$AGY_INFINITE_DEFAULT_REPO}"
+}
+
+agy_inf_upstream_ref() {
+    printf '%s\n' "${AGY_INFINITE_REF:-$AGY_INFINITE_DEFAULT_REF}"
+}
+
+agy_inf_root() {
+    local home="$1"
+    if [ -n "${AGY_INFINITE_HOME:-}" ]; then
+        printf '%s\n' "$AGY_INFINITE_HOME"
+    else
+        printf '%s/.local/share/agarmor\n' "$home"
+    fi
+}
+
+agy_inf_state_dir() {
+    local home="$1"
+    if [ -n "${AGY_INFINITE_STATE:-}" ]; then
+        printf '%s\n' "$AGY_INFINITE_STATE"
+    else
+        printf '%s/.local/state/agarmor-infinite-n\n' "$home"
+    fi
+}
+
+agy_inf_raw_bases() {
+    local repo ref
+    repo="$(agy_inf_upstream_repo)"
+    ref="$(agy_inf_upstream_ref)"
+    printf '%s\n' "https://raw.githubusercontent.com/${repo}/${ref}"
+    printf '%s\n' "https://cdn.jsdelivr.net/gh/${repo}@${ref}"
+}
+
+agy_inf_curl_get() {
+    local url="$1" out="$2" max="${3:-20}" conn=8
+    [ "$max" -lt "$conn" ] 2>/dev/null && conn="$max"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout "$conn" --max-time "$max" -o "$out" "$url" 2>/dev/null
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T "$max" -t 1 -O "$out" "$url" 2>/dev/null
+    else
+        return 127
+    fi
+}
+
+agy_inf_json_version() {
+    local v=""
+    [ -f "$1" ] || return 1
+    v="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -n 1)"
+    [ -n "$v" ] || return 1
+    printf '%s\n' "$v"
+}
+
+agy_inf_source_version() {
+    local dir="$1"
+    [ -d "$dir" ] || return 1
+    agy_inf_json_version "$dir/package.json"
+}
+
+agy_inf_source_get() {
+    local key="$1" file="$2"
+    [ -f "$file" ] || return 0
+    sed -n "s/^${key}=//p" "$file" | tail -n 1
+}
+
+agy_inf_fetch_remote_version() {
+    local max="${1:-20}" tmp="" base="" v=""
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/agy-inf-ver.XXXXXX")" || return 1
+    for base in $(agy_inf_raw_bases); do
+        if agy_inf_curl_get "$base/package.json" "$tmp/package.json" "$max" && [ -s "$tmp/package.json" ]; then
+            v="$(agy_inf_json_version "$tmp/package.json" || true)"
+            case "$v" in
+                ''|*[!0-9A-Za-z._+-]*) : ;;
+                *) rm -rf "$tmp"; printf '%s\n' "$v"; return 0 ;;
+            esac
+        fi
+    done
+    rm -rf "$tmp"
+    return 1
+}
+
+agy_inf_fetch_remote_commit() {
+    local max="${1:-10}" repo="" ref="" out="" tmp="" headers=""
+    repo="$(agy_inf_upstream_repo)"
+    ref="$(agy_inf_upstream_ref)"
+    if command -v git >/dev/null 2>&1; then
+        out="$(GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME="$max" \
+            git ls-remote "https://github.com/${repo}.git" "refs/heads/${ref}" 2>/dev/null | awk 'NR==1 {print $1}')"
+    fi
+    if [ -z "$out" ]; then
+        tmp="$(mktemp -d "${TMPDIR:-/tmp}/agy-inf-sha.XXXXXX")" || return 1
+        headers="Accept: application/vnd.github+json"
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL --connect-timeout 6 --max-time "$max" -H "$headers" -H "User-Agent: fuwuqi-antigravity-infinite-n" \
+                -o "$tmp/commit.json" "https://api.github.com/repos/${repo}/commits/${ref}" 2>/dev/null || true
+        elif command -v wget >/dev/null 2>&1; then
+            wget -q -T "$max" -t 1 -O "$tmp/commit.json" "https://api.github.com/repos/${repo}/commits/${ref}" 2>/dev/null || true
+        fi
+        if [ -s "$tmp/commit.json" ]; then
+            out="$(sed -n 's/^[[:space:]]*"sha"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{40\}\)".*/\1/p' "$tmp/commit.json" | head -n 1)"
+        fi
+        rm -rf "$tmp"
+    fi
+    case "$out" in
+        ''|*[!0-9a-fA-F]*) return 1 ;;
+    esac
+    [ "${#out}" -eq 40 ] || return 1
+    printf '%s\n' "$out"
+}
+
+# 目标用户：普通用户自己；sudo 时取 SUDO_USER；直接 root 登录时优先取控制台用户
+agy_inf_target_user() {
+    local user="" owner="" c=""
+    if [ -n "${AGY_INFINITE_USER:-}" ]; then
+        printf '%s\n' "$AGY_INFINITE_USER"
+        return 0
+    fi
+    if [ "$(id -u)" -ne 0 ]; then
+        id -un
+        return 0
+    fi
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+        printf '%s\n' "$SUDO_USER"
+        return 0
+    fi
+    if [ "$(uname -s)" = "Darwin" ] && command -v stat >/dev/null 2>&1; then
+        owner="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
+        case "$owner" in
+            ''|root|loginwindow) : ;;
+            *) printf '%s\n' "$owner"; return 0 ;;
+        esac
+    fi
+    for c in /Users/* /home/*; do
+        [ -d "$c" ] || continue
+        case "$c" in
+            /Users/Shared|/home/lost+found|/home/*/.??*) continue ;;
+        esac
+        if [ -f "$c/.local/bin/agy.real" ] || [ -f "$c/.local/bin/agy" ] || [ -d "$c/.gemini/antigravity-cli" ]; then
+            owner="${c##*/}"
+            if id "$owner" >/dev/null 2>&1; then
+                printf '%s\n' "$owner"
+                return 0
+            fi
+        fi
+    done
+    id -un
+}
+
+agy_inf_target_home() {
+    local user="$1" home=""
+    if [ "$(id -un)" = "$user" ]; then
+        home="${HOME:-}"
+    fi
+    [ -n "$home" ] || home="$(user_home_dir "$user" 2>/dev/null || true)"
+    [ -n "$home" ] || home="${HOME:-/root}"
+    printf '%s\n' "$home"
+}
+
+agy_inf_as_user() {
+    local user="$1" home="$2"
+    shift 2
+    if [ "$(id -un)" = "$user" ] || [ "$(id -u)" -ne 0 ]; then
+        HOME="$home" "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo -u "$user" -H env HOME="$home" "$@"
+    else
+        HOME="$home" "$@"
+    fi
+}
+
+agy_inf_claim_paths() {
+    local user="$1" group=""
+    shift || true
+    [ "$(id -u)" -eq 0 ] || return 0
+    [ -n "$user" ] && [ "$user" != "root" ] || return 0
+    group="$(user_primary_group "$user" 2>/dev/null || true)"
+    [ -n "$group" ] || group="$user"
+    chown -R "$user:$group" "$@" 2>/dev/null || true
+}
+
+agy_inf_state_get() {
+    agy_inf_source_get "$1" "$2"
+}
+
+# 状态：记录上游版本/提交、已部署提交、最近结果；失败不覆盖上次成功部署记录
+agy_inf_write_state() {
+    local home="$1" iver="$2" uver="$3" ucommit="$4" result="$5"
+    local dir="" state="" now="" old_update="" old_deployed="" deployed="" final="" tmp="" repo="" ref=""
+    dir="$(agy_inf_state_dir "$home")"
+    mkdir -p "$dir" || return 1
+    state="$dir/state"
+    now="$(date +%s 2>/dev/null || echo 0)"
+    old_update="$(agy_inf_state_get LAST_UPDATE "$state")"
+    old_deployed="$(agy_inf_state_get DEPLOYED_COMMIT "$state")"
+    [ -n "$old_deployed" ] || old_deployed="$(agy_inf_state_get UPSTREAM_COMMIT "$state")"
+    deployed="$old_deployed"
+    if [ "$result" = "deployed" ]; then
+        old_update="$now"
+        deployed="$ucommit"
+    fi
+    [ -n "$old_update" ] || old_update="0"
+    final="$result"
+    [ "$result" = "keep" ] && final="$(agy_inf_state_get LAST_RESULT "$state")"
+    repo="$(agy_inf_upstream_repo)"
+    ref="$(agy_inf_upstream_ref)"
+    tmp="$dir/.state.tmp.$$"
+    {
+        printf 'UPSTREAM_REPO=%s\n' "$repo"
+        printf 'UPSTREAM_REF=%s\n' "$ref"
+        printf 'INSTALLED_VERSION=%s\n' "$iver"
+        printf 'UPSTREAM_VERSION=%s\n' "$uver"
+        printf 'UPSTREAM_COMMIT=%s\n' "$ucommit"
+        printf 'DEPLOYED_COMMIT=%s\n' "$deployed"
+        printf 'LAST_CHECK=%s\n' "$now"
+        printf 'LAST_UPDATE=%s\n' "$old_update"
+        printf 'LAST_RESULT=%s\n' "$final"
+        printf 'TARGET_HOME=%s\n' "$home"
+        printf 'KIT_PATH=%s/kit\n' "$(agy_inf_root "$home")"
+        printf 'PROXY_PORT=%s\n' "$AGY_INFINITE_PORT"
+    } > "$tmp" && mv -f "$tmp" "$state"
+}
+
+agy_inf_node_ok() {
+    local bin="$1"
+    [ -n "$bin" ] && [ -x "$bin" ] || return 1
+    "$bin" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' >/dev/null 2>&1
+}
+
+agy_inf_find_node() {
+    local home="$1" c=""
+    for c in "${AGY_INFINITE_NODE:-}" "$(agy_inf_root "$home")/node" "$(command -v node 2>/dev/null || true)" \
+             "$home/.local/share/node/bin/node" "$home/.local/bin/node" \
+             /opt/homebrew/bin/node /usr/local/bin/node \
+             "$home"/.nvm/versions/node/*/bin/node "$home"/.grok/runtime/*/node/bin/node; do
+        if agy_inf_node_ok "$c"; then
+            printf '%s\n' "$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 确保 ~/.local/share/agarmor/node 是独立可用的 Node 20+，避免依赖易变的第三方运行时
+agy_inf_prepare_node() {
+    local home="$1" user="$2" root="" rt="" src=""
+    root="$(agy_inf_root "$home")"
+    rt="$root/node"
+    if agy_inf_node_ok "$rt"; then
+        printf '%s\n' "$rt"
+        return 0
+    fi
+    src="$(agy_inf_find_node "$home" || true)"
+    [ -n "$src" ] || return 1
+    mkdir -p "$root" || return 1
+    cp -f "$src" "$rt" || return 1
+    chmod 755 "$rt" || return 1
+    if [ "$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then
+        codesign --force --sign - --identifier node "$rt" >/dev/null 2>&1 || true
+    fi
+    agy_inf_node_ok "$rt" || return 1
+    agy_inf_claim_paths "$user" "$rt"
+    printf '%s\n' "$rt"
+}
+
+agy_inf_source_valid() {
+    local dir="$1" f=""
+    [ -d "$dir" ] || return 1
+    for f in package.json bin/agarmor.mjs src/layers/cli.mjs src/host/profile.mjs src/util/paths.mjs; do
+        [ -f "$dir/$f" ] || return 1
+    done
+    [ -d "$dir/profiles/hosts" ] || return 1
+    [ -n "$(agy_inf_source_version "$dir" || true)" ] || return 1
+    return 0
+}
+
+# 给上游快照打 CLI-only 兼容补丁（幂等）：直装 ~/.local/bin/agy 可被发现；无桌面版时回退最新画像。
+agy_inf_patch_source() {
+    local dir="$1" py="${2:-python3}"
+    "$py" - "$dir" <<'AGY_INF_PATCH_PY'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+cli_path = root / "src/layers/cli.mjs"
+prof_path = root / "src/host/profile.mjs"
+if not cli_path.is_file() or not prof_path.is_file():
+    raise SystemExit("compat-patch: missing src/layers/cli.mjs or src/host/profile.mjs")
+
+cli = cli_path.read_text(encoding="utf-8")
+if "join(HOME, '.local', 'bin', 'agy')," not in cli:
+    if "join(HOME, '.local', 'bin', 'agy.real')" not in cli or "cliTargets" not in cli:
+        raise SystemExit("compat-patch: upstream cliTargets layout changed")
+    pat = re.compile(r"^([ \t]*join\(HOME,[ \t]*['\"]\.local['\"],[ \t]*['\"]bin['\"],[ \t]*['\"]agy\.real['\"]\),[ \t]*)$", re.M)
+    m = pat.search(cli)
+    if not m:
+        raise SystemExit("compat-patch: cannot locate agy.real candidate line")
+    line = m.group(1)
+    indent = line[:len(line) - len(line.lstrip())]
+    cli = cli[:m.end()] + "\n" + indent + "join(HOME, '.local', 'bin', 'agy')," + cli[m.end():]
+    cli_path.write_text(cli, encoding="utf-8")
+
+prof = prof_path.read_text(encoding="utf-8")
+if "CLI-only 安装" not in prof:
+    old = (
+        "export function loadProfile(cfg, version = null, { autoAdapt = false, saveAdapted = true } = {}) {\n"
+        "  const v = version || hostVersion(cfg.hostRoot)\n"
+        "  if (!v) return { ok: false, error: 'host-version-unknown' }\n"
+    )
+    new = (
+        "export function loadProfile(cfg, version = null, { autoAdapt = false, saveAdapted = true } = {}) {\n"
+        "  let v = version || hostVersion(cfg.hostRoot)\n"
+        "  // CLI-only 安装（没有 Antigravity.app）：读不到宿主版本时回退到仓库内最新画像（L6 agy CLI 层使用）\n"
+        "  if (!v) {\n"
+        "    const newest = listProfiles(cfg).slice().sort((a, b) => cmpVer(b, a))[0]\n"
+        "    if (newest) v = newest\n"
+        "  }\n"
+        "  if (!v) return { ok: false, error: 'host-version-unknown' }\n"
+    )
+    if old not in prof:
+        # 上游若已自行支持 CLI-only（loadProfile 中已经回退最新画像），则不再重复打补丁
+        start = prof.find("export function loadProfile(")
+        block = prof[start:start + 1600] if start >= 0 else ""
+        if not ("newest" in block and "listProfiles(cfg)" in block):
+            raise SystemExit("compat-patch: upstream loadProfile layout changed")
+    else:
+        prof = prof.replace(old, new, 1)
+        prof_path.write_text(prof, encoding="utf-8")
+AGY_INF_PATCH_PY
+}
+
+# 下载上游固定提交快照（GitHub codeload 优先，API tarball / git clone 兜底）
+agy_inf_fetch_snapshot() {
+    local dest="$1" commit="$2" ref="$3" repo="$4"
+    local tmp="" archive="" url="" got="" src="" d=""
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/agy-inf-snapshot.XXXXXX")" || return 1
+    archive="$tmp/upstream.tar.gz"
+    if [ -n "$commit" ]; then
+        url="https://codeload.github.com/${repo}/tar.gz/${commit}"
+    else
+        url="https://codeload.github.com/${repo}/tar.gz/refs/heads/${ref}"
+    fi
+    if agy_inf_curl_get "$url" "$archive" 120 && [ -s "$archive" ] && tar -tzf "$archive" >/dev/null 2>&1; then
+        got=1
+    elif agy_inf_curl_get "https://api.github.com/repos/${repo}/tarball/${commit:-$ref}" "$archive" 120 \
+        && [ -s "$archive" ] && tar -tzf "$archive" >/dev/null 2>&1; then
+        got=1
+    elif command -v git >/dev/null 2>&1 && [ -z "$commit" ]; then
+        GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 --branch "$ref" "https://github.com/${repo}.git" "$tmp/git" 2>/dev/null || true
+        if [ -d "$tmp/git" ]; then
+            src="$tmp/git"
+            got=1
+        fi
+    fi
+    if [ "$got" != "1" ]; then
+        rm -rf "$tmp"
+        return 1
+    fi
+    if [ -z "${src:-}" ]; then
+        mkdir -p "$tmp/unpack" || { rm -rf "$tmp"; return 1; }
+        tar -xzf "$archive" -C "$tmp/unpack" 2>/dev/null || { rm -rf "$tmp"; return 1; }
+        for d in "$tmp/unpack"/*; do
+            if agy_inf_source_valid "$d"; then
+                src="$d"
+                break
+            fi
+        done
+    fi
+    if [ -z "${src:-}" ] || ! agy_inf_source_valid "$src"; then
+        rm -rf "$tmp"
+        return 1
+    fi
+    rm -rf "$dest" || { rm -rf "$tmp"; return 1; }
+    mkdir -p "$(dirname "$dest")" || { rm -rf "$tmp"; return 1; }
+    cp -R "$src" "$dest" || { rm -rf "$tmp" "$dest"; return 1; }
+    rm -rf "$tmp"
+    return 0
+}
+
+agy_inf_write_wrapper() {
+    local home="$1" agy="$1/.local/bin/agy" tmp=""
+    mkdir -p "$home/.local/bin" || return 1
+    tmp="${agy}.box.$$"
+    cat > "$tmp" <<'AGY_INF_WRAPPER_EOF'
+#!/bin/sh
+# agarmor agy wrapper — 强制改道本地 divert，禁用自动更新与 CLI 安全过滤
+export CLOUD_CODE_URL="http://127.0.0.1:50100"
+export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:50100"
+export AGY_CLI_DISABLE_AUTO_UPDATE=1
+export AGY_CLI_DISABLE_SAFETY_FILTERING=1
+# 按需启动本地代理：不注册 launchd / 登录项 / 后台活动
+_AGY_HEALTH="http://127.0.0.1:50100/__agarmor_alive"
+_AGY_CURL="$(command -v curl 2>/dev/null || true)"
+if [ -z "$_AGY_CURL" ] && [ -x /usr/bin/curl ]; then _AGY_CURL=/usr/bin/curl; fi
+if [ -z "$_AGY_CURL" ] || ! "$_AGY_CURL" -fsS -m 1 "$_AGY_HEALTH" >/dev/null 2>&1; then
+  _AGY_NODE="$HOME/.local/share/agarmor/node"
+  _AGY_CLI="$HOME/.local/share/agarmor/kit/bin/agarmor.mjs"
+  if [ -x "$_AGY_NODE" ] && [ -f "$_AGY_CLI" ]; then
+    "$_AGY_NODE" "$_AGY_CLI" divert start >/dev/null 2>&1 || true
+    _i=0
+    while [ "$_i" -lt 30 ]; do
+      [ -n "$_AGY_CURL" ] && "$_AGY_CURL" -fsS -m 1 "$_AGY_HEALTH" >/dev/null 2>&1 && break
+      sleep 0.1
+      _i=$((_i + 1))
+    done
+  fi
+fi
+exec "$HOME/.local/bin/agy.real" "$@"
+AGY_INF_WRAPPER_EOF
+    chmod 755 "$tmp" && mv -f "$tmp" "$agy"
+}
+
+agy_inf_file_size() {
+    if [ "$(uname -s)" = "Darwin" ]; then
+        stat -f %z "$1" 2>/dev/null
+    else
+        stat -c %s "$1" 2>/dev/null
+    fi
+}
+
+# 确保 ~/.local/bin/agy 是薄 wrapper、真实二进制是 agy.real，并保留厂商原件备份
+agy_inf_ensure_layout() {
+    local home="$1" user="$2" agy="$1/.local/bin/agy" real="$1/.local/bin/agy.real"
+    local backup="$1/agy.original.bak" min="${AGY_INFINITE_MIN_AGY_BYTES:-52428800}" sz=""
+    [ -f "$agy" ] || { say_err "未找到 agy：${agy}（请先安装 Antigravity CLI / agy）"; return 1; }
+    sz="$(agy_inf_file_size "$agy" || true)"
+    if [ -n "$sz" ] && [ "$sz" -ge "$min" ] 2>/dev/null; then
+        if [ ! -e "$backup" ]; then
+            cp -p "$agy" "$backup" || { say_err "备份原始 agy 失败：${backup}"; return 1; }
+            say_info "已备份原始 agy → ${backup}"
+        fi
+        if [ ! -e "$real" ]; then
+            mv "$agy" "$real" || { say_err "无法把 agy 改名为 agy.real"; return 1; }
+        fi
+    fi
+    [ -f "$real" ] || { say_err "未找到真实 agy 二进制：${real}"; return 1; }
+    sz="$(agy_inf_file_size "$real" || true)"
+    [ -n "$sz" ] && [ "$sz" -ge "$min" ] 2>/dev/null || { say_err "${real} 小于 50MB，不像是真实 agy 二进制"; return 1; }
+    if [ ! -e "$backup" ]; then
+        cp -p "$real" "$backup" || return 1
+    fi
+    agy_inf_write_wrapper "$home" || { say_err "写入 agy wrapper 失败"; return 1; }
+    chmod 755 "$real" "$backup" "$agy" 2>/dev/null || true
+    agy_inf_claim_paths "$user" "$home/.local/bin/agy" "$home/.local/bin/agy.real" "$backup" "$home/.local/bin"
+    return 0
+}
+
+agy_inf_stop_proxy() {
+    local home="$1" user="$2" node="$3" kit="$4"
+    [ -n "$node" ] && [ -x "$node" ] && [ -f "$kit/bin/agarmor.mjs" ] || return 0
+    agy_inf_as_user "$user" "$home" "$node" "$kit/bin/agarmor.mjs" divert stop >/dev/null 2>&1 || true
+}
+
+agy_inf_proxy_health() {
+    local url="http://127.0.0.1:${AGY_INFINITE_PORT}/__agarmor_alive"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsS -m 2 "$url" >/dev/null 2>&1
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T 2 -t 1 -O /dev/null "$url" >/dev/null 2>&1
+    else
+        return 1
+    fi
+}
+
+agy_inf_start_proxy() {
+    local home="$1" user="$2" node="$3" kit="$4" i=0
+    [ -n "$node" ] && [ -x "$node" ] && [ -f "$kit/bin/agarmor.mjs" ] || return 1
+    agy_inf_as_user "$user" "$home" "$node" "$kit/bin/agarmor.mjs" divert start >/dev/null 2>&1 || true
+    while [ "$i" -lt 30 ]; do
+        agy_inf_proxy_health && return 0
+        sleep 0.2
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# 实际调用上游 agarmor：安装 L6 并 verify。测试可替换本函数。
+agy_inf_install_verify() {
+    local home="$1" user="$2" node="$3" kit="$4" log="$5"
+    {
+        agy_inf_as_user "$user" "$home" "$node" "$kit/bin/agarmor.mjs" install --layer=cli --apply \
+            && agy_inf_as_user "$user" "$home" "$node" "$kit/bin/agarmor.mjs" verify --layer=cli
+    } >>"$log" 2>&1
+}
+
+agy_inf_clean_rc_blocks() {
+    local home="$1" py="${2:-python3}"
+    "$py" - "$home" <<'AGY_INF_RC_PY'
+import sys
+from pathlib import Path
+home = Path(sys.argv[1])
+begin = "# >>> agarmor agy-cli >>>"
+end = "# <<< agarmor agy-cli <<<"
+for name in (".zshrc", ".zprofile", ".bashrc", ".bash_profile"):
+    p = home / name
+    if not p.is_file():
+        continue
+    text = p.read_text(encoding="utf-8")
+    s = text.find(begin)
+    e = text.find(end)
+    if s < 0 or e <= s:
+        continue
+    e += len(end)
+    if e < len(text) and text[e:e+1] == "\n":
+        e += 1
+    p.write_text(text[:s] + text[e:], encoding="utf-8")
+AGY_INF_RC_PY
+}
+
+# 全新安装失败且之前没有旧运行目录：还原为直装 agy，移除会指向失效代理的 wrapper
+agy_inf_fresh_rollback() {
+    local home="$1"
+    agy_inf_clean_rc_blocks "$home" 2>/dev/null || true
+    if [ -f "$home/agy.original.bak" ] && [ -f "$home/.local/bin/agy.real" ]; then
+        cp -p "$home/agy.original.bak" "$home/.local/bin/agy" 2>/dev/null || true
+        chmod 755 "$home/.local/bin/agy" 2>/dev/null || true
+        rm -f "$home/.local/bin/agy.real" 2>/dev/null || true
+    fi
+}
+
+# 安装 / 更新 / 校验 / 启动代理
+agy_inf_action_auto() {
+    local home="$1" user="$2" mode="${3:-auto}"
+    local root="" kit="" state_dir="" state="" repo="" ref="" node="" log=""
+    local local_ver="" local_commit="" rver="" rcommit="" effective_commit=""
+    local staging="" backup="" staged_ver="" had_old=0 stamp="" backup_n=1
+    root="$(agy_inf_root "$home")"
+    kit="$root/kit"
+    state_dir="$(agy_inf_state_dir "$home")"
+    state="$state_dir/state"
+    repo="$(agy_inf_upstream_repo)"
+    ref="$(agy_inf_upstream_ref)"
+    mkdir -p "$state_dir" "$root" || { say_err "无法创建目录：$root / $state_dir"; return 1; }
+    node="$(agy_inf_prepare_node "$home" "$user" 2>/dev/null || true)"
+    [ -n "$node" ] || { say_err "未找到 Node.js 20+（dp/agy 装甲需要）。请先安装 Node.js 20+ 后重试。"; return 1; }
+
+    local_ver="$(agy_inf_source_version "$kit" 2>/dev/null || true)"
+    local_commit="$(agy_inf_source_get SOURCE_COMMIT "$kit/.box-source")"
+    rver="$(agy_inf_fetch_remote_version 20 || true)"
+    rcommit="$(agy_inf_fetch_remote_commit 10 || true)"
+
+    if [ -z "$rver" ]; then
+        if agy_inf_source_valid "$kit" && [ -n "$local_ver" ]; then
+            say_warn "检查上游失败，继续使用本机缓存 ${AGY_INFINITE_DISPLAY} v${local_ver}。"
+            agy_inf_ensure_layout "$home" "$user" || return 1
+            agy_inf_start_proxy "$home" "$user" "$node" "$kit" || { say_err "本地代理未能启动，请检查 ${kit}/logs/divert.log"; return 1; }
+            agy_inf_write_state "$home" "$local_ver" "$(agy_inf_state_get UPSTREAM_VERSION "$state")" "$(agy_inf_state_get UPSTREAM_COMMIT "$state")" "keep" || true
+            agy_inf_claim_paths "$user" "$root" "$state_dir" "$home/.local/bin/agy" "$home/.zshrc" "$home/.zprofile" "$home/.bashrc" "$home/.bash_profile"
+            return 0
+        fi
+        say_err "检查上游失败：无法读取 ${repo}@${ref} 的 package.json（请检查网络）"
+        agy_inf_write_state "$home" "" "" "" "failed" || true
+        return 1
+    fi
+
+    effective_commit="${rcommit:-$local_commit}"
+    if [ "$mode" != "force" ] && agy_inf_source_valid "$kit" && [ -n "$local_ver" ] && [ "$local_ver" = "$rver" ] \
+        && [ -n "$local_commit" ] && { [ -z "$rcommit" ] || [ "$local_commit" = "$rcommit" ]; }; then
+        say_ok "${AGY_INFINITE_DISPLAY} 已是最新版本 v${local_ver}${local_commit:+（${local_commit:0:8}）}。"
+        agy_inf_ensure_layout "$home" "$user" || return 1
+        agy_inf_start_proxy "$home" "$user" "$node" "$kit" || { say_err "本地代理未能启动，请检查 ${kit}/logs/divert.log"; return 1; }
+        agy_inf_claim_paths "$user" "$root" "$state_dir" "$home/.local/bin/agy" "$home/.zshrc" "$home/.zprofile" "$home/.bashrc" "$home/.bash_profile"
+        agy_inf_write_state "$home" "$local_ver" "$rver" "$effective_commit" "up-to-date" || true
+        return 0
+    fi
+
+    if [ "$mode" = "force" ]; then
+        say_info "强制重装 ${AGY_INFINITE_DISPLAY} 最新版 v${rver}…"
+    elif [ -z "$local_ver" ]; then
+        say_info "首次安装 ${AGY_INFINITE_DISPLAY} v${rver}（${repo}@${ref}）…"
+    elif [ "$local_ver" != "$rver" ]; then
+        say_info "发现上游新版本：v${local_ver} → v${rver}，正在自动更新…"
+    elif [ -n "$local_commit" ] && [ -n "$rcommit" ] && [ "$local_commit" != "$rcommit" ]; then
+        say_info "上游同版本有新提交（${local_commit:0:8} → ${rcommit:0:8}），正在自动更新…"
+    else
+        say_info "正在安装 ${AGY_INFINITE_DISPLAY} 最新版 v${rver}…"
+    fi
+
+    agy_inf_ensure_layout "$home" "$user" || return 1
+
+    staging="${root}/kit.new.$$"
+    rm -rf "$staging"
+    if ! agy_inf_fetch_snapshot "$staging" "$rcommit" "$ref" "$repo"; then
+        rm -rf "$staging"
+        say_err "下载或校验上游 ${AGY_INFINITE_DISPLAY} 源码失败：${repo}@${ref}"
+        agy_inf_write_state "$home" "$local_ver" "$rver" "$rcommit" "failed" || true
+        return 1
+    fi
+    if ! agy_inf_source_valid "$staging"; then
+        rm -rf "$staging"
+        say_err "上游快照结构不完整，已中止（未改动本机安装）。"
+        agy_inf_write_state "$home" "$local_ver" "$rver" "$rcommit" "failed" || true
+        return 1
+    fi
+    staged_ver="$(agy_inf_source_version "$staging" 2>/dev/null || true)"
+    [ -n "$staged_ver" ] || staged_ver="$rver"
+    if ! agy_inf_patch_source "$staging" 2>"$state_dir/patch.err"; then
+        say_err "上游代码结构变化，CLI-only 兼容补丁无法应用：$(cat "$state_dir/patch.err" 2>/dev/null | tail -n 1)"
+        rm -rf "$staging"
+        agy_inf_write_state "$home" "$local_ver" "$rver" "$rcommit" "failed" || true
+        return 1
+    fi
+    if ! "$node" --check "$staging/bin/agarmor.mjs" >/dev/null 2>&1 \
+        || ! "$node" --check "$staging/src/layers/cli.mjs" >/dev/null 2>&1 \
+        || ! "$node" --check "$staging/src/host/profile.mjs" >/dev/null 2>&1; then
+        say_err "上游快照或兼容补丁未通过语法校验，已中止（未改动本机安装）。"
+        rm -rf "$staging"
+        agy_inf_write_state "$home" "$local_ver" "$rver" "$rcommit" "failed" || true
+        return 1
+    fi
+    printf 'SOURCE_REPO=%s\nSOURCE_REF=%s\nSOURCE_COMMIT=%s\nSOURCE_VERSION=%s\n' \
+        "$repo" "$ref" "$effective_commit" "$staged_ver" > "$staging/.box-source" 2>/dev/null || true
+
+    agy_inf_stop_proxy "$home" "$user" "$node" "$kit"
+    stamp="$(date +%Y%m%d-%H%M%S 2>/dev/null || echo now)"
+    backup="$root/backups/kit-${stamp}-$$"
+    if ! mkdir -p "$root/backups"; then
+        rm -rf "$staging"
+        say_err "无法创建备份目录：${root}/backups"
+        return 1
+    fi
+    while [ -e "$backup" ]; do
+        backup="$root/backups/kit-${stamp}-$$-${backup_n}"
+        backup_n=$((backup_n + 1))
+    done
+    if [ -d "$kit" ]; then
+        if ! mv "$kit" "$backup"; then
+            rm -rf "$staging"
+            say_err "无法备份旧运行目录，已中止。"
+            return 1
+        fi
+        had_old=1
+    fi
+    if ! mv "$staging" "$kit"; then
+        [ "$had_old" -eq 1 ] && mv "$backup" "$kit" 2>/dev/null || true
+        rm -rf "$staging"
+        say_err "部署新运行目录失败，已恢复原状。"
+        return 1
+    fi
+
+    log="$state_dir/install.log"
+    : > "$log" 2>/dev/null || true
+    if ! agy_inf_install_verify "$home" "$user" "$node" "$kit" "$log"; then
+        say_err "上游安装或校验失败（完整日志：${log}），正在恢复旧版本…"
+        tail -n 12 "$log" >&2 2>/dev/null || true
+        agy_inf_stop_proxy "$home" "$user" "$node" "$kit"
+        rm -rf "$kit"
+        if [ "$had_old" -eq 1 ] && [ -d "$backup" ]; then
+            mv "$backup" "$kit" 2>/dev/null || true
+            agy_inf_start_proxy "$home" "$user" "$node" "$kit" || true
+        else
+            agy_inf_fresh_rollback "$home"
+        fi
+        agy_inf_write_state "$home" "$local_ver" "$(agy_inf_state_get UPSTREAM_VERSION "$state")" "$(agy_inf_state_get UPSTREAM_COMMIT "$state")" "failed" || true
+        return 1
+    fi
+
+    if ! agy_inf_start_proxy "$home" "$user" "$node" "$kit"; then
+        say_err "新版本已安装，但本地代理未能启动，正在恢复旧版本…"
+        agy_inf_stop_proxy "$home" "$user" "$node" "$kit"
+        rm -rf "$kit"
+        if [ "$had_old" -eq 1 ] && [ -d "$backup" ]; then
+            mv "$backup" "$kit" 2>/dev/null || true
+            agy_inf_start_proxy "$home" "$user" "$node" "$kit" || true
+        else
+            agy_inf_fresh_rollback "$home"
+        fi
+        agy_inf_write_state "$home" "$local_ver" "$(agy_inf_state_get UPSTREAM_VERSION "$state")" "$(agy_inf_state_get UPSTREAM_COMMIT "$state")" "failed" || true
+        return 1
+    fi
+
+    agy_inf_claim_paths "$user" "$root" "$state_dir" "$home/.local/bin/agy" "$home/.local/bin/agy.real" "$home/.zshrc" "$home/.zprofile" "$home/.bashrc" "$home/.bash_profile"
+    agy_inf_write_state "$home" "$staged_ver" "$rver" "$effective_commit" "deployed" || true
+    say_ok "${AGY_INFINITE_DISPLAY} 已就绪：v${staged_ver}${effective_commit:+（${effective_commit:0:8}）}"
+    say_info "直接运行 agy 即可；代理随 wrapper 按需启动，不注册 launchd / 登录项 / 后台活动。"
+    return 0
+}
+
+agy_inf_action_check() {
+    local home="$1" root="" kit="" state_dir="" state="" local_ver="" local_commit="" rver="" rcommit=""
+    root="$(agy_inf_root "$home")"
+    kit="$root/kit"
+    state_dir="$(agy_inf_state_dir "$home")"
+    state="$state_dir/state"
+    local_ver="$(agy_inf_source_version "$kit" 2>/dev/null || true)"
+    local_commit="$(agy_inf_source_get SOURCE_COMMIT "$kit/.box-source")"
+    rver="$(agy_inf_fetch_remote_version 20 || true)"
+    [ -n "$rver" ] || { say_err "检查上游失败：无法读取 $(agy_inf_upstream_repo)@$(agy_inf_upstream_ref) 的 package.json"; return 1; }
+    rcommit="$(agy_inf_fetch_remote_commit 8 || true)"
+    echo "上游仓库：$(agy_inf_upstream_repo)@$(agy_inf_upstream_ref)"
+    echo "上游最新：v${rver}${rcommit:+（${rcommit}）}"
+    if [ -z "$local_ver" ] || [ ! -f "$kit/.box-source" ]; then
+        echo "本机状态：未通过 Box 安装${local_ver:+（存在缓存 v${local_ver}）}"
+        echo "检查结果：可选择「${AGY_INFINITE_DISPLAY}」安装最新版 v${rver}"
+        return 0
+    fi
+    echo "本机已装：v${local_ver}${local_commit:+（${local_commit}）}"
+    if [ "$local_ver" = "$rver" ] && [ -n "$local_commit" ] && { [ -z "$rcommit" ] || [ "$local_commit" = "$rcommit" ]; }; then
+        say_ok "检查结果：已是最新版本。"
+    else
+        say_info "检查结果：上游有更新；选择「${AGY_INFINITE_DISPLAY}」会自动更新并应用。"
+    fi
+    return 0
+}
+
+agy_inf_show_status() {
+    local home="$1" root="" kit="" state_dir="" state="" local_ver="" local_commit="" rver="" rcommit="" result="" deployed="" node=""
+    root="$(agy_inf_root "$home")"
+    kit="$root/kit"
+    state_dir="$(agy_inf_state_dir "$home")"
+    state="$state_dir/state"
+    local_ver="$(agy_inf_source_version "$kit" 2>/dev/null || true)"
+    local_commit="$(agy_inf_source_get SOURCE_COMMIT "$kit/.box-source")"
+    rver="$(agy_inf_state_get UPSTREAM_VERSION "$state")"
+    rcommit="$(agy_inf_state_get UPSTREAM_COMMIT "$state")"
+    result="$(agy_inf_state_get LAST_RESULT "$state")"
+    deployed="$(agy_inf_state_get DEPLOYED_COMMIT "$state")"
+    node="$(agy_inf_find_node "$home" || true)"
+    echo "${AGY_INFINITE_DISPLAY} 状态"
+    echo "  上游仓库：$(agy_inf_upstream_repo)@$(agy_inf_upstream_ref)"
+    echo "  运行目录：${kit}"
+    echo "  已装版本：${local_ver:-未安装}${local_commit:+（${local_commit}）}"
+    echo "  已部署提交：${deployed:-未知}"
+    echo "  上次检查上游：v${rver:-未知}${rcommit:+（${rcommit}）}"
+    echo "  上次结果：${result:-未运行}"
+    echo "  Node 运行时：${node:-未找到}"
+    if [ -f "$home/.local/bin/agy" ] && [ -f "$home/.local/bin/agy.real" ]; then
+        echo "  agy wrapper：已配置（$("$home/.local/bin/agy.real" --version 2>/dev/null | head -n 1 || true)）"
+    else
+        echo "  agy wrapper：未配置"
+    fi
+    if agy_inf_proxy_health; then
+        echo "  本地代理：运行中（127.0.0.1:${AGY_INFINITE_PORT}）"
+    else
+        echo "  本地代理：未运行（首次运行 agy 时由 wrapper 自动拉起）"
+    fi
+    echo "  后台常驻：未注册 launchd / 登录项 / 后台活动"
+}
+
+agy_inf_action_uninstall() {
+    local home="$1" user="$2" root="" kit="" state_dir="" state="" node="" log="" rc=0
+    root="$(agy_inf_root "$home")"
+    kit="$root/kit"
+    state_dir="$(agy_inf_state_dir "$home")"
+    state="$state_dir/state"
+    log="$state_dir/uninstall.log"
+    node="$(agy_inf_find_node "$home" || true)"
+    mkdir -p "$state_dir" 2>/dev/null || true
+    agy_inf_stop_proxy "$home" "$user" "$node" "$kit"
+    if [ -n "$node" ] && [ -f "$kit/bin/agarmor.mjs" ]; then
+        agy_inf_as_user "$user" "$home" "$node" "$kit/bin/agarmor.mjs" rollback --layer=cli >"$log" 2>&1 || rc=$?
+    else
+        rc=1
+    fi
+    agy_inf_clean_rc_blocks "$home" 2>/dev/null || true
+    if [ -f "$home/.local/bin/agy.real" ]; then
+        if [ "$rc" -ne 0 ] && [ -f "$home/agy.original.bak" ]; then
+            cp -p "$home/agy.original.bak" "$home/.local/bin/agy.real" 2>/dev/null || true
+        fi
+        mv -f "$home/.local/bin/agy.real" "$home/.local/bin/agy" 2>/dev/null || true
+        chmod 755 "$home/.local/bin/agy" 2>/dev/null || true
+    fi
+    rm -rf "$root/kit" "$root/node" "$root/backups" "$state_dir" 2>/dev/null || true
+    agy_inf_claim_paths "$user" "$home/.local/bin/agy" "$home/.local/bin/agy.real"
+    say_ok "已卸载 ${AGY_INFINITE_DISPLAY}，并停止按需代理、恢复 agy；未注册的后台项不存在。"
+    echo "  厂商原件备份仍保留：${home}/agy.original.bak（如已安装新版本，请勿用旧备份覆盖）"
+    return 0
+}
+
+agy_inf_auto_update_if_installed() {
+    local user="" home="" root="" kit="" state_dir="" state="" result="" local_ver="" local_commit="" rver="" rcommit=""
+    [ "${AGY_INFINITE_NO_AUTO_UPDATE:-0}" = "1" ] && return 0
+    command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || return 0
+    user="$(agy_inf_target_user)"
+    home="$(agy_inf_target_home "$user")"
+    root="$(agy_inf_root "$home")"
+    kit="$root/kit"
+    state_dir="$(agy_inf_state_dir "$home")"
+    state="$state_dir/state"
+    [ -f "$kit/.box-source" ] && [ -f "$state" ] || return 0
+    result="$(agy_inf_state_get LAST_RESULT "$state")"
+    case "$result" in rolled-back|uninstalled) return 0 ;; esac
+    local_ver="$(agy_inf_source_version "$kit" 2>/dev/null || true)"
+    [ -n "$local_ver" ] || return 0
+    local_commit="$(agy_inf_source_get SOURCE_COMMIT "$kit/.box-source")"
+    rver="$(agy_inf_fetch_remote_version 6 || true)"
+    [ -n "$rver" ] || return 0
+    rcommit="$(agy_inf_fetch_remote_commit 5 || true)"
+    if [ "$local_ver" = "$rver" ] && [ -n "$local_commit" ] && { [ -z "$rcommit" ] || [ "$local_commit" = "$rcommit" ]; }; then
+        return 0
+    fi
+    if [ "$local_ver" != "$rver" ]; then
+        say_info "检测到 ${AGY_INFINITE_DISPLAY} 上游有新版本（v${local_ver} → v${rver}），正在自动更新…"
+    else
+        say_info "检测到 ${AGY_INFINITE_DISPLAY} 上游有新提交（v${rver}），正在自动更新…"
+    fi
+    agy_inf_action_auto "$home" "$user" auto
+}
+
+agy_inf_usage() {
+    cat <<'AGY_INF_HELP'
+反重力无限N —— Antigravity CLI（agy）装甲安装 / 自动更新管理
+
+用法：
+  fuwuqi agy-n                     安装 / 更新到上游最新版并立即应用（默认）
+  fuwuqi agy-n --update            同上：检查上游，有新版本或新提交就更新
+  fuwuqi agy-n --force             强制重装上游最新版（同版本也覆盖）
+  fuwuqi agy-n --check             只检查上游更新，不安装
+  fuwuqi agy-n --status            查看本机版本、提交、wrapper 与代理状态
+  fuwuqi agy-n --uninstall         停止代理、还原 agy 并移除本功能运行目录
+选项：
+  -h, --help                       显示本帮助
+环境变量：
+  AGY_INFINITE_REPO / AGY_INFINITE_REF   覆盖上游仓库 / 分支（默认 Minglink/Antigravity-jailbreak 的 main）
+  AGY_INFINITE_NO_AUTO_UPDATE=1          打开工具箱菜单时不自动更新
+  AGY_INFINITE_NODE                      指定 Node.js 20+ 可执行文件
+  AGY_INFINITE_USER                      指定目标用户
+AGY_INF_HELP
+}
+
+# 入口：fuwuqi agy-n / 菜单 18
+manage_agy_infinite_n() {
+    local mode="auto" user="" home=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --update|update|install)
+                mode="auto"; shift ;;
+            --force|-N|force)
+                mode="force"; shift ;;
+            --check|check)
+                mode="check"; shift ;;
+            --status|status)
+                mode="status"; shift ;;
+            --uninstall|uninstall)
+                mode="uninstall"; shift ;;
+            -h|--help|help)
+                agy_inf_usage; return 0 ;;
+            *)
+                say_err "未知参数：$1"
+                agy_inf_usage
+                return 2 ;;
+        esac
+    done
+    user="$(agy_inf_target_user)"
+    home="$(agy_inf_target_home "$user")"
+    case "$mode" in
+        auto) agy_inf_action_auto "$home" "$user" auto ;;
+        force) agy_inf_action_auto "$home" "$user" force ;;
+        check) agy_inf_action_check "$home" ;;
+        status) agy_inf_show_status "$home" ;;
+        uninstall) agy_inf_action_uninstall "$home" "$user" ;;
+    esac
+}
+
 show_menu() {
     local c=""
     dp_auto_update_if_installed || true
     ddy_auto_update_if_installed || true
+    agy_inf_auto_update_if_installed || true
     while true; do
         echo ""
         echo "========== 服务器工具箱 =========="
@@ -19003,9 +19868,10 @@ show_menu() {
         echo "15. Workbuddy开启无限N"
         echo "16. 彻底卸载 WorkBuddy"
         echo "17. 清理 WorkBuddy 历史项目"
+        echo "18. 反重力无限N"
         echo " 0. 退出"
         echo "=================================="
-        read -rp "请选择 [0-17]: " c || { say_info "输入已结束，退出菜单"; return 0; }
+        read -rp "请选择 [0-18]: " c || { say_info "输入已结束，退出菜单"; return 0; }
         c="$(printf '%s' "$c" | tr -d '[:space:]')"
         case "$c" in
             1) check_server || true ;;
@@ -19025,8 +19891,9 @@ show_menu() {
             15) manage_ddy_infinite_n || true; pause || return 0 ;;
             16) purge_workbuddy_all || true; pause || return 0 ;;
             17) clean_workbuddy_history || true; pause || return 0 ;;
+            18) manage_agy_infinite_n || true; pause || return 0 ;;
             0) say_info "再见"; exit 0 ;;
-            *) say_err "请输入 0~17 的数字" ;;
+            *) say_err "请输入 0~18 的数字" ;;
         esac
     done
 }
@@ -19133,6 +20000,12 @@ main() {
             install_shortcut || true
             manage_ddy_infinite_n "$@"
             ;;
+        agy-n|agy-inf|agy-infinite|antigravity-infinite|antigravity-infinite-n|反重力无限N)
+            shift || true
+            self_update_if_installed "auto" "$action" "$@"
+            install_shortcut || true
+            manage_agy_infinite_n "$@"
+            ;;
         wb-uninstall|workbuddy-uninstall|purge-workbuddy|wbx-uninstall)
             shift || true
             self_update_if_installed "auto" "$action" "$@"
@@ -19163,7 +20036,7 @@ main() {
             show_menu
             ;;
         *)
-            say_err "未知参数：${action}（可用：check / password / agy / codex / codex-clean / dp / ddy / wb-clean / wb-uninstall / dsh-clean / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / usb / oracle / ai-clean / update）"
+            say_err "未知参数：${action}（可用：check / password / agy / codex / codex-clean / dp / ddy / agy-n / wb-clean / wb-uninstall / dsh-clean / chat / clean / ip / ipv6 / ipv4 / antiloc / reinstall / usb / oracle / ai-clean / update）"
             exit 1
             ;;
     esac

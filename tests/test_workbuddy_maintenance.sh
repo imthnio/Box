@@ -30,7 +30,7 @@ check "主菜单包含 16. 彻底卸载 WorkBuddy" "grep -q 'echo \"16\\. 彻底
 check "主菜单包含 17. 清理 WorkBuddy 历史项目" "grep -q 'echo \"17\\. 清理 WorkBuddy 历史项目\"' '$SOURCE_FILE'"
 check "菜单 16/17 分别直连对应处理函数" "grep -q '^            16) purge_workbuddy_all' '$SOURCE_FILE' && grep -q '^            17) clean_workbuddy_history' '$SOURCE_FILE'"
 check "命令分发 wb-uninstall 与 wb-clean" "grep -q '^        wb-uninstall|workbuddy-uninstall' '$SOURCE_FILE' && grep -q '^        wb-clean|workbuddy-clean' '$SOURCE_FILE'"
-check "菜单提示范围已更新为 0-17" "grep -q '请选择 \\[0-17\\]' '$SOURCE_FILE'"
+check "菜单提示范围已更新为 0-18" "grep -q '请选择 \\[0-18\\]' '$SOURCE_FILE'"
 
 # 所有会退出/重启/动 LaunchAgent 的宿主操作换成记录桩；沙箱根使引擎只处理假文件。
 CLOSE_CALLS=0

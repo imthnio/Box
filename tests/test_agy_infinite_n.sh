@@ -1,0 +1,275 @@
+#!/bin/bash
+# 反重力无限N（菜单 18）回归测试：隔离 HOME，不联网、不触碰真实 agy / 代理 / 后台项。
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SOURCE_FILE="$ROOT/install.sh"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/agy-inf-tests.XXXXXX")" || exit 1
+WORK="$(cd "$WORK" && pwd -P)" || exit 1
+trap '[ "${KEEP_TESTS:-0}" = "1" ] && echo "KEEP_WORK=$WORK" || rm -rf "$WORK"' EXIT
+
+PASS=0
+FAIL=0
+ok() { PASS=$((PASS + 1)); printf '  \033[32mPASS\033[0m %s\n' "$1"; }
+bad() { FAIL=$((FAIL + 1)); printf '  \033[31mFAIL\033[0m %s\n' "$1"; }
+check() { if eval "$2"; then ok "$1"; else bad "$1${3:+ -- $3}"; fi; }
+
+bash -n "$SOURCE_FILE" || { echo "install.sh syntax error"; exit 1; }
+
+export HOME="$WORK/home"
+mkdir -p "$HOME"
+export AGY_INFINITE_USER="$(id -un)"
+export AGY_INFINITE_MIN_AGY_BYTES=16
+unset AGY_INFINITE_REPO AGY_INFINITE_REF AGY_INFINITE_HOME AGY_INFINITE_STATE AGY_INFINITE_NODE AGY_INFINITE_NO_AUTO_UPDATE 2>/dev/null || true
+
+# shellcheck source=/dev/null
+source "$SOURCE_FILE"
+
+echo "== 静态接线与参数 =="
+check "菜单包含 18. 反重力无限N" "grep -q 'echo \"18\\. 反重力无限N\"' '$SOURCE_FILE'"
+check "菜单 case 18 调用 manage_agy_infinite_n" "grep -q '^            18) manage_agy_infinite_n' '$SOURCE_FILE'"
+check "菜单输入提示和范围已更新到 18" "grep -q '请选择 \\[0-18\\]' '$SOURCE_FILE' && grep -q '请输入 0~18 的数字' '$SOURCE_FILE'"
+check "命令分发包含 agy-n 与中文别名" "grep -q '^        agy-n|agy-inf|agy-infinite|antigravity-infinite|antigravity-infinite-n|反重力无限N)' '$SOURCE_FILE'"
+check "打开工具箱菜单会巡检本功能" "grep -q '^    agy_inf_auto_update_if_installed || true$' '$SOURCE_FILE'"
+awk '/^# ==================== 18\. 反重力无限N/{f=1} f{print} /^show_menu\(\) \{/{exit}' "$SOURCE_FILE" > "$WORK/section18.sh"
+check "本功能区不注册 launchd / LaunchAgent / KeepAlive" "! grep -q 'launchctl bootstrap\|launchctl bootout\|<key>KeepAlive</key>\|<key>RunAtLoad</key>' '$WORK/section18.sh'"
+check "符合 bash 3.2（无关联数组/mapfile/readarray）" "! grep -qE 'declare -A|mapfile|readarray' '$SOURCE_FILE'"
+
+manage_agy_infinite_n --help > "$WORK/help.out" 2>&1
+check "--help 返回 0 并显示用法" "[ $? -eq 0 ] && grep -q '反重力无限N ——' '$WORK/help.out' && grep -q 'fuwuqi agy-n --force' '$WORK/help.out'"
+manage_agy_infinite_n --definitely-unknown > "$WORK/unknown.out" 2>&1
+check "未知参数返回 2" "[ $? -eq 2 ] && grep -q '未知参数' '$WORK/unknown.out'"
+
+echo "== 版本解析与状态文件 =="
+FIX="$WORK/fixture"
+mkdir -p "$FIX/src/layers" "$FIX/src/host" "$FIX/bin" "$FIX/src/util" "$FIX/profiles/hosts/2.42.0"
+printf '{\n  "name": "agarmor",\n  "version": "3.9.9"\n}\n' > "$FIX/package.json"
+printf '#!/usr/bin/env node\nconsole.log("fixture")\n' > "$FIX/bin/agarmor.mjs"
+printf 'export const x = 1\n' > "$FIX/src/util/paths.mjs"
+printf '{}\n' > "$FIX/profiles/hosts/2.42.0/profile.json"
+cat > "$FIX/src/layers/cli.mjs" <<'EOF'
+const x = 1
+export function cliTargets() {
+  const cands = [
+    join(HOME, '.local', 'bin', 'agy.real'),
+    join(HOME, '.gemini', 'bin', 'agy'),
+    join(HOME, '.gemini', 'bin', 'agy.real'),
+  ]
+  return cands
+}
+EOF
+cat > "$FIX/src/host/profile.mjs" <<'EOF'
+function cmpVer(a, b) { return 0 }
+export function loadProfile(cfg, version = null, { autoAdapt = false, saveAdapted = true } = {}) {
+  const v = version || hostVersion(cfg.hostRoot)
+  if (!v) return { ok: false, error: 'host-version-unknown' }
+  const p = profilePath(cfg, v)
+  return { ok: true, version: v, profile: {} }
+}
+EOF
+check "从 package.json 解析上游版本" "[ \"\$(agy_inf_source_version '$FIX')\" = '3.9.9' ]"
+check "不存在的源码目录返回非零" "! agy_inf_source_version '$WORK/nope' >/dev/null 2>&1"
+check "完整夹具通过源码结构校验" "agy_inf_source_valid '$FIX'"
+rm -f "$FIX/src/layers/cli.mjs"
+check "缺关键文件时源码校验失败" "! agy_inf_source_valid '$FIX'"
+git_check_dummy=1
+cp "$WORK/fixture/package.json" "$WORK/package-check.json"
+check "状态目录随 HOME 隔离" "[ \"\$(agy_inf_state_dir '$HOME')\" = '$HOME/.local/state/agarmor-infinite-n' ]"
+check "运行根目录默认 ~/.local/share/agarmor" "[ \"\$(agy_inf_root '$HOME')\" = '$HOME/.local/share/agarmor' ]"
+
+AGY_INFINITE_VER=3.9.9
+ag_inf_commit_a="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+ag_inf_commit_b="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+ag_inf_commit_c="cccccccccccccccccccccccccccccccccccccccc"
+ag_inf_commit_d="dddddddddddddddddddddddddddddddddddddddd"
+ag_inf_commit_e="eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+ag_inf_commit_f="ffffffffffffffffffffffffffffffffffffffff"
+agy_inf_write_state "$HOME" "3.9.9" "3.9.9" "$ag_inf_commit_a" "deployed"
+STATE_FILE="$(agy_inf_state_dir "$HOME")/state"
+check "状态记录已部署版本与提交" "grep -q '^INSTALLED_VERSION=3.9.9$' '$STATE_FILE' && grep -q '^DEPLOYED_COMMIT=$ag_inf_commit_a$' '$STATE_FILE' && grep -q '^LAST_RESULT=deployed$' '$STATE_FILE'"
+agy_inf_write_state "$HOME" "3.9.9" "3.9.9" "$ag_inf_commit_b" "failed"
+check "失败状态记录 failed 但不覆盖上次成功部署提交" "grep -q '^LAST_RESULT=failed$' '$STATE_FILE' && grep -q '^DEPLOYED_COMMIT=$ag_inf_commit_a$' '$STATE_FILE' && grep -q '^UPSTREAM_COMMIT=$ag_inf_commit_b$' '$STATE_FILE'"
+agy_inf_write_state "$HOME" "3.9.9" "3.9.9" "$ag_inf_commit_a" "deployed"
+
+echo "== CLI-only 兼容补丁（真实 Python，隔离夹具） =="
+# 恢复缺失的 cli.mjs 供后续补丁与编排使用
+cat > "$FIX/src/layers/cli.mjs" <<'EOF'
+const x = 1
+export function cliTargets() {
+  const cands = [
+    join(HOME, '.local', 'bin', 'agy.real'),
+    join(HOME, '.gemini', 'bin', 'agy'),
+    join(HOME, '.gemini', 'bin', 'agy.real'),
+  ]
+  return cands
+}
+EOF
+cp -R "$FIX" "$WORK/patch-fixture"
+agy_inf_patch_source "$WORK/patch-fixture" python3 > "$WORK/patch.out" 2>&1
+check "补丁成功返回 0" "[ $? -eq 0 ]"
+check "cliTargets 增加直接 ~/.local/bin/agy 候选" "grep -q \"join(HOME, '.local', 'bin', 'agy'),\" '$WORK/patch-fixture/src/layers/cli.mjs'"
+check "loadProfile 增加无宿主时回退最新画像" "grep -q 'CLI-only 安装' '$WORK/patch-fixture/src/host/profile.mjs' && grep -q 'cmpVer(b, a)' '$WORK/patch-fixture/src/host/profile.mjs' && grep -q 'if (newest) v = newest' '$WORK/patch-fixture/src/host/profile.mjs'"
+SUM1="$(shasum "$WORK/patch-fixture/src/layers/cli.mjs" "$WORK/patch-fixture/src/host/profile.mjs" | awk '{print $1}' | tr '\n' ' ')"
+agy_inf_patch_source "$WORK/patch-fixture" python3 >/dev/null 2>&1
+SUM2="$(shasum "$WORK/patch-fixture/src/layers/cli.mjs" "$WORK/patch-fixture/src/host/profile.mjs" | awk '{print $1}' | tr '\n' ' ')"
+check "重复打补丁幂等（文件哈希不变）" "[ '$SUM1' = '$SUM2' ]"
+check "哨兵只出现一次" "[ \"\$(grep -c \"join(HOME, '.local', 'bin', 'agy'),\" '$WORK/patch-fixture/src/layers/cli.mjs')\" = 1 ] && [ \"\$(grep -c 'CLI-only 安装' '$WORK/patch-fixture/src/host/profile.mjs')\" = 1 ]"
+cp -R "$FIX" "$WORK/bad-fixture"
+python3 - "$WORK/bad-fixture/src/host/profile.mjs" <<'PYBAD'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1]); p.write_text(p.read_text().replace("const v = version || hostVersion(cfg.hostRoot)", "const v = version || somethingElse()"))
+PYBAD
+agy_inf_patch_source "$WORK/bad-fixture" python3 > "$WORK/bad.out" 2>&1
+check "上游结构变化时补丁明确失败（不静默错改）" "[ $? -ne 0 ] && grep -q 'compat-patch:' '$WORK/bad.out'"
+
+echo "== wrapper / 原始备份布局 =="
+FRESH="$WORK/fresh-layout"
+mkdir -p "$FRESH/.local/bin"
+printf '#!/bin/sh\necho fake-agy-original "$@"\n# padding padding padding\n' > "$FRESH/.local/bin/agy"
+chmod 755 "$FRESH/.local/bin/agy"
+ORIG_SUM="$(shasum "$FRESH/.local/bin/agy" | awk '{print $1}')"
+agy_inf_ensure_layout "$FRESH" "$(id -un)" > "$WORK/layout.out" 2>&1
+check "直装 agy 被改名为 agy.real 并保留原件备份" "[ -f '$FRESH/.local/bin/agy.real' ] && [ -f '$FRESH/agy.original.bak' ] && [ \"\$(shasum '$FRESH/agy.original.bak' | awk '{print \$1}')\" = '$ORIG_SUM' ] && [ \"\$(shasum '$FRESH/.local/bin/agy.real' | awk '{print \$1}')\" = '$ORIG_SUM' ]"
+check "~/.local/bin/agy 变为可执行薄 wrapper" "[ -x '$FRESH/.local/bin/agy' ] && grep -q '^#!/bin/sh$' '$FRESH/.local/bin/agy' && grep -q 'agarmor agy wrapper' '$FRESH/.local/bin/agy' && grep -q 'AGY_CLI_DISABLE_AUTO_UPDATE=1' '$FRESH/.local/bin/agy' && grep -q 'divert start' '$FRESH/.local/bin/agy' && grep -q 'exec \"\$HOME/.local/bin/agy.real\" \"\$@\"' '$FRESH/.local/bin/agy'"
+check "wrapper 不经过 bash，不注册 launchd" "! grep -q '/bin/bash\|launchctl\|KeepAlive' '$FRESH/.local/bin/agy'"
+HOME="$FRESH" "$FRESH/.local/bin/agy" --version > "$WORK/wrap-run.out" 2>&1
+check "wrapper 正确转发到 agy.real" "grep -q '^fake-agy-original --version$' '$WORK/wrap-run.out'"
+WRAP_SUM1="$(shasum "$FRESH/.local/bin/agy" | awk '{print $1}')"
+agy_inf_ensure_layout "$FRESH" "$(id -un)" >/dev/null 2>&1
+WRAP_SUM2="$(shasum "$FRESH/.local/bin/agy" | awk '{print $1}')"
+check "重复 ensure_layout 幂等且不覆盖原件备份" "[ '$WRAP_SUM1' = '$WRAP_SUM2' ] && [ \"\$(shasum '$FRESH/agy.original.bak' | awk '{print \$1}')\" = '$ORIG_SUM' ]"
+BADHOME="$WORK/no-agy-home"; mkdir -p "$BADHOME"
+agy_inf_ensure_layout "$BADHOME" "$(id -un)" > "$WORK/noagy.out" 2>&1
+check "未安装 agy 时明确失败" "[ $? -ne 0 ] && grep -q '未找到 agy' '$WORK/noagy.out'"
+
+echo "== 主流程编排：首次安装 / 无更新 / 钩子自动更新 / 新提交 / 新版本 =="
+mkdir -p "$HOME/.local/bin"
+printf '#!/bin/sh\necho fake-main-agy "$@"\n# padding padding padding\n' > "$HOME/.local/bin/agy"
+chmod 755 "$HOME/.local/bin/agy"
+UPSTREAM_VER="3.9.9"
+UPSTREAM_COMMIT="$ag_inf_commit_a"
+UPSTREAM_KIT="$WORK/upstream-v1"
+cp -R "$FIX" "$UPSTREAM_KIT"
+SNAP_CALLS=0; INSTALL_CALLS=0; STOP_CALLS=0; START_CALLS=0
+FAIL_FETCH=0; FAIL_INSTALL=0; FAIL_START=0; FAIL_SNAP=0
+agy_inf_prepare_node() { printf '/usr/bin/true\n'; }
+agy_inf_fetch_remote_version() { [ "$FAIL_FETCH" = "1" ] && return 1; printf '%s\n' "$UPSTREAM_VER"; }
+agy_inf_fetch_remote_commit() { [ "$FAIL_FETCH" = "1" ] && return 1; printf '%s\n' "$UPSTREAM_COMMIT"; }
+agy_inf_fetch_snapshot() {
+    local dest="$1"
+    SNAP_CALLS=$((SNAP_CALLS + 1))
+    [ "$FAIL_SNAP" = "1" ] && return 1
+    cp -R "$UPSTREAM_KIT" "$dest"
+}
+agy_inf_install_verify() {
+    INSTALL_CALLS=$((INSTALL_CALLS + 1))
+    [ "$FAIL_INSTALL" = "1" ] && { printf 'fixture install failure\n' >> "$5"; return 1; }
+    return 0
+}
+agy_inf_stop_proxy() { STOP_CALLS=$((STOP_CALLS + 1)); return 0; }
+agy_inf_start_proxy() { START_CALLS=$((START_CALLS + 1)); [ "$FAIL_START" = "1" ] && return 1; return 0; }
+
+KIT="$HOME/.local/share/agarmor/kit"
+SSTATE="$(agy_inf_state_dir "$HOME")/state"
+manage_agy_infinite_n > "$WORK/first.out" 2>&1
+FIRST_RC=$?
+check "首次选择菜单 18 自动安装成功" "[ '$FIRST_RC' -eq 0 ]" "rc=$FIRST_RC"
+check "首次下载快照并调用安装校验各一次" "[ '$SNAP_CALLS' -eq 1 ] && [ '$INSTALL_CALLS' -eq 1 ] && [ '$START_CALLS' -eq 1 ]"
+check "运行目录来自上游快照且版本正确" "[ -f '$KIT/.box-source' ] && grep -q '^SOURCE_VERSION=3.9.9$' '$KIT/.box-source' && grep -q '^SOURCE_COMMIT=$ag_inf_commit_a$' '$KIT/.box-source'"
+check "部署后的源码已带 CLI-only 补丁" "grep -q \"join(HOME, '.local', 'bin', 'agy'),\" '$KIT/src/layers/cli.mjs' && grep -q 'CLI-only 安装' '$KIT/src/host/profile.mjs'"
+check "状态写入 deployed 与已部署提交" "grep -q '^LAST_RESULT=deployed$' '$SSTATE' && grep -q '^INSTALLED_VERSION=3.9.9$' '$SSTATE' && grep -q '^DEPLOYED_COMMIT=$ag_inf_commit_a$' '$SSTATE'"
+check "输出首次安装与就绪提示" "grep -q '首次安装 反重力无限N v3.9.9' '$WORK/first.out' && grep -q '反重力无限N 已就绪：v3.9.9' '$WORK/first.out' && grep -q '不注册 launchd' '$WORK/first.out'"
+
+manage_agy_infinite_n > "$WORK/second.out" 2>&1
+SECOND_RC=$?
+check "再次选择且上游未变：不重复下载/安装，只确保代理可用" "[ '$SECOND_RC' -eq 0 ] && [ '$SNAP_CALLS' -eq 1 ] && [ '$INSTALL_CALLS' -eq 1 ] && [ '$START_CALLS' -eq 2 ]"
+check "输出已是最新版本" "grep -q '反重力无限N 已是最新版本 v3.9.9' '$WORK/second.out' && grep -q '^LAST_RESULT=up-to-date$' '$SSTATE'"
+
+echo "== 打开工具箱菜单的静默巡检：同版本新提交自动更新 =="
+UPSTREAM_COMMIT="$ag_inf_commit_b"
+agy_inf_auto_update_if_installed > "$WORK/auto-new.out" 2>&1
+AUTO_RC=$?
+check "菜单钩子发现新提交并自动更新部署" "[ '$AUTO_RC' -eq 0 ] && [ '$SNAP_CALLS' -eq 2 ] && [ '$INSTALL_CALLS' -eq 2 ] && grep -q '检测到 反重力无限N 上游有新提交' '$WORK/auto-new.out'"
+check "状态推进到新提交" "grep -q '^DEPLOYED_COMMIT=$ag_inf_commit_b$' '$SSTATE' && grep -q '^LAST_RESULT=deployed$' '$SSTATE'"
+BEFORE_SNAP=$SNAP_CALLS
+agy_inf_auto_update_if_installed > "$WORK/auto-noop.out" 2>&1
+check "钩子无更新时不下载不安装且静默" "[ '$SNAP_CALLS' -eq '$BEFORE_SNAP' ] && [ ! -s '$WORK/auto-noop.out' ]"
+
+echo "== 上游发新版本：自动更新并保留旧运行目录备份 =="
+UPSTREAM_VER="4.0.0"; UPSTREAM_COMMIT="$ag_inf_commit_c"
+cp -R "$UPSTREAM_KIT" "$WORK/upstream-v2"
+printf '{\n  "name": "agarmor",\n  "version": "4.0.0"\n}\n' > "$WORK/upstream-v2/package.json"
+UPSTREAM_KIT="$WORK/upstream-v2"
+manage_agy_infinite_n > "$WORK/ver.out" 2>&1
+VER_RC=$?
+check "新版本提示 v3.9.9 → v4.0.0 并成功更新" "[ '$VER_RC' -eq 0 ] && grep -q '发现上游新版本：v3.9.9 → v4.0.0' '$WORK/ver.out' && [ '$SNAP_CALLS' -eq 3 ] && [ '$INSTALL_CALLS' -eq 3 ]"
+check "状态更新到 4.0.0 / cccc" "grep -q '^INSTALLED_VERSION=4.0.0$' '$SSTATE' && grep -q '^DEPLOYED_COMMIT=$ag_inf_commit_c$' '$SSTATE' && grep -q '^SOURCE_VERSION=4.0.0$' '$KIT/.box-source'"
+check "旧运行目录已备份" "find '$HOME/.local/share/agarmor/backups' -maxdepth 1 -type d -name 'kit-*' | grep -q ."
+
+UPSTREAM_VER="4.1.0"; UPSTREAM_COMMIT="$ag_inf_commit_d"
+manage_agy_infinite_n --check > "$WORK/check.out" 2>&1
+check "--check 发现更新但不下载不安装" "[ $? -eq 0 ] && grep -q '上游有更新' '$WORK/check.out' && [ '$SNAP_CALLS' -eq 3 ] && [ '$INSTALL_CALLS' -eq 3 ]"
+check "--check 不修改状态和运行目录" "grep -q '^INSTALLED_VERSION=4.0.0$' '$SSTATE' && grep -q '^SOURCE_VERSION=4.0.0$' '$KIT/.box-source'"
+manage_agy_infinite_n --status > "$WORK/status.out" 2>&1
+check "--status 只读显示版本/wrapper/后台说明" "[ $? -eq 0 ] && grep -q '已装版本：4.0.0' '$WORK/status.out' && grep -q 'agy wrapper：已配置' '$WORK/status.out' && grep -q '未注册 launchd' '$WORK/status.out' && [ '$SNAP_CALLS' -eq 3 ] && [ '$INSTALL_CALLS' -eq 3 ]"
+
+echo "== 强制重装 / 离线缓存 / 无缓存断网 =="
+UPSTREAM_VER="4.0.0"; UPSTREAM_COMMIT="$ag_inf_commit_c"
+BEFORE_SNAP=$SNAP_CALLS; BEFORE_INST=$INSTALL_CALLS
+manage_agy_infinite_n --force > "$WORK/force.out" 2>&1
+check "--force 同提交也重新下载并安装" "[ $? -eq 0 ] && grep -q '强制重装' '$WORK/force.out' && [ '$SNAP_CALLS' -eq $((BEFORE_SNAP + 1)) ] && [ '$INSTALL_CALLS' -eq $((BEFORE_INST + 1)) ]"
+
+FAIL_FETCH=1
+BEFORE_SNAP=$SNAP_CALLS; BEFORE_INST=$INSTALL_CALLS
+manage_agy_infinite_n > "$WORK/offline.out" 2>&1
+OFF_RC=$?
+FAIL_FETCH=0
+check "断网但已有缓存：继续使用缓存并确保代理" "[ '$OFF_RC' -eq 0 ] && grep -q '继续使用本机缓存 反重力无限N v4.0.0' '$WORK/offline.out' && [ '$SNAP_CALLS' -eq '$BEFORE_SNAP' ] && [ '$INSTALL_CALLS' -eq '$BEFORE_INST' ] && grep -q '^LAST_RESULT=deployed$' '$SSTATE'"
+
+mkdir -p "$WORK/home-empty"
+FAIL_FETCH=1
+HOME="$WORK/home-empty" manage_agy_infinite_n > "$WORK/offline-empty.out" 2>&1
+EMPTY_RC=$?
+FAIL_FETCH=0
+check "无缓存且断网：明确失败且不产生 kit" "[ '$EMPTY_RC' -ne 0 ] && grep -q '检查上游失败' '$WORK/offline-empty.out' && [ ! -d '$WORK/home-empty/.local/share/agarmor/kit' ]"
+
+echo "== 失败回滚：安装失败 / 代理启动失败 / 全新安装失败 =="
+UPSTREAM_VER="4.0.1"; UPSTREAM_COMMIT="$ag_inf_commit_e"
+FAIL_INSTALL=1
+manage_agy_infinite_n > "$WORK/fail-install.out" 2>&1
+FAIL_RC=$?
+FAIL_INSTALL=0
+check "安装校验失败返回非零并恢复旧 kit" "[ '$FAIL_RC' -ne 0 ] && grep -q '恢复旧版本' '$WORK/fail-install.out' && grep -q '^SOURCE_VERSION=4.0.0$' '$KIT/.box-source' && grep -q '^SOURCE_COMMIT=$ag_inf_commit_c$' '$KIT/.box-source'"
+check "失败状态保留上次成功部署提交" "grep -q '^LAST_RESULT=failed$' '$SSTATE' && grep -q '^DEPLOYED_COMMIT=$ag_inf_commit_c$' '$SSTATE'"
+
+UPSTREAM_VER="4.0.2"; UPSTREAM_COMMIT="$ag_inf_commit_f"
+FAIL_START=1
+manage_agy_infinite_n > "$WORK/fail-start.out" 2>&1
+FS_RC=$?
+FAIL_START=0
+check "代理启动失败也回滚旧 kit 并返回非零" "[ '$FS_RC' -ne 0 ] && grep -q '本地代理未能启动，正在恢复旧版本' '$WORK/fail-start.out' && grep -q '^SOURCE_VERSION=4.0.0$' '$KIT/.box-source' && grep -q '^LAST_RESULT=failed$' '$SSTATE'"
+
+FRESH2="$WORK/fresh-fail"
+mkdir -p "$FRESH2/.local/bin"
+printf '#!/bin/sh\necho fake-fresh-agy\n# padding padding\n' > "$FRESH2/.local/bin/agy"
+chmod 755 "$FRESH2/.local/bin/agy"
+FRESH2_SUM="$(shasum "$FRESH2/.local/bin/agy" | awk '{print $1}')"
+UPSTREAM_VER="3.9.9"; UPSTREAM_COMMIT="$ag_inf_commit_a"; UPSTREAM_KIT="$WORK/upstream-v1"
+FAIL_INSTALL=1
+HOME="$FRESH2" manage_agy_infinite_n > "$WORK/fresh-fail.out" 2>&1
+FRESH_FAIL_RC=$?
+FAIL_INSTALL=0
+check "全新安装失败：还原直装 agy、移除 wrapper 与 kit" "[ '$FRESH_FAIL_RC' -ne 0 ] && [ -f '$FRESH2/.local/bin/agy' ] && [ ! -f '$FRESH2/.local/bin/agy.real' ] && ! grep -q 'agarmor agy wrapper' '$FRESH2/.local/bin/agy' && [ \"\$(shasum '$FRESH2/.local/bin/agy' | awk '{print \$1}')\" = '$FRESH2_SUM' ] && [ ! -d '$FRESH2/.local/share/agarmor/kit' ]"
+
+echo "== 卸载：停止代理、还原直装 agy、清理运行目录 =="
+manage_agy_infinite_n --uninstall > "$WORK/uninstall.out" 2>&1
+UN_RC=$?
+check "卸载返回成功" "[ '$UN_RC' -eq 0 ] && grep -q '已卸载 反重力无限N' '$WORK/uninstall.out'"
+check "wrapper 已移除，agy 恢复为可执行原件" "[ -f '$HOME/.local/bin/agy' ] && [ ! -f '$HOME/.local/bin/agy.real' ] && ! grep -q 'agarmor agy wrapper' '$HOME/.local/bin/agy' && [ \"\$(shasum '$HOME/.local/bin/agy' | awk '{print \$1}')\" = \"\$(shasum '$HOME/agy.original.bak' | awk '{print \$1}')\" ]"
+check "运行目录与 Box 状态已清理，原件备份保留" "[ ! -d '$HOME/.local/share/agarmor/kit' ] && [ ! -d '$HOME/.local/share/agarmor/node' ] && [ ! -d '$HOME/.local/state/agarmor-infinite-n' ] && [ -f '$HOME/agy.original.bak' ]"
+
+echo ""
+echo "=============================================="
+printf '通过 %d 项，失败 %d 项\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
