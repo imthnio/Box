@@ -1211,7 +1211,7 @@ def armor_enabled() -> bool:
 def armor_badge(no_color: bool) -> str:
     if not armor_enabled():
         return ""
-    return "N" if no_color else "\033[1;30;102m N \033[0m"
+    return "N" if no_color else "\033[1;30;48;5;208m N \033[0m"
 
 
 def align_with_badge(text: str, badge: str, cols: int) -> str:

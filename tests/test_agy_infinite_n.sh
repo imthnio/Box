@@ -287,7 +287,7 @@ SL_PAYLOAD='{"terminal_width":100,"model":{"id":"Gemini Neon (Medium)"},"agent_s
 printf '%s' "$SL_PAYLOAD" | HOME="$SL_HOME" NO_COLOR=1 /usr/bin/python3 "$SL_SCRIPT" > "$WORK/sl-on.out" 2>&1
 check "装甲已部署且在运行：N 显示在额度文字紧左侧" "grep -q '^ *N Google AI Pro | ' '$WORK/sl-on.out'"
 printf '%s' "$SL_PAYLOAD" | env -u NO_COLOR HOME="$SL_HOME" /usr/bin/python3 "$SL_SCRIPT" > "$WORK/sl-color.out" 2>&1
-check "彩色终端使用绿底黑字加粗 N 徽标" "grep -q '1;30;102m N' '$WORK/sl-color.out' && grep -q 'Google AI Pro' '$WORK/sl-color.out'"
+check "彩色终端使用橘色底黑字加粗 N 徽标" "grep -q '1;30;48;5;208m N' '$WORK/sl-color.out' && grep -q 'Google AI Pro' '$WORK/sl-color.out'"
 rm -f "$SL_HOME/.local/state/agarmor-infinite-n/state"
 printf '%s' "$SL_PAYLOAD" | HOME="$SL_HOME" NO_COLOR=1 /usr/bin/python3 "$SL_SCRIPT" > "$WORK/sl-off.out" 2>&1
 check "未部署/已卸载：状态栏不显示 N" "grep -q '^ *Google AI Pro | ' '$WORK/sl-off.out' && ! grep -q '^ *N ' '$WORK/sl-off.out'"
