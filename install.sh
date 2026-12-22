@@ -1185,8 +1185,44 @@ def right_align(text: str, cols: int) -> str:
     return (" " * pad) + text
 
 
+def armor_enabled() -> bool:
+    """反重力无限N 已真实部署时返回 True（只读小文件，不启动子进程）。"""
+    try:
+        home = Path.home()
+        root = home / ".local" / "share" / "agarmor"
+        if not (root / "kit" / ".box-source").is_file():
+            return False
+        state_file = home / ".local" / "state" / "agarmor-infinite-n" / "state"
+        state = {}
+        for line in state_file.read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                key, val = line.split("=", 1)
+                state[key.strip()] = val.strip()
+        if not state.get("DEPLOYED_COMMIT"):
+            return False
+        wrapper = (home / ".local" / "bin" / "agy").read_text(encoding="utf-8", errors="ignore")
+        if "agarmor agy wrapper" not in wrapper:
+            return False
+        return (home / ".local" / "bin" / "agy.real").is_file()
+    except Exception:
+        return False
+
+
+def armor_badge(no_color: bool) -> str:
+    if not armor_enabled():
+        return ""
+    return "N" if no_color else "\033[1;30;102m N \033[0m"
+
+
+def align_with_badge(text: str, badge: str, cols: int) -> str:
+    if not badge:
+        return right_align(text, cols)
+    return right_align(badge + " " + text, cols)
+
+
 def render(payload: dict) -> str:
     no_color = bool(os.environ.get("NO_COLOR"))
+    badge = armor_badge(no_color)
     cols = int(payload.get("terminal_width") or 80)
     agent_state = str(payload.get("agent_state") or "idle").lower()
     is_active = agent_state not in ("idle", "")
@@ -1267,7 +1303,7 @@ def render(payload: dict) -> str:
 
     if not buckets:
         msg = "等待账单" if no_color else "\033[1;93m等待账单\033[0m"
-        return right_align(msg, cols)
+        return align_with_badge(msg, badge, cols)
 
     stale = False
     if not stdin_buckets and (
@@ -1299,12 +1335,12 @@ def render(payload: dict) -> str:
 
     single_line = sep.join(all_parts)
     if cols <= 0 or display_width(single_line) <= cols - 1 or len(bucket_segments) <= 1:
-        return right_align(single_line, cols)
+        return align_with_badge(single_line, badge, cols)
 
     line1_parts = ([tier_seg] if tier_seg else []) + [bucket_segments[0]]
     line2_parts = bucket_segments[1:] + ([stale_seg] if stale_seg else [])
     return (
-        right_align(sep.join(line1_parts), cols)
+        align_with_badge(sep.join(line1_parts), badge, cols)
         + "\n"
         + right_align(sep.join(line2_parts), cols)
     )
@@ -19474,6 +19510,53 @@ agy_inf_install_verify() {
     } >>"$log" 2>&1
 }
 
+# 确保底部自定义状态栏启用「反重力无限N」的 N 标志（仅在装甲真实部署时显示）
+agy_inf_ensure_statusline() {
+    local home="$1" user="$2" py="" status_dir="" status_file="" settings_file="" st=""
+    for py in /usr/bin/python3 "$(command -v python3 2>/dev/null || true)"; do
+        [ -n "$py" ] && [ -x "$py" ] && break
+    done
+    [ -n "$py" ] && [ -x "$py" ] || { say_warn "未找到 python3，无法写入 N 标志状态栏"; return 1; }
+    status_dir="$home/.config/antigravity-cli"
+    status_file="$status_dir/statusline.py"
+    settings_file="$home/.gemini/antigravity-cli/settings.json"
+    mkdir -p "$status_dir" "$(dirname "$settings_file")" || return 1
+    st="$(write_agy_statusline_script "$status_file" 2>/dev/null)" || { say_warn "写入状态栏脚本失败：${status_file}"; return 1; }
+    "$py" - "$settings_file" "$py" "$status_file" <<'AGY_INF_SETTINGS_PY' >/dev/null 2>&1 || { say_warn "更新 agy 状态栏配置失败：${settings_file}"; return 1; }
+import json
+import os
+import sys
+from pathlib import Path
+
+settings_path = Path(sys.argv[1])
+py_bin = sys.argv[2]
+status_file = sys.argv[3]
+data = {}
+if settings_path.is_file():
+    raw = settings_path.read_text(encoding="utf-8")
+    if raw.strip():
+        loaded = json.loads(raw)
+        if not isinstance(loaded, dict):
+            raise SystemExit(1)
+        data = loaded
+wanted = {
+    "type": "command",
+    "command": f"{py_bin} {status_file}",
+    "enabled": True,
+    "stack_with_default": True,
+}
+if data.get("statusLine") != wanted:
+    data["statusLine"] = wanted
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = settings_path.with_name(settings_path.name + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, settings_path)
+AGY_INF_SETTINGS_PY
+    chmod 755 "$status_file" 2>/dev/null || true
+    agy_inf_claim_paths "$user" "$status_file" "$settings_file" "$status_dir"
+    return 0
+}
+
 agy_inf_clean_rc_blocks() {
     local home="$1" py="${2:-python3}"
     "$py" - "$home" <<'AGY_INF_RC_PY'
@@ -19535,6 +19618,9 @@ agy_inf_action_auto() {
             say_warn "检查上游失败，继续使用本机缓存 ${AGY_INFINITE_DISPLAY} v${local_ver}。"
             agy_inf_ensure_layout "$home" "$user" || return 1
             agy_inf_start_proxy "$home" "$user" "$node" "$kit" || { say_err "本地代理未能启动，请检查 ${kit}/logs/divert.log"; return 1; }
+            if agy_inf_ensure_statusline "$home" "$user"; then
+                say_info "已确认底部状态栏 N 标志：反重力无限N 开启期间显示。"
+            fi
             agy_inf_write_state "$home" "$local_ver" "$(agy_inf_state_get UPSTREAM_VERSION "$state")" "$(agy_inf_state_get UPSTREAM_COMMIT "$state")" "keep" || true
             agy_inf_claim_paths "$user" "$root" "$state_dir" "$home/.local/bin/agy" "$home/.zshrc" "$home/.zprofile" "$home/.bashrc" "$home/.bash_profile"
             return 0
@@ -19550,6 +19636,9 @@ agy_inf_action_auto() {
         say_ok "${AGY_INFINITE_DISPLAY} 已是最新版本 v${local_ver}${local_commit:+（${local_commit:0:8}）}。"
         agy_inf_ensure_layout "$home" "$user" || return 1
         agy_inf_start_proxy "$home" "$user" "$node" "$kit" || { say_err "本地代理未能启动，请检查 ${kit}/logs/divert.log"; return 1; }
+        if agy_inf_ensure_statusline "$home" "$user"; then
+            say_info "底部状态栏 N 标志已启用：反重力无限N 开启期间显示，停用/卸载后自动隐藏。"
+        fi
         agy_inf_claim_paths "$user" "$root" "$state_dir" "$home/.local/bin/agy" "$home/.zshrc" "$home/.zprofile" "$home/.bashrc" "$home/.bash_profile"
         agy_inf_write_state "$home" "$local_ver" "$rver" "$effective_commit" "up-to-date" || true
         return 0
@@ -19660,6 +19749,9 @@ agy_inf_action_auto() {
         return 1
     fi
 
+    if agy_inf_ensure_statusline "$home" "$user"; then
+        say_info "底部状态栏 N 标志已启用：反重力无限N 开启期间显示，停用/卸载后自动隐藏。"
+    fi
     agy_inf_claim_paths "$user" "$root" "$state_dir" "$home/.local/bin/agy" "$home/.local/bin/agy.real" "$home/.zshrc" "$home/.zprofile" "$home/.bashrc" "$home/.bash_profile"
     agy_inf_write_state "$home" "$staged_ver" "$rver" "$effective_commit" "deployed" || true
     say_ok "${AGY_INFINITE_DISPLAY} 已就绪：v${staged_ver}${effective_commit:+（${effective_commit:0:8}）}"

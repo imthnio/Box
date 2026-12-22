@@ -269,6 +269,54 @@ check "卸载返回成功" "[ '$UN_RC' -eq 0 ] && grep -q '已卸载 反重力�
 check "wrapper 已移除，agy 恢复为可执行原件" "[ -f '$HOME/.local/bin/agy' ] && [ ! -f '$HOME/.local/bin/agy.real' ] && ! grep -q 'agarmor agy wrapper' '$HOME/.local/bin/agy' && [ \"\$(shasum '$HOME/.local/bin/agy' | awk '{print \$1}')\" = \"\$(shasum '$HOME/agy.original.bak' | awk '{print \$1}')\" ]"
 check "运行目录与 Box 状态已清理，原件备份保留" "[ ! -d '$HOME/.local/share/agarmor/kit' ] && [ ! -d '$HOME/.local/share/agarmor/node' ] && [ ! -d '$HOME/.local/state/agarmor-infinite-n' ] && [ -f '$HOME/agy.original.bak' ]"
 
+echo "== 状态栏 N 标志：真实生成脚本 + 隔离 HOME =="
+check "首次安装同时写入 agy 状态栏脚本与配置" "[ -f '$HOME/.config/antigravity-cli/statusline.py' ] && grep -q 'def armor_enabled' '$HOME/.config/antigravity-cli/statusline.py' && grep -q '\"statusLine\"' '$HOME/.gemini/antigravity-cli/settings.json' && grep -q 'statusline.py' '$HOME/.gemini/antigravity-cli/settings.json'"
+
+SL_HOME="$WORK/statusline-home"
+mkdir -p "$SL_HOME/.local/share/agarmor/kit" "$SL_HOME/.local/state/agarmor-infinite-n" "$SL_HOME/.local/bin"
+: > "$SL_HOME/.local/share/agarmor/kit/.box-source"
+printf 'DEPLOYED_COMMIT=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nLAST_RESULT=deployed\n' > "$SL_HOME/.local/state/agarmor-infinite-n/state"
+printf '#!/bin/sh\n# agarmor agy wrapper\nexec "$HOME/.local/bin/agy.real" "$@"\n' > "$SL_HOME/.local/bin/agy"
+chmod 755 "$SL_HOME/.local/bin/agy"
+printf '#!/bin/sh\nexit 0\n' > "$SL_HOME/.local/bin/agy.real"
+chmod 755 "$SL_HOME/.local/bin/agy.real"
+SL_SCRIPT="$WORK/statusline-generated.py"
+write_agy_statusline_script "$SL_SCRIPT" > "$WORK/sl-gen.out" 2>&1
+check "Box 可生成带 N 标志逻辑的自定义状态栏脚本" "[ $? -eq 0 ] && grep -q 'def armor_enabled' '$SL_SCRIPT' && grep -q 'def armor_badge' '$SL_SCRIPT' && grep -q 'align_with_badge' '$SL_SCRIPT' && /usr/bin/python3 -m py_compile '$SL_SCRIPT'"
+SL_PAYLOAD='{"terminal_width":100,"model":{"id":"Gemini Neon (Medium)"},"agent_state":"active","plan_tier":"Google AI Pro","quota":{"gemini-5h":{"remaining_fraction":0.72,"reset_in_seconds":7200},"gemini-weekly":{"remaining_fraction":0.83,"reset_in_seconds":360000}}}'
+printf '%s' "$SL_PAYLOAD" | HOME="$SL_HOME" NO_COLOR=1 /usr/bin/python3 "$SL_SCRIPT" > "$WORK/sl-on.out" 2>&1
+check "装甲已部署且在运行：N 显示在额度文字紧左侧" "grep -q '^ *N Google AI Pro | ' '$WORK/sl-on.out'"
+printf '%s' "$SL_PAYLOAD" | env -u NO_COLOR HOME="$SL_HOME" /usr/bin/python3 "$SL_SCRIPT" > "$WORK/sl-color.out" 2>&1
+check "彩色终端使用绿底黑字加粗 N 徽标" "grep -q '1;30;102m N' '$WORK/sl-color.out' && grep -q 'Google AI Pro' '$WORK/sl-color.out'"
+rm -f "$SL_HOME/.local/state/agarmor-infinite-n/state"
+printf '%s' "$SL_PAYLOAD" | HOME="$SL_HOME" NO_COLOR=1 /usr/bin/python3 "$SL_SCRIPT" > "$WORK/sl-off.out" 2>&1
+check "未部署/已卸载：状态栏不显示 N" "grep -q '^ *Google AI Pro | ' '$WORK/sl-off.out' && ! grep -q '^ *N ' '$WORK/sl-off.out'"
+printf 'DEPLOYED_COMMIT=\nLAST_RESULT=failed\n' > "$SL_HOME/.local/state/agarmor-infinite-n/state"
+printf '%s' "$SL_PAYLOAD" | HOME="$SL_HOME" NO_COLOR=1 /usr/bin/python3 "$SL_SCRIPT" > "$WORK/sl-failed.out" 2>&1
+check "没有成功部署提交记录时不显示 N" "! grep -q '^ *N ' '$WORK/sl-failed.out'"
+printf 'DEPLOYED_COMMIT=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nLAST_RESULT=deployed\n' > "$SL_HOME/.local/state/agarmor-infinite-n/state"
+printf '#!/bin/sh\nexec "$HOME/.local/bin/agy.real" "$@"\n' > "$SL_HOME/.local/bin/agy"
+printf '%s' "$SL_PAYLOAD" | HOME="$SL_HOME" NO_COLOR=1 /usr/bin/python3 "$SL_SCRIPT" > "$WORK/sl-nowrapper.out" 2>&1
+check "wrapper 不是本功能的装甲 wrapper 时不显示 N" "! grep -q '^ *N ' '$WORK/sl-nowrapper.out'"
+
+SL_HOME2="$WORK/statusline-settings-home"
+mkdir -p "$SL_HOME2/.gemini/antigravity-cli"
+printf '{\n  "model": "KeepMe",\n  "permissions": {"allow": ["read_file"]}\n}\n' > "$SL_HOME2/.gemini/antigravity-cli/settings.json"
+agy_inf_ensure_statusline "$SL_HOME2" "$(id -un)" > "$WORK/sl-ensure.out" 2>&1
+check "ensure_statusline 创建脚本并只合并 statusLine（保留原设置）" "[ $? -eq 0 ] && [ -f '$SL_HOME2/.config/antigravity-cli/statusline.py' ] && python3 - '$SL_HOME2/.gemini/antigravity-cli/settings.json' <<'PYCHECK'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d['model'] == 'KeepMe'
+assert d['permissions'] == {'allow': ['read_file']}
+sl = d['statusLine']
+assert sl['type'] == 'command' and sl['enabled'] is True and sl['stack_with_default'] is True
+assert 'statusline.py' in sl['command'] and 'python3' in sl['command']
+PYCHECK"
+SL_CFG1="$(shasum "$SL_HOME2/.gemini/antigravity-cli/settings.json" "$SL_HOME2/.config/antigravity-cli/statusline.py" | awk '{print $1}' | tr '\n' ' ')"
+agy_inf_ensure_statusline "$SL_HOME2" "$(id -un)" >/dev/null 2>&1
+SL_CFG2="$(shasum "$SL_HOME2/.gemini/antigravity-cli/settings.json" "$SL_HOME2/.config/antigravity-cli/statusline.py" | awk '{print $1}' | tr '\n' ' ')"
+check "重复写入状态栏配置幂等" "[ '$SL_CFG1' = '$SL_CFG2' ]"
+
 echo ""
 echo "=============================================="
 printf '通过 %d 项，失败 %d 项\n' "$PASS" "$FAIL"
