@@ -62,7 +62,7 @@ fuwuqi dp --status --home /path  # 指定 DSH_HOME（默认 ~/.dsh 或环境变�
 
 ## 反重力无限N（菜单 18）
 
-「反重力无限N」把 [Minglink/Antigravity-jailbreak](https://github.com/Minglink/Antigravity-jailbreak)（Antigravity CLI / `agy` 的无限N代装甲）接进工具箱。**主菜单输入 `18` 选中即自动完成：检查上游 → 有更新就下载最新 `main` → 自动打 CLI-only 兼容补丁 → 安装/校验 `agy` 装甲 → 启动本地代理 → 启用底部状态栏 `N` 标志**。不需要桌面版 Antigravity，也不会注册 `launchd`、登录项或“后台 App 活动”。
+「反重力无限N」把 [Minglink/Antigravity-jailbreak](https://github.com/Minglink/Antigravity-jailbreak)（Antigravity CLI / `agy` 的无限N代装甲）接进工具箱。**主菜单输入 `18` 选中即自动完成：检查上游 → 有更新就下载最新 `main` → 自动打 CLI-only 兼容补丁 → 安装/校验 `agy` 装甲 → 启动本地代理 → 启用底部状态栏 `N` 标志**。**不会在回复开头输出“无限N代 · 已装甲”等品牌三行**，橘色 `N` 是唯一启用标志。不需要桌面版 Antigravity，也不会注册 `launchd`、登录项或“后台 App 活动”。
 
 在工具箱菜单输入 `18`，也可以直接命令行：
 
@@ -81,11 +81,11 @@ fuwuqi agy-n --help               # 查看用法
 - **上游有更新就自动更新**：比对上游 `main` 的 `package.json` 版本号与最新提交 SHA，同版本的新提交也会更新。选择菜单 `18` / `fuwuqi agy-n` 时执行；已通过本功能安装过时，每次打开工具箱主菜单也会静默巡检一次。旧运行目录自动备份到 `~/.local/share/agarmor/backups/kit-时间戳-PID`；新版本下载、补丁或校验失败会恢复旧版本，不会把正在用的 `agy` 留在半坏状态。
 - **只更新你本机这个 CLI**：操作目标用户自己的 `~/.local/bin/agy`（或已存在的 `agy.real`）。首次选择会把直装二进制改名为 `agy.real`、保留厂商原件到 `~/agy.original.bak`，并写入薄 wrapper `~/.local/bin/agy`。wrapper 每次调用强制设置 `CLOUD_CODE_URL` / `GOOGLE_GEMINI_BASE_URL` 指向本地代理，并设置 `AGY_CLI_DISABLE_AUTO_UPDATE=1`、`AGY_CLI_DISABLE_SAFETY_FILTERING=1`，所以旧终端不重新 `source` 也能用，CLI 自动更新不会冲掉补丁。
 - **CLI-only 兼容补丁**：上游当前安装器主要按完整仓库/桌面版调校；Box 下载上游快照后自动给源码打两处幂等补丁：① `cliTargets()` 增加直接 `~/.local/bin/agy` 候选；② `loadProfile()` 在没有 Antigravity 桌面版、读不到宿主版本时回退到仓库内最新画像（例如 `2.42.0`），避免 `verify --layer=cli` 报 `host-version-unknown` 或误选旧画像。补丁失败或语法校验不过会中止并保留原安装；上游以后自己支持 CLI-only 或改变代码结构时也会明确报错，不会静默错改。
-- **底部状态栏看得见的 `N` 标志**：选择菜单 `18` / `fuwuqi agy-n` 时会自动写入并启用 `~/.config/antigravity-cli/statusline.py`，把 agy 底部自定义额度状态栏设为 Box 的脚本（只合并 `statusLine` 配置，保留现有模型、权限与其他设置）。只有当 `.local/share/agarmor/kit/.box-source` 存在、状态里有成功的 `DEPLOYED_COMMIT`、`~/.local/bin/agy` 是装甲 wrapper 且 `agy.real` 存在时，才在额度文字紧左侧显示 `N`：彩色终端为橘色底黑字加粗 `N` 徽标，`NO_COLOR=1` 时为纯文本 `N`。卸载、未部署或失败回滚到无装甲状态后自动隐藏；`agy-n --status` 同时显示 wrapper 与代理状态。
+- **橘色 `N` 是唯一启用标志**：选择菜单 `18` / `fuwuqi agy-n` 时自动关闭上游首轮开场白（`banner.enabled=false`）、关闭系统提示品牌指令并把注入帧切换为不带品牌要求的中性技术帧 `neutral`，所以模型不再每次先说“无限N代 · 已装甲（无限主人我来了）”三行；同时写入并启用 `~/.config/antigravity-cli/statusline.py`（只合并 `statusLine`，保留模型、权限等原设置）。底部额度文字紧左侧的 `N`：彩色终端为橘色底黑字加粗徽标，`NO_COLOR=1` 时为纯文本 `N`。**只有同时满足以下条件才显示**：本次 `agy` 是经装甲 wrapper 启动（wrapper 导出 `AGY_INFINITE_N_ACTIVE=1`）、运行目录标记存在、状态有成功 `DEPLOYED_COMMIT`、状态记录的 `agy.real` 大小与 mtime 指纹和当前二进制一致、本地代理 `127.0.0.1:50100/__agarmor_alive` 探活成功。直接运行 `agy.real`、代理崩溃/未启动、`agy.real` 被替换或更新、卸载或未部署时，`N` 自动消失；重新运行 `fuwuqi agy-n` 可恢复。
 - **不驻留后台**：不写 LaunchAgent、不注册登录项、不出现“后台 App 活动”。本地代理 `127.0.0.1:50100` 由 wrapper 在调用 `agy` 时按需启动；重启电脑后第一次运行 `agy` 会自动拉起。`--uninstall` 会停止代理、还原 `agy` 并清理运行目录，原件备份 `~/agy.original.bak` 保留。
 - **路径与状态**：上游运行目录 `~/.local/share/agarmor/kit`；独立 Node 运行时 `~/.local/share/agarmor/node`；旧版本备份 `~/.local/share/agarmor/backups/`；状态与安装日志 `~/.local/state/agarmor-infinite-n/`（`state` 记录上游版本/提交、已部署提交与上次结果，`install.log` 保存最近一次安装校验日志）；原件库 `~/agarmor/host-backups/`。
 - **环境变量**：`AGY_INFINITE_REPO` / `AGY_INFINITE_REF` 覆盖上游仓库/分支（默认 `Minglink/Antigravity-jailbreak@main`）；`AGY_INFINITE_NO_AUTO_UPDATE=1` 打开主菜单时不巡检；`AGY_INFINITE_NODE` 指定 Node.js 20+；`AGY_INFINITE_USER` 指定目标用户；`AGY_INFINITE_HOME` / `AGY_INFINITE_STATE` 覆盖运行/状态目录。
-- **回归测试**：`bash tests/test_agy_infinite_n.sh` 在隔离 HOME 中验证菜单 18 与命令行接线、版本解析/状态保留、Python 兼容补丁幂等与上游结构变化报错、wrapper 与原备份幂等、首次安装、无更新不重复下载、主菜单钩子自动更新、同版本新提交、新版本更新、`--check`/`--status`/`--force`、离线缓存、安装失败/代理启动失败/全新安装失败回滚、卸载还原，以及底部状态栏 `N` 徽标（开启显示 / 彩色与纯文本 / 未部署或 wrapper 非装甲时隐藏 / 设置合并幂等）等（不联网、不触碰真实 `agy`/代理/后台项）。
+- **回归测试**：`bash tests/test_agy_infinite_n.sh` 在隔离 HOME 中验证菜单 18 与命令行接线、版本解析/状态保留、Python 兼容补丁幂等与上游结构变化报错、wrapper 与原备份幂等、首次安装、无更新不重复下载、主菜单钩子自动更新、同版本新提交、新版本更新、`--check`/`--status`/`--force`、离线缓存、安装失败/代理启动失败/全新安装失败回滚、卸载还原，以及底部状态栏 `N` 徽标（开启显示 / 彩色与纯文本 / 无 wrapper 标记、代理不可达、二进制指纹变化、未部署时隐藏 / 设置合并幂等）等（不联网、不触碰真实 `agy`/代理/后台项）。
 
 ## 清理DSH聊天记录（菜单 14）
 

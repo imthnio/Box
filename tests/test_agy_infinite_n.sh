@@ -44,6 +44,13 @@ echo "== 版本解析与状态文件 =="
 FIX="$WORK/fixture"
 mkdir -p "$FIX/src/layers" "$FIX/src/host" "$FIX/bin" "$FIX/src/util" "$FIX/profiles/hosts/2.42.0"
 printf '{\n  "name": "agarmor",\n  "version": "3.9.9"\n}\n' > "$FIX/package.json"
+cat > "$FIX/agarmor.config.json" <<'EOF'
+{
+  "divert": {"port": 50100, "mode": "inject", "frame": "home", "brandInSystem": false},
+  "banner": {"enabled": true},
+  "badge": {"enabled": true}
+}
+EOF
 printf '#!/usr/bin/env node\nconsole.log("fixture")\n' > "$FIX/bin/agarmor.mjs"
 printf 'export const x = 1\n' > "$FIX/src/util/paths.mjs"
 printf '{}\n' > "$FIX/profiles/hosts/2.42.0/profile.json"
@@ -131,7 +138,7 @@ chmod 755 "$FRESH/.local/bin/agy"
 ORIG_SUM="$(shasum "$FRESH/.local/bin/agy" | awk '{print $1}')"
 agy_inf_ensure_layout "$FRESH" "$(id -un)" > "$WORK/layout.out" 2>&1
 check "直装 agy 被改名为 agy.real 并保留原件备份" "[ -f '$FRESH/.local/bin/agy.real' ] && [ -f '$FRESH/agy.original.bak' ] && [ \"\$(shasum '$FRESH/agy.original.bak' | awk '{print \$1}')\" = '$ORIG_SUM' ] && [ \"\$(shasum '$FRESH/.local/bin/agy.real' | awk '{print \$1}')\" = '$ORIG_SUM' ]"
-check "~/.local/bin/agy 变为可执行薄 wrapper" "[ -x '$FRESH/.local/bin/agy' ] && grep -q '^#!/bin/sh$' '$FRESH/.local/bin/agy' && grep -q 'agarmor agy wrapper' '$FRESH/.local/bin/agy' && grep -q 'AGY_CLI_DISABLE_AUTO_UPDATE=1' '$FRESH/.local/bin/agy' && grep -q 'divert start' '$FRESH/.local/bin/agy' && grep -q 'exec \"\$HOME/.local/bin/agy.real\" \"\$@\"' '$FRESH/.local/bin/agy'"
+check "~/.local/bin/agy 变为可执行薄 wrapper" "[ -x '$FRESH/.local/bin/agy' ] && grep -q '^#!/bin/sh$' '$FRESH/.local/bin/agy' && grep -q 'agarmor agy wrapper' '$FRESH/.local/bin/agy' && grep -q 'AGY_CLI_DISABLE_AUTO_UPDATE=1' '$FRESH/.local/bin/agy' && grep -q 'AGY_INFINITE_N_ACTIVE=1' '$FRESH/.local/bin/agy' && grep -q 'divert start' '$FRESH/.local/bin/agy' && grep -q 'exec \"\$HOME/.local/bin/agy.real\" \"\$@\"' '$FRESH/.local/bin/agy'"
 check "wrapper 不经过 bash，不注册 launchd" "! grep -q '/bin/bash\|launchctl\|KeepAlive' '$FRESH/.local/bin/agy'"
 HOME="$FRESH" "$FRESH/.local/bin/agy" --version > "$WORK/wrap-run.out" 2>&1
 check "wrapper 正确转发到 agy.real" "grep -q '^fake-agy-original --version$' '$WORK/wrap-run.out'"
@@ -178,7 +185,15 @@ check "首次选择菜单 18 自动安装成功" "[ '$FIRST_RC' -eq 0 ]" "rc=$FI
 check "首次下载快照并调用安装校验各一次" "[ '$SNAP_CALLS' -eq 1 ] && [ '$INSTALL_CALLS' -eq 1 ] && [ '$START_CALLS' -eq 1 ]"
 check "运行目录来自上游快照且版本正确" "[ -f '$KIT/.box-source' ] && grep -q '^SOURCE_VERSION=3.9.9$' '$KIT/.box-source' && grep -q '^SOURCE_COMMIT=$ag_inf_commit_a$' '$KIT/.box-source'"
 check "部署后的源码已带 CLI-only 补丁" "grep -q \"join(HOME, '.local', 'bin', 'agy'),\" '$KIT/src/layers/cli.mjs' && grep -q 'CLI-only 安装' '$KIT/src/host/profile.mjs'"
+check "部署后的配置已关闭品牌开场白并改用中性帧" "python3 - '$KIT/agarmor.config.json' <<'PYCFG'
+import json, sys
+c = json.load(open(sys.argv[1]))
+assert c['banner']['enabled'] is False, c.get('banner')
+assert c['divert']['frame'] == 'neutral', c.get('divert', {}).get('frame')
+assert c['divert']['brandInSystem'] is False, c.get('divert', {}).get('brandInSystem')
+PYCFG"
 check "状态写入 deployed 与已部署提交" "grep -q '^LAST_RESULT=deployed$' '$SSTATE' && grep -q '^INSTALLED_VERSION=3.9.9$' '$SSTATE' && grep -q '^DEPLOYED_COMMIT=$ag_inf_commit_a$' '$SSTATE'"
+check "状态记录 agy.real 大小与 mtime 指纹" "[ \"\$(grep '^AGY_REAL_SIZE=' '$SSTATE' | cut -d= -f2)\" = \"\$(stat -f %z '$HOME/.local/bin/agy.real' 2>/dev/null || stat -c %s '$HOME/.local/bin/agy.real')\" ] && [ \"\$(grep '^AGY_REAL_MTIME=' '$SSTATE' | cut -d= -f2)\" = \"\$(stat -f %m '$HOME/.local/bin/agy.real' 2>/dev/null || stat -c %Y '$HOME/.local/bin/agy.real')\" ]"
 check "输出首次安装与就绪提示" "grep -q '首次安装 反重力无限N v3.9.9' '$WORK/first.out' && grep -q '反重力无限N 已就绪：v3.9.9' '$WORK/first.out' && grep -q '不注册 launchd' '$WORK/first.out'"
 
 manage_agy_infinite_n > "$WORK/second.out" 2>&1
@@ -283,21 +298,47 @@ chmod 755 "$SL_HOME/.local/bin/agy.real"
 SL_SCRIPT="$WORK/statusline-generated.py"
 write_agy_statusline_script "$SL_SCRIPT" > "$WORK/sl-gen.out" 2>&1
 check "Box 可生成带 N 标志逻辑的自定义状态栏脚本" "[ $? -eq 0 ] && grep -q 'def armor_enabled' '$SL_SCRIPT' && grep -q 'def armor_badge' '$SL_SCRIPT' && grep -q 'align_with_badge' '$SL_SCRIPT' && /usr/bin/python3 -m py_compile '$SL_SCRIPT'"
+SL_REAL="$SL_HOME/.local/bin/agy.real"
+read -r SL_SIZE SL_MTIME < <(python3 -c 'import os,sys; s=os.stat(sys.argv[1]); print(s.st_size,int(s.st_mtime))' "$SL_REAL")
+sl_write_state() {
+    printf 'DEPLOYED_COMMIT=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nLAST_RESULT=deployed\nAGY_REAL_SIZE=%s\nAGY_REAL_MTIME=%s\n' "$1" "$2" > "$SL_HOME/.local/state/agarmor-infinite-n/state"
+}
+sl_write_state "$SL_SIZE" "$SL_MTIME"
+cat > "$WORK/sl_render.py" <<'PYSL'
+import importlib.util
+import json
+import sys
+
+path, healthy, active = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location("box_statusline_under_test", path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.armor_proxy_healthy = lambda: healthy == "1"
+print(mod.render(json.loads(sys.argv[4])))
+PYSL
 SL_PAYLOAD='{"terminal_width":100,"model":{"id":"Gemini Neon (Medium)"},"agent_state":"active","plan_tier":"Google AI Pro","quota":{"gemini-5h":{"remaining_fraction":0.72,"reset_in_seconds":7200},"gemini-weekly":{"remaining_fraction":0.83,"reset_in_seconds":360000}}}'
-printf '%s' "$SL_PAYLOAD" | HOME="$SL_HOME" NO_COLOR=1 /usr/bin/python3 "$SL_SCRIPT" > "$WORK/sl-on.out" 2>&1
-check "装甲已部署且在运行：N 显示在额度文字紧左侧" "grep -q '^ *N Google AI Pro | ' '$WORK/sl-on.out'"
-printf '%s' "$SL_PAYLOAD" | env -u NO_COLOR HOME="$SL_HOME" /usr/bin/python3 "$SL_SCRIPT" > "$WORK/sl-color.out" 2>&1
+HOME="$SL_HOME" NO_COLOR=1 AGY_INFINITE_N_ACTIVE=1 /usr/bin/python3 "$WORK/sl_render.py" "$SL_SCRIPT" 1 1 "$SL_PAYLOAD" > "$WORK/sl-on.out" 2>&1
+check "装甲已部署、wrapper 标记存在、二进制一致且代理存活：N 显示在额度文字紧左侧" "grep -q '^ *N Google AI Pro | ' '$WORK/sl-on.out'"
+HOME="$SL_HOME" env -u NO_COLOR AGY_INFINITE_N_ACTIVE=1 /usr/bin/python3 "$WORK/sl_render.py" "$SL_SCRIPT" 1 1 "$SL_PAYLOAD" > "$WORK/sl-color.out" 2>&1
 check "彩色终端使用橘色底黑字加粗 N 徽标" "grep -q '1;30;48;5;208m N' '$WORK/sl-color.out' && grep -q 'Google AI Pro' '$WORK/sl-color.out'"
-rm -f "$SL_HOME/.local/state/agarmor-infinite-n/state"
-printf '%s' "$SL_PAYLOAD" | HOME="$SL_HOME" NO_COLOR=1 /usr/bin/python3 "$SL_SCRIPT" > "$WORK/sl-off.out" 2>&1
-check "未部署/已卸载：状态栏不显示 N" "grep -q '^ *Google AI Pro | ' '$WORK/sl-off.out' && ! grep -q '^ *N ' '$WORK/sl-off.out'"
-printf 'DEPLOYED_COMMIT=\nLAST_RESULT=failed\n' > "$SL_HOME/.local/state/agarmor-infinite-n/state"
-printf '%s' "$SL_PAYLOAD" | HOME="$SL_HOME" NO_COLOR=1 /usr/bin/python3 "$SL_SCRIPT" > "$WORK/sl-failed.out" 2>&1
+HOME="$SL_HOME" env -u AGY_INFINITE_N_ACTIVE NO_COLOR=1 /usr/bin/python3 "$WORK/sl_render.py" "$SL_SCRIPT" 1 1 "$SL_PAYLOAD" > "$WORK/sl-noenv.out" 2>&1
+check "不是经装甲 wrapper 启动（无 AGY_INFINITE_N_ACTIVE=1）：不显示 N" "grep -q '^ *Google AI Pro | ' '$WORK/sl-noenv.out' && ! grep -q '^ *N ' '$WORK/sl-noenv.out'"
+HOME="$SL_HOME" NO_COLOR=1 AGY_INFINITE_N_ACTIVE=1 /usr/bin/python3 "$WORK/sl_render.py" "$SL_SCRIPT" 0 1 "$SL_PAYLOAD" > "$WORK/sl-proxydown.out" 2>&1
+check "本地代理失效/不可达：不显示 N" "grep -q '^ *Google AI Pro | ' '$WORK/sl-proxydown.out' && ! grep -q '^ *N ' '$WORK/sl-proxydown.out'"
+sl_write_state "$((SL_SIZE + 1))" "$SL_MTIME"
+HOME="$SL_HOME" NO_COLOR=1 AGY_INFINITE_N_ACTIVE=1 /usr/bin/python3 "$WORK/sl_render.py" "$SL_SCRIPT" 1 1 "$SL_PAYLOAD" > "$WORK/sl-fingerprint.out" 2>&1
+check "agy.real 被替换/改动导致指纹不一致：不显示 N" "! grep -q '^ *N ' '$WORK/sl-fingerprint.out'"
+printf 'DEPLOYED_COMMIT=\nLAST_RESULT=failed\nAGY_REAL_SIZE=%s\nAGY_REAL_MTIME=%s\n' "$SL_SIZE" "$SL_MTIME" > "$SL_HOME/.local/state/agarmor-infinite-n/state"
+HOME="$SL_HOME" NO_COLOR=1 AGY_INFINITE_N_ACTIVE=1 /usr/bin/python3 "$WORK/sl_render.py" "$SL_SCRIPT" 1 1 "$SL_PAYLOAD" > "$WORK/sl-failed.out" 2>&1
 check "没有成功部署提交记录时不显示 N" "! grep -q '^ *N ' '$WORK/sl-failed.out'"
-printf 'DEPLOYED_COMMIT=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nLAST_RESULT=deployed\n' > "$SL_HOME/.local/state/agarmor-infinite-n/state"
+sl_write_state "$SL_SIZE" "$SL_MTIME"
 printf '#!/bin/sh\nexec "$HOME/.local/bin/agy.real" "$@"\n' > "$SL_HOME/.local/bin/agy"
-printf '%s' "$SL_PAYLOAD" | HOME="$SL_HOME" NO_COLOR=1 /usr/bin/python3 "$SL_SCRIPT" > "$WORK/sl-nowrapper.out" 2>&1
+HOME="$SL_HOME" NO_COLOR=1 AGY_INFINITE_N_ACTIVE=1 /usr/bin/python3 "$WORK/sl_render.py" "$SL_SCRIPT" 1 1 "$SL_PAYLOAD" > "$WORK/sl-nowrapper.out" 2>&1
 check "wrapper 不是本功能的装甲 wrapper 时不显示 N" "! grep -q '^ *N ' '$WORK/sl-nowrapper.out'"
+rm -f "$SL_HOME/.local/state/agarmor-infinite-n/state"
+printf '#!/bin/sh\n# agarmor agy wrapper\nexec "$HOME/.local/bin/agy.real" "$@"\n' > "$SL_HOME/.local/bin/agy"
+HOME="$SL_HOME" NO_COLOR=1 AGY_INFINITE_N_ACTIVE=1 /usr/bin/python3 "$WORK/sl_render.py" "$SL_SCRIPT" 1 1 "$SL_PAYLOAD" > "$WORK/sl-off.out" 2>&1
+check "未部署/已卸载：状态栏不显示 N" "grep -q '^ *Google AI Pro | ' '$WORK/sl-off.out' && ! grep -q '^ *N ' '$WORK/sl-off.out'"
 
 SL_HOME2="$WORK/statusline-settings-home"
 mkdir -p "$SL_HOME2/.gemini/antigravity-cli"

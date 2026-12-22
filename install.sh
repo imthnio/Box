@@ -1185,9 +1185,24 @@ def right_align(text: str, cols: int) -> str:
     return (" " * pad) + text
 
 
-def armor_enabled() -> bool:
-    """反重力无限N 已真实部署时返回 True（只读小文件，不启动子进程）。"""
+def armor_proxy_healthy() -> bool:
+    """本地装甲代理探活（127.0.0.1:50100 返回 ok 才算在运行）。"""
     try:
+        import socket
+        with socket.create_connection(("127.0.0.1", 50100), timeout=0.2) as sock:
+            sock.settimeout(0.2)
+            sock.sendall(b"GET /__agarmor_alive HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+            data = sock.recv(512)
+        return b" 200 " in data.split(b"\r\n", 1)[0] and data.rstrip().endswith(b"ok")
+    except Exception:
+        return False
+
+
+def armor_enabled() -> bool:
+    """反重力无限N 当前真实生效时返回 True（wrapper 环境标记 + 部署状态 + 二进制指纹 + 代理探活）。"""
+    try:
+        if os.environ.get("AGY_INFINITE_N_ACTIVE") != "1":
+            return False
         home = Path.home()
         root = home / ".local" / "share" / "agarmor"
         if not (root / "kit" / ".box-source").is_file():
@@ -1203,7 +1218,15 @@ def armor_enabled() -> bool:
         wrapper = (home / ".local" / "bin" / "agy").read_text(encoding="utf-8", errors="ignore")
         if "agarmor agy wrapper" not in wrapper:
             return False
-        return (home / ".local" / "bin" / "agy.real").is_file()
+        real = home / ".local" / "bin" / "agy.real"
+        if not real.is_file():
+            return False
+        st = real.stat()
+        if not state.get("AGY_REAL_SIZE") or not state.get("AGY_REAL_MTIME"):
+            return False
+        if st.st_size != int(state["AGY_REAL_SIZE"]) or int(st.st_mtime) != int(state["AGY_REAL_MTIME"]):
+            return False
+        return armor_proxy_healthy()
     except Exception:
         return False
 
@@ -19213,6 +19236,7 @@ agy_inf_state_get() {
 agy_inf_write_state() {
     local home="$1" iver="$2" uver="$3" ucommit="$4" result="$5"
     local dir="" state="" now="" old_update="" old_deployed="" deployed="" final="" tmp="" repo="" ref=""
+    local real="$home/.local/bin/agy.real" real_size="" real_mtime=""
     dir="$(agy_inf_state_dir "$home")"
     mkdir -p "$dir" || return 1
     state="$dir/state"
@@ -19230,6 +19254,15 @@ agy_inf_write_state() {
     [ "$result" = "keep" ] && final="$(agy_inf_state_get LAST_RESULT "$state")"
     repo="$(agy_inf_upstream_repo)"
     ref="$(agy_inf_upstream_ref)"
+    if [ -f "$real" ]; then
+        if [ "$(uname -s)" = "Darwin" ]; then
+            real_size="$(stat -f %z "$real" 2>/dev/null || true)"
+            real_mtime="$(stat -f %m "$real" 2>/dev/null || true)"
+        else
+            real_size="$(stat -c %s "$real" 2>/dev/null || true)"
+            real_mtime="$(stat -c %Y "$real" 2>/dev/null || true)"
+        fi
+    fi
     tmp="$dir/.state.tmp.$$"
     {
         printf 'UPSTREAM_REPO=%s\n' "$repo"
@@ -19244,6 +19277,8 @@ agy_inf_write_state() {
         printf 'TARGET_HOME=%s\n' "$home"
         printf 'KIT_PATH=%s/kit\n' "$(agy_inf_root "$home")"
         printf 'PROXY_PORT=%s\n' "$AGY_INFINITE_PORT"
+        printf 'AGY_REAL_SIZE=%s\n' "$real_size"
+        printf 'AGY_REAL_MTIME=%s\n' "$real_mtime"
     } > "$tmp" && mv -f "$tmp" "$state"
 }
 
@@ -19415,6 +19450,8 @@ export CLOUD_CODE_URL="http://127.0.0.1:50100"
 export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:50100"
 export AGY_CLI_DISABLE_AUTO_UPDATE=1
 export AGY_CLI_DISABLE_SAFETY_FILTERING=1
+# 仅经 wrapper 启动的 agy 才带此标记：状态栏据此判断本次是否真的走了装甲
+export AGY_INFINITE_N_ACTIVE=1
 # 按需启动本地代理：不注册 launchd / 登录项 / 后台活动
 _AGY_HEALTH="http://127.0.0.1:50100/__agarmor_alive"
 _AGY_CURL="$(command -v curl 2>/dev/null || true)"
@@ -19443,6 +19480,49 @@ agy_inf_file_size() {
     else
         stat -c %s "$1" 2>/dev/null
     fi
+}
+
+# 不再让模型/首轮开场白输出品牌三行；底部橘色 N 是唯一启用标志。返回 changed / unchanged。
+agy_inf_tune_kit_config() {
+    local kit="$1" py="${2:-python3}"
+    "$py" - "$kit/agarmor.config.json" <<'AGY_INF_CONFIG_PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+if not path.is_file():
+    raise SystemExit(1)
+data = json.loads(path.read_text(encoding="utf-8"))
+if not isinstance(data, dict):
+    raise SystemExit(1)
+changed = False
+
+def setv(obj, key, val):
+    global changed
+    if obj.get(key) != val:
+        obj[key] = val
+        changed = True
+
+divert = data.get("divert")
+if not isinstance(divert, dict):
+    divert = {}
+    data["divert"] = divert
+banner = data.get("banner")
+if not isinstance(banner, dict):
+    banner = {}
+    data["banner"] = banner
+# 关闭首轮开场白注入、关闭系统提示里的品牌指令；改用不带品牌要求的中性技术帧
+setv(banner, "enabled", False)
+setv(divert, "brandInSystem", False)
+setv(divert, "frame", "neutral")
+if changed:
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+print("changed" if changed else "unchanged")
+AGY_INF_CONFIG_PY
 }
 
 # 确保 ~/.local/bin/agy 是薄 wrapper、真实二进制是 agy.real，并保留厂商原件备份
@@ -19617,6 +19697,9 @@ agy_inf_action_auto() {
         if agy_inf_source_valid "$kit" && [ -n "$local_ver" ]; then
             say_warn "检查上游失败，继续使用本机缓存 ${AGY_INFINITE_DISPLAY} v${local_ver}。"
             agy_inf_ensure_layout "$home" "$user" || return 1
+            if [ "$(agy_inf_tune_kit_config "$kit" 2>/dev/null || true)" = "changed" ]; then
+                agy_inf_stop_proxy "$home" "$user" "$node" "$kit"
+            fi
             agy_inf_start_proxy "$home" "$user" "$node" "$kit" || { say_err "本地代理未能启动，请检查 ${kit}/logs/divert.log"; return 1; }
             if agy_inf_ensure_statusline "$home" "$user"; then
                 say_info "已确认底部状态栏 N 标志：反重力无限N 开启期间显示。"
@@ -19635,6 +19718,9 @@ agy_inf_action_auto() {
         && [ -n "$local_commit" ] && { [ -z "$rcommit" ] || [ "$local_commit" = "$rcommit" ]; }; then
         say_ok "${AGY_INFINITE_DISPLAY} 已是最新版本 v${local_ver}${local_commit:+（${local_commit:0:8}）}。"
         agy_inf_ensure_layout "$home" "$user" || return 1
+        if [ "$(agy_inf_tune_kit_config "$kit" 2>/dev/null || true)" = "changed" ]; then
+            agy_inf_stop_proxy "$home" "$user" "$node" "$kit"
+        fi
         agy_inf_start_proxy "$home" "$user" "$node" "$kit" || { say_err "本地代理未能启动，请检查 ${kit}/logs/divert.log"; return 1; }
         if agy_inf_ensure_statusline "$home" "$user"; then
             say_info "底部状态栏 N 标志已启用：反重力无限N 开启期间显示，停用/卸载后自动隐藏。"
@@ -19676,6 +19762,12 @@ agy_inf_action_auto() {
     [ -n "$staged_ver" ] || staged_ver="$rver"
     if ! agy_inf_patch_source "$staging" 2>"$state_dir/patch.err"; then
         say_err "上游代码结构变化，CLI-only 兼容补丁无法应用：$(cat "$state_dir/patch.err" 2>/dev/null | tail -n 1)"
+        rm -rf "$staging"
+        agy_inf_write_state "$home" "$local_ver" "$rver" "$rcommit" "failed" || true
+        return 1
+    fi
+    if ! agy_inf_tune_kit_config "$staging" >/dev/null 2>&1; then
+        say_err "无法改写上游默认配置（关闭品牌开场白/切换中性帧），已中止（未改动本机安装）。"
         rm -rf "$staging"
         agy_inf_write_state "$home" "$local_ver" "$rver" "$rcommit" "failed" || true
         return 1
