@@ -16465,12 +16465,15 @@ def safe_chown(path: Path, uid: int, gid: int) -> None:
 
 def remove_target(path: Path) -> Tuple[bool, str]:
     try:
-        if path.is_symlink() or path.is_file():
+        st = os.lstat(str(path))
+        if not stat.S_ISDIR(st.st_mode):
+            # 普通文件、符号链接，以及 WorkBuddy 退出后留在 /tmp 的 Unix 套接字（S_ISSOCK）等
+            # 非目录项都用 unlink 删除。旧版只认 is_file()/is_symlink()，套接字会落到 not found。
             path.unlink()
             if os.path.lexists(str(path)):
                 return False, "删除后仍存在"
             return True, ""
-        if path.is_dir():
+        if stat.S_ISDIR(st.st_mode):
             def _onerror(func, p, _exc):
                 # macOS WebKit XPC 留下的临时容器会带 sunlnk 标志与 com.apple.rootless 扩展属性，
                 # 普通用户无法删除。先尽力清掉不可删除标志（root 下可能成功），再 chmod 重试；
@@ -17977,11 +17980,16 @@ def build_uninstall_plan(home: Path, os_name: str) -> dict:
     def add(category: str, path: Path, desc: str) -> None:
         add_path_item(items, seen, category, path, desc, "remove")
 
-    # 1) 用户目录：~/.workbuddy*、默认工作区、Linux XDG、本工具箱 ddy 缓存/状态
+    # 1) 用户目录：~/.workbuddy*、~/.codebuddy（内置 CodeBuddy CLI 的会话/本地存储/日志）、
+    #    默认工作区、Linux XDG、本工具箱 ddy 缓存/状态
     try:
         for child in sorted(home.iterdir(), key=lambda x: x.name):
             low = child.name.lower()
-            if low.startswith(".workbuddy") or child.name in ("WorkBuddy", "WorkBuddy AI", "WorkBuddyAI", "workbuddy"):
+            if low == ".codebuddy":
+                # WorkBuddy 桌面端内置的 codebuddy-lite-wb CLI 会把 logs/local_storage/projects 写在这里；
+                # 目录名是 .codebuddy 而非 .workbuddy，旧版只按 .workbuddy 前缀扫描会整目录漏掉。
+                add("WorkBuddy 数据、项目与个人配置", child, "用户目录 (.codebuddy，WorkBuddy 内置 CodeBuddy CLI 的会话/本地存储/日志)")
+            elif low.startswith(".workbuddy") or child.name in ("WorkBuddy", "WorkBuddy AI", "WorkBuddyAI", "workbuddy"):
                 add("WorkBuddy 数据、项目与个人配置", child, f"用户目录 ({child.name})")
     except OSError:
         pass
@@ -17993,6 +18001,8 @@ def build_uninstall_plan(home: Path, os_name: str) -> dict:
     if os_name == "Linux":
         for base in (".config", ".cache", ".local/share", ".local/state"):
             scan_named_children(items, seen, "WorkBuddy 数据、项目与个人配置", home / base, "Linux 应用数据")
+        # Linux 上内置 CodeBuddy CLI/守护进程的账号令牌存放在 ~/.local/share/CodeBuddyExtension/Data/Public/auth/
+        add("WorkBuddy 登录凭证与内置 CLI 共享数据", home / ".local" / "share" / "CodeBuddyExtension", "CodeBuddyExtension 数据目录（含 WorkBuddy 账号/令牌）")
 
     # 1b) 本机已安装的软件：WorkBuddy CLI 全局包与命令入口、Homebrew 安装目录、编辑器扩展、桌面项
     _add_installed_software(add, items, seen, home, os_name, os.environ.get("WBX_TARGET_USER", ""))
@@ -18015,8 +18025,20 @@ def build_uninstall_plan(home: Path, os_name: str) -> dict:
             ("Group Containers", "Group Containers 数据"),
             ("LaunchAgents", "用户 LaunchAgent"),
             ("Logs/DiagnosticReports", "崩溃/诊断日志"),
+            ("Application Support/CrashReporter", "崩溃报告器残留"),
         ):
             scan_named_children(items, seen, "macOS Library 用户级数据", lib / base, prefix)
+        # WorkBuddy 的账号登录态不只存在 ~/.workbuddy*：桌面端内置的 CodeBuddy CLI/守护进程把
+        # 账号资料与 accessToken/refreshToken（$wbEncrypted 信封）持久化在
+        #   ~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop-ai.info
+        # 以及同名的 .logout-origin.json / .observation.json、security/at-rest-failures-v1.json。
+        # 该目录名不含 workbuddy，旧版按名字扫描完全看不到它；重装 WorkBuddy 后客户端会直接读取
+        # 这份旧登录态并自动恢复上次账号。这里把 CodeBuddyExtension 整目录与同源日志一并列入清理。
+        for shared_rel, shared_desc in (
+            ("Application Support/CodeBuddyExtension", "WorkBuddy 登录凭证与内置 CodeBuddy CLI 共享数据 (CodeBuddyExtension)"),
+            ("Logs/CodeBuddy", "WorkBuddy 内置 CodeBuddy CLI 日志 (Logs/CodeBuddy)"),
+        ):
+            add("WorkBuddy 登录凭证与内置 CLI 共享数据", lib / shared_rel, shared_desc)
         shared = lib / "Application Support" / "com.apple.sharedfilelist" / "com.apple.LSSharedFileList.ApplicationRecentDocuments"
         scan_named_children(items, seen, "macOS 最近使用项目", shared, "最近文稿记录")
         # WorkBuddy 的 Workbuddy开启无限N 后台守护（名字不含 workbuddy，单独点名）
@@ -18048,7 +18070,14 @@ def build_uninstall_plan(home: Path, os_name: str) -> dict:
                     scan_named_children(items, seen, "macOS Library 系统级残留", libroot / sub, "系统级 WorkBuddy 数据")
 
     # 5) 临时目录里残留的 WorkBuddy 套接字/附件/运行目录
-    temp_roots = [Path(TEST_ROOT) / "tmp"] if TEST_ROOT else [Path(tempfile.gettempdir()), Path("/tmp")]
+    #    注意：macOS 的 /tmp 是指向 /private/tmp 的符号链接，dir_children() 会跳过符号链接目录；
+    #    旧版只传 /tmp，导致 /tmp/WorkBuddy_*.sock 与 /tmp/workbuddy-sandbox-center-*.lock 永远扫不到。
+    if TEST_ROOT:
+        temp_roots = [Path(TEST_ROOT) / "tmp"]
+    elif os_name == "Darwin":
+        temp_roots = [Path(tempfile.gettempdir()), Path("/private/tmp")]
+    else:
+        temp_roots = [Path(tempfile.gettempdir()), Path("/tmp")]
     seen_temp = set()
     for troot in temp_roots:
         try:
@@ -18594,8 +18623,10 @@ wbx_uninstall_usage() {
 
 会删除：WorkBuddy 应用本体（含废纸篓副本）、已安装的 WorkBuddy CLI 全局 npm 包（workbuddy-cli / @workbuddy/cli）与命令入口、
         Homebrew Caskroom/Cellar 安装目录、/opt 等系统安装目录、编辑器中的 WorkBuddy 扩展、Linux 桌面项/自启动项；
-        ~/.workbuddy* 全部数据（含项目/聊天/API/登录）、~/WorkBuddy 项目、~/Library 下 WorkBuddy/WorkBuddyPatcher/com.tencent.workbuddy*
-        偏好/缓存/日志/WebKit/HTTPStorage/容器、临时文件与套接字、系统级 WorkBuddy 残留；
+        ~/.workbuddy* 全部数据（含项目/聊天/API/登录）、~/.codebuddy（内置 CodeBuddy CLI 会话/本地存储/日志）、~/WorkBuddy 项目；
+        ~/Library/Application Support/CodeBuddyExtension（WorkBuddy 账号资料与加密令牌，重装自动登回旧账号的根因）、
+        ~/Library/Logs/CodeBuddy、~/Library 下 WorkBuddy/WorkBuddyPatcher/com.tencent.workbuddy*/CrashReporter 崩溃报告、
+        偏好/缓存/日志/WebKit/HTTPStorage/容器、/private/tmp 下的套接字与锁文件、系统级 WorkBuddy 残留；
         macOS 钥匙串中 WorkBuddy / CodeBuddy / Copilot 的登录密码与加密凭证、pkg 收据与 TCC 授权记录；
         Shell 配置（~/.zshrc、~/.bashrc 等）里的 WORKBUDDY_* / WBX_* API 密钥与环境变量行；
         全部主流浏览器（Chrome / Edge / Brave / Arc / Vivaldi / Opera / Firefox / Zen / Safari 等）中 workbuddy.cn、workbuddy.ai、

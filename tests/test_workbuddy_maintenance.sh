@@ -198,6 +198,35 @@ printf 'SYSTEM_SHARED_WORKBUDDY_SHOULD_GO\n' > "$ROOT/Users/Shared/WorkBuddyCras
 printf 'SYSTEM_SHARED_UNRELATED_KEEP\n' > "$ROOT/Users/Shared/unrelated.log"
 printf 'SFL_KEEP_FOR_CLEAN_HISTORY\n' > "$HOME/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.tencent.workbuddy.mac.sfl4"
 
+# WorkBuddy AI 真实登录态残留（回归：重装后自动登回旧账号）：
+# 内置 CodeBuddy CLI/守护进程把账号资料与加密后的 access/refresh token 写在 CodeBuddyExtension 下，
+# 把会话/本地存储/日志写在 ~/.codebuddy 下，这两处目录名都不含独立的 workbuddy 前缀。
+mkdir -p "$HOME/Library/Application Support/CodeBuddyExtension/Data/Public/auth" \
+         "$HOME/Library/Application Support/CodeBuddyExtension/Data/Public/security" \
+         "$HOME/Library/Application Support/CodeBuddyExtension/Logs" \
+         "$HOME/Library/Application Support/CrashReporter" \
+         "$HOME/Library/Logs/CodeBuddy" \
+         "$HOME/.codebuddy/local_storage" "$HOME/.codebuddy/projects/Users-test-demo" "$HOME/.codebuddy/logs/2026-12-20"
+printf 'ACCOUNT_CREDENTIAL_SHOULD_GO accessToken refreshToken uid\n' > "$HOME/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop-ai.info"
+printf 'LOGOUT_ORIGIN_SHOULD_GO\n' > "$HOME/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop-ai.info.logout-origin.json"
+printf 'OBSERVATION_SHOULD_GO\n' > "$HOME/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop-ai.info.4e3ccffb96908f46.observation.json"
+printf '{"version":1,"entries":[],"recoveries":[{"resourceId":"auth/workbuddy-desktop-ai.info","adapter":"credential-fields"}]}\n' > "$HOME/Library/Application Support/CodeBuddyExtension/Data/Public/security/at-rest-failures-v1.json"
+printf 'EXT_LOGS_SHOULD_GO\n' > "$HOME/Library/Application Support/CodeBuddyExtension/Logs/main.log"
+printf 'CODEBUDDY_LOG_SHOULD_GO\n' > "$HOME/Library/Logs/CodeBuddy/main.log"
+printf 'CRASH_PLIST_SHOULD_GO\n' > "$HOME/Library/Application Support/CrashReporter/WorkBuddy Computer Use_00000000-0000-0000-0000-000000000000.plist"
+printf 'OTHER_CRASH_PLIST_KEEP\n' > "$HOME/Library/Application Support/CrashReporter/UnrelatedApp_00000000.plist"
+printf 'CODEBUDDY_LOCALSTORAGE_SHOULD_GO\n' > "$HOME/.codebuddy/local_storage/entry_abc.info"
+printf 'CODEBUDDY_SESSION_SHOULD_GO\n' > "$HOME/.codebuddy/projects/Users-test-demo/session.json"
+printf 'CODEBUDDY_CLI_LOG_SHOULD_GO\n' > "$HOME/.codebuddy/logs/2026-12-20/default-workspace.log"
+printf 'CODEBUDDY_SETTINGS_SHOULD_GO\n' > "$HOME/.codebuddy/settings.json"
+# WorkBuddy 退出后留在 /tmp 的 Unix 域套接字（非普通文件、非目录、非符号链接）
+python3 - "$ROOT/tmp/WorkBuddy.sock" <<'PYSOCK'
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sys.argv[1])
+s.close()
+PYSOCK
+
 echo "== 菜单17 历史清理：只读预演 =="
 clean_workbuddy_history --dry-run > "$WORK/history-dry.out" 2>&1
 HD_RC=$?
@@ -493,6 +522,8 @@ check "彻底卸载 --dry-run 返回成功" "[ '$UD_RC' -eq 0 ]" "rc=$UD_RC"
 check "预演列出临时目录里的 WebKit 沙箱目录" "grep -q 'com.apple.WebKit.WebContent+com.tencent.workbuddy.mac' '$WORK/uninstall-dry.out' && grep -q 'com.apple.WebKit.GPU+com.tencent.workbuddy.mac' '$WORK/uninstall-dry.out' && grep -q 'com.apple.WebKit.Networking+com.tencent.workbuddy.mac' '$WORK/uninstall-dry.out'"
 check "卸载引擎按真实路径去重（修复 /var 与 /private/var 两种写法互相覆盖）" "grep -q 'kept_real' '$SOURCE_FILE' && grep -q 'real_pairs' '$SOURCE_FILE'"
 check "预演列出应用本体/WorkBuddy数据/项目/Library缓存/LaunchAgent" "grep -q '应用程序包.*WorkBuddy.app' '$WORK/uninstall-dry.out' && grep -q '用户目录 (.workbuddy)' '$WORK/uninstall-dry.out' && grep -q 'Workbuddy开启无限N 后台自动更新 LaunchAgent' '$WORK/uninstall-dry.out' && grep -q 'WorkBuddyPatcher' '$WORK/uninstall-dry.out' && grep -q '应用缓存' '$WORK/uninstall-dry.out'"
+check "预演列出真实登录态残留：CodeBuddyExtension / ~/.codebuddy / Logs/CodeBuddy / CrashReporter / /tmp 套接字" "grep -q '共享数据 (CodeBuddyExtension)' '$WORK/uninstall-dry.out' && grep -q '用户目录 (.codebuddy，WorkBuddy 内置 CodeBuddy CLI' '$WORK/uninstall-dry.out' && grep -q 'Logs/CodeBuddy' '$WORK/uninstall-dry.out' && grep -q 'WorkBuddy Computer Use_00000000' '$WORK/uninstall-dry.out' && grep -q '临时残留 (WorkBuddy.sock)' '$WORK/uninstall-dry.out'"
+check "预演未改动 CodeBuddyExtension 凭证、~/.codebuddy 与套接字" "grep -q 'ACCOUNT_CREDENTIAL_SHOULD_GO' '$HOME/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop-ai.info' && [ -s '$HOME/.codebuddy/local_storage/entry_abc.info' ] && [ -S '$ROOT/tmp/WorkBuddy.sock' ]"
 check "预演列出外部目录但声明不删" "grep -q '安全提示' '$WORK/uninstall-dry.out' && grep -q '$ROOT/external-mycode' '$WORK/uninstall-dry.out'"
 check "预演不关闭客户端、不删任何内容" "[ '$CLOSE_CALLS' -eq '$CLOSE_BEFORE' ] && [ -s '$ROOT/Applications/WorkBuddy.app/Contents/Info.plist' ] && [ -s '$W/settings.json' ] && [ -s '$HOME/.local/share/fuwuqi/ddy-infinite-n/cache.bin' ]"
 check "预演列出已安装 CLI 全局包/命令入口/Tencent SDK/Homebrew Cask/系统目录/编辑器扩展" "grep -q '全局 Node 包 (workbuddy-cli)' '$WORK/uninstall-dry.out' && grep -q '全局 Node 包 (@workbuddy/cli)' '$WORK/uninstall-dry.out' && grep -q '命令行入口 (workbuddy)' '$WORK/uninstall-dry.out' && grep -q 'workbuddy-cloud-sdk' '$WORK/uninstall-dry.out' && grep -q 'Caskroom/workbuddy' '$WORK/uninstall-dry.out' && grep -q 'opt/WorkBuddy' '$WORK/uninstall-dry.out' && grep -q '已安装扩展 (tencent.workbuddy-ai-1.2.3)' '$WORK/uninstall-dry.out'"
@@ -514,6 +545,9 @@ check "彻底卸载 --yes 默认退出浏览器并清除相关 LocalStorage" "[ 
 check "复检输出明确包含 已安装 CLI、Shell 与浏览器登录账号" "grep -q '复检通过：未发现 WorkBuddy 应用、已安装 CLI' '$WORK/uninstall.out' && grep -q 'Shell 环境变量或浏览器网页登录账号残留' '$WORK/uninstall.out'"
 check "应用本体、~/Applications 副本、废纸篓副本全部删除" "[ ! -e '$ROOT/Applications/WorkBuddy.app' ] && [ ! -e '$HOME/Applications/WorkBuddy AI.app' ] && [ ! -e '$HOME/.Trash/WorkBuddy.app' ]"
 check "~/.workbuddy*（含 API/auth/项目/设置）全部删除" "[ ! -e '$W' ] && [ ! -e '$HOME/.workbuddy-key-fallback' ] && [ ! -e '$HOME/.workbuddy-key-fallback-dir' ]"
+check "重装自动登录的根因已清除：CodeBuddyExtension 账号/令牌、~/.codebuddy 内置 CLI 数据、Logs/CodeBuddy 全部删除" "[ ! -e '$HOME/Library/Application Support/CodeBuddyExtension' ] && [ ! -e '$HOME/.codebuddy' ] && [ ! -e '$HOME/Library/Logs/CodeBuddy' ]"
+check "CrashReporter 中 WorkBuddy 崩溃报告删除，其它应用崩溃报告保留" "[ ! -e '$HOME/Library/Application Support/CrashReporter/WorkBuddy Computer Use_00000000-0000-0000-0000-000000000000.plist' ] && grep -q 'OTHER_CRASH_PLIST_KEEP' '$HOME/Library/Application Support/CrashReporter/UnrelatedApp_00000000.plist'"
+check "退出残留的 /tmp Unix 套接字被 unlink 删除" "[ ! -e '$ROOT/tmp/WorkBuddy.sock' ] && [ ! -S '$ROOT/tmp/WorkBuddy.sock' ]"
 check "~/WorkBuddy 项目目录全部删除" "[ ! -e '$HOME/WorkBuddy' ]"
 for rel in "Application Support/com.tencent.workbuddy.mac" "Application Support/WorkBuddyPatcher" "Application Support/WorkBuddy" "Caches/com.tencent.workbuddy.mac" "HTTPStorages/com.tencent.workbuddy.mac" "WebKit/com.tencent.workbuddy.mac" "Containers/com.tencent.workbuddy.mac.WechatShare" "Application Scripts/com.tencent.workbuddy.mac.WechatShare" "Preferences/com.tencent.workbuddy.mac.plist" "Logs/WorkBuddy" "Saved Application State/com.tencent.workbuddy.mac.savedState" "LaunchAgents/com.fuwuqi.ddy-infinite-n.plist" "Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.tencent.workbuddy.mac.sfl4"; do
     if [ ! -e "$HOME/Library/$rel" ]; then PASS=$((PASS + 1)); else bad "Library 残留: $rel"; fi
@@ -870,6 +904,7 @@ echo "== 静态新增防护 =="
 check "macOS TCC 重置以目标用户身份执行" "grep -q '_as_user(\[\"tccutil\", \"reset\", \"All\", dom\], target_user)' '$SOURCE_FILE'"
 check "历史清理已纳入 file-history/changes/blob_storage/Crashpad" "grep -q '(\"file-history\",' '$SOURCE_FILE' && grep -q '(\"changes-detail\",' '$SOURCE_FILE' && grep -q '(\"changes-index\",' '$SOURCE_FILE' && grep -q '(\"app/session/blob_storage\",' '$SOURCE_FILE' && grep -q '(\"app/Crashpad\",' '$SOURCE_FILE'"
 check "卸载引擎包含已安装软件/Shell 环境变量/浏览器精准清理与 secure_delete" "grep -q 'def clean_chromium_profile' '$SOURCE_FILE' && grep -q 'def clean_firefox_logins' '$SOURCE_FILE' && grep -q 'def clean_safari' '$SOURCE_FILE' && grep -q 'def clean_shell_env_hits' '$SOURCE_FILE' && grep -q 'def _add_installed_software' '$SOURCE_FILE' && grep -q 'PRAGMA secure_delete=ON' '$SOURCE_FILE'"
+check "卸载引擎显式覆盖 CodeBuddyExtension / .codebuddy / CrashReporter / /private/tmp，并支持删除套接字" "grep -q 'Application Support/CodeBuddyExtension' '$SOURCE_FILE' && grep -q 'low == \".codebuddy\"' '$SOURCE_FILE' && grep -q 'Application Support/CrashReporter' '$SOURCE_FILE' && grep -q 'Path(\"/private/tmp\")' '$SOURCE_FILE' && grep -q 'stat.S_ISDIR(st.st_mode)' '$SOURCE_FILE'"
 check "关闭浏览器前有沙箱保护，避免测试误杀真实浏览器" "grep -q 'wbx_close_browsers()' '$SOURCE_FILE' && grep -q 'BOX_WORKBUDDY_TEST_ROOT:-' '$SOURCE_FILE'"
 
 echo "== 帮助与参数 =="
