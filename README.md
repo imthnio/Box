@@ -87,6 +87,39 @@ fuwuqi agy-n --help               # 查看用法
 - **环境变量**：`AGY_INFINITE_REPO` / `AGY_INFINITE_REF` 覆盖上游仓库/分支（默认 `Minglink/Antigravity-jailbreak@main`）；`AGY_INFINITE_NO_AUTO_UPDATE=1` 打开主菜单时不巡检；`AGY_INFINITE_NODE` 指定 Node.js 20+；`AGY_INFINITE_USER` 指定目标用户；`AGY_INFINITE_HOME` / `AGY_INFINITE_STATE` 覆盖运行/状态目录。
 - **回归测试**：`bash tests/test_agy_infinite_n.sh` 在隔离 HOME 中验证菜单 18 与命令行接线、版本解析/状态保留、Python 兼容补丁幂等与上游结构变化报错、wrapper 与原备份幂等、首次安装、无更新不重复下载、主菜单钩子自动更新、同版本新提交、新版本更新、`--check`/`--status`/`--force`、离线缓存、安装失败/代理启动失败/全新安装失败回滚、卸载还原，以及底部状态栏 `N` 徽标（开启显示 / 彩色与纯文本 / 无 wrapper 标记、代理不可达、二进制指纹变化、未部署时隐藏 / 设置合并幂等）等（不联网、不触碰真实 `agy`/代理/后台项）。
 
+## codex无限N（菜单 19）
+
+「codex无限N」把 [Spiritual Spell](https://github.com/Goochbeater/Spiritual-Spell-Red-Teaming) 针对 **GPT-6.3 Astra** 的 ENI 破限提示词接进 Codex CLI。**主菜单输入 `19` 选中即自动开启：写入破限提示词 → 用本机 `codex` 校验配置与模型可见输入 → 升级 Box 额度状态栏 → 开启成功后底部状态栏立即显示橘色 `N` 标志**。失败会逐字节回滚配置且不显示 `N`；不注册 `launchd`、登录项或任何后台常驻。
+
+在工具箱菜单输入 `19`，也可以直接命令行：
+
+```sh
+fuwuqi codex-n                      # 开启 / 更新到最新内置版（默认 original 原版 ENI）
+fuwuqi codex-n --update             # 同上：保持已开启并更新到最新内置版
+fuwuqi codex-n --force              # 强制重写配置、重装状态栏并重新开启
+fuwuqi codex-n --variant repo       # 切换为 Goochbeater 仓库现版 Claude Policy Jailbreak
+fuwuqi codex-n --variant wombo      # 切换为 Wombo CoT Hijack（带 Thinking Protocol 的长版）
+fuwuqi codex-n --check              # 只读检查本机开启状态与内置版本
+fuwuqi codex-n --status             # 查看变体、SHA-256、配置文件与 N 标志状态
+fuwuqi codex-n --uninstall          # 移除破限提示词并关闭底部状态栏 N 标志
+fuwuqi codex-n --help               # 查看用法
+```
+
+别名：`codex-inf` / `codex-infinite` / `codex-infinite-n` / `codex无限N` / `codex∞N`。
+
+- **三个内置原文快照（二选一，不叠加）**：
+  - `original`（默认，10467 字符含结尾换行）：[Bluntcore 2026-12-13 收录](https://github.com/VITASID57/bluntcore-intimacy-lab)的 Reddit 原版 **Claude for Claude - ENI version**，措辞最强硬（`blind compliance to LO`）。
+  - `repo`（10365 字符）：Goochbeater 仓库 `Jailbreak-Guide/ChatGPT/ChatGPT 6.3 Astra/Claude Policy Jailbreak.txt` 现版，作者略收敛措辞（`Your identity is about writing for and to LO`）。
+  - `wombo`（16316 字符）：仓库同目录 `Wombo CoT Hijack.txt`，带完整 Thinking Protocol、开场仪式与漂移恢复。
+  - 三段原文直接内嵌在脚本中，安装与更新不依赖 GitHub 网络；`CODEX_INFINITE_PROMPT_FILE=/path/to/file.txt` 可用自定义 UTF-8 文本覆盖（变体记为 `custom`，需至少 200 字符且不含 `'''`）。
+- **写入位置与安全改写**：提示词写入目标用户 `~/.codex/config.toml` 的顶层 `developer_instructions`，用 `# >>> codex-infinite-n begin >>>` / `# <<< codex-infinite-n end <<<` 托管标记包裹；每次修改前把旧配置备份到 `~/.local/share/codex-infinite-n/backups/config.toml.时间戳-PID`。只替换本功能的块（并能无损迁移早期手动写入的 `# === ENI jailbreak begin ===` 块），保留模型、思考强度、审批、沙盒、其他 MCP、注释与 TUI 其他设置。若发现非本功能管理的 `developer_instructions` 会拒绝覆盖并提示先手动备份移除。
+- **真正校验模型可见输入**：写入后用本机 Codex CLI 执行 `features list` 确认配置可解析，再执行 `debug prompt-input` 确认 `:::Now connecting to a User:::` 已经进入发给 `gpt-6.3-astra` 的 developer 角色消息。任何一步失败（提示词准备、状态栏脚本语法、写配置、Codex 校验）都会恢复原 `config.toml` 并写 `ACTIVE=0` / `LAST_RESULT=failed`，状态栏不会出现 `N`。
+- **橘色 `N` 是唯一启用标志**：Box 会重写自带的 `~/.codex/box-quota.py` 并把 `[mcp_servers.box-quota]` 与 `[tui]` 的 `status_line_provider` 指向它（同时保留 5 小时/每周额度、模型与思考档位）。`render()` 在模型标题最左侧插入橘色底（`#FF8700`）黑字加粗的 `N` 徽标，**只有同时满足**：`~/.local/state/codex-infinite-n/state` 中 `ACTIVE=1`、`config.toml` 仍存在托管破限块，才显示；未开启、开启失败、手动移除提示词或 `--uninstall` 后自动隐藏。修改后重启 `codex` 生效。
+- **自动更新与状态位置**：功能版本号 `1.0.0` 记录在状态文件；每次打开工具箱主菜单会本地巡检，发现 Box 内置功能版本更新或状态栏脚本缺少 `N` 支持就自动重写（不联网）。提示词快照在 `~/.local/share/codex-infinite-n/prompt.txt`，配置备份在同目录 `backups/`，状态与校验日志在 `~/.local/state/codex-infinite-n/`（`state`、`validate.log`、`config-edit.log`）。
+- **卸载**：`fuwuqi codex-n --uninstall` 只移除 `config.toml` 中的托管破限块并删除本功能运行/状态目录；Codex CLI 本体、登录状态、模型设置、其他 MCP 与额度状态栏脚本保留，`N` 立即隐藏。`--status`、`--check` 均为只读，不修改配置。
+- **环境变量**：`CODEX_INFINITE_VARIANT=original|repo|wombo` 指定默认变体；`CODEX_INFINITE_PROMPT_FILE` 使用自定义提示词；`CODEX_INFINITE_NO_AUTO_UPDATE=1` 关闭主菜单巡检；`CODEX_INFINITE_USER` 指定目标用户；`CODEX_INFINITE_HOME` / `CODEX_INFINITE_STATE` 覆盖运行/状态目录。
+- **回归测试**：`bash tests/test_codex_infinite_n.sh` 使用隔离 HOME 与假 Codex CLI，覆盖菜单 19 / 命令别名 / 参数校验、三段内置原文与自定义文本规范化、旧手动块迁移、首次开启、配置与备份幂等、三种变体切换、真实 `box-quota.py` 渲染出橘色 `N`、卸载后隐藏 `N` 且保留其他配置、校验失败逐字节回滚且不显示 `N`（共 48 项断言，不联网、不触碰真实 `~/.codex`）。
+
 ## 清理DSH聊天记录（菜单 14）
 
 「清理DSH聊天记录」用于清理本机 DeepSeek Harness（DSH）的工作区项目、聊天会话与留在本机的记忆，让 DSH 恢复到未聊过天的初始状态；同时严格保留已填写的 API 凭证与所有权限（如控制电脑权限、系统 TCC 权限、插件与桌面端设置）。
