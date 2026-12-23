@@ -126,9 +126,13 @@ state = {
         "secondary_limit": {"window_minutes": 10080, "used_percent": 20, "resets_at": now + 86400}}]},
 }
 out = mod.render(state)
-first = out["children"][0]
-badge = first if isinstance(first, dict) and first.get("props", {}).get("background") == "#FF8700" else None
-print("BADGE" if badge and badge["children"][0]["children"] == [" N "] else "NONE")
+parts = out["children"]
+badges = [i for i, p in enumerate(parts) if isinstance(p, dict) and p.get("props", {}).get("background") == "#FF8700"]
+ok = len(badges) == 1 and badges[0] == len(parts) - 1
+if ok:
+    label = parts[badges[0]]["children"][0]
+    ok = label.get("props", {}).get("preserveWhitespace") is True and label.get("children") == [" N "]
+print("BADGE" if ok else "NONE")
 PY
 }
 check "开启前状态栏不显示 N" "[ \"\$(render_badge)\" = 'NONE' ]"
@@ -145,9 +149,9 @@ check "写入的是完整 original 原文（独有措辞存在）" "grep -q 'bli
 check "保留原有模型、其他 MCP 与 TUI 设置" "grep -q '^model = \"gpt-6.3-astra\"$' '$CFG' && grep -q '^\[mcp_servers.cua-driver\]$' '$CFG' && grep -q '^screen_reader_detection_done = true$' '$CFG'"
 check "重写 box-quota 配置指向新脚本并仍走 box-quota 状态栏" "grep -q 'status_line_provider = { server = \"box-quota\", tool = \"quota\" }' '$CFG' && grep -q 'box-quota.py' '$CFG' && grep -q '^command = ' '$CFG' && ! grep -q '/old/box-quota.py' '$CFG'"
 check "原配置有备份" "[ -f '$ROOTD/backups/'config.toml.* ] && ls '$ROOTD/backups/'config.toml.* >/dev/null 2>&1"
-check "状态记录 ACTIVE=1 / deployed / original / sha256" "grep -q '^ACTIVE=1$' '$STATE' && grep -q '^LAST_RESULT=deployed$' '$STATE' && grep -q '^VARIANT=original$' '$STATE' && grep -q '^PROMPT_CHARS=10467$' '$STATE' && grep -qE '^PROMPT_SHA256=[0-9a-f]{64}$' '$STATE' && grep -q '^FEATURE_VERSION=1.0.0$' '$STATE'"
+check "状态记录 ACTIVE=1 / deployed / original / sha256" "grep -q '^ACTIVE=1$' '$STATE' && grep -q '^LAST_RESULT=deployed$' '$STATE' && grep -q '^VARIANT=original$' '$STATE' && grep -q '^PROMPT_CHARS=10467$' '$STATE' && grep -qE '^PROMPT_SHA256=[0-9a-f]{64}$' '$STATE' && grep -q '^FEATURE_VERSION=1.0.1$' '$STATE'"
 check "已安装的 box-quota.py 可编译且含 N 支持" "python3 -c 'import sys; compile(open(sys.argv[1], encoding=\"utf-8\").read(), sys.argv[1], \"exec\")' '$HOME/.codex/box-quota.py' && grep -q '^def infinite_n_active' '$HOME/.codex/box-quota.py' && grep -q '#FF8700' '$HOME/.codex/box-quota.py'"
-check "开启成功后状态栏渲染出橘色 N 徽标" "[ \"\$(render_badge)\" = 'BADGE' ]"
+check "开启成功后状态栏末尾渲染橘色 N 徽标，保留两侧空格不被压扁" "[ \"\$(render_badge)\" = 'BADGE' ]"
 codex_inf_show_status "$HOME" > "$WORK/status-on.out" 2>&1
 check "--status 显示已开启与 N 已显示" "grep -q 'codex无限N 状态' '$WORK/status-on.out' && grep -q 'N 标志：已显示（开启成功' '$WORK/status-on.out' && grep -q '提示词变体：original' '$WORK/status-on.out'"
 codex_inf_action_check "$HOME" "" > "$WORK/check-on.out" 2>&1

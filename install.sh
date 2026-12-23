@@ -10777,18 +10777,17 @@ def infinite_n_active():
 
 
 def n_badge():
-    """底部状态栏的橘色 N 徽标（开启成功后显示）。"""
+    """底部状态栏末尾的橘色 N 徽标（开启成功后显示）。"""
+    # preserveWhitespace 必须开启：否则 " N " 两侧的空格会被裁掉，徽标只剩 1 个字符宽，看起来被压扁。
     return {"type": "row", "props": {"gap": 0, "background": "#FF8700"},
-            "children": [text(" N ", "#1C1C1E")]}
+            "children": [{"type": "text", "props": {"color": "#1C1C1E", "weight": "bold", "preserveWhitespace": True},
+                          "children": [" N "]}]}
 
 
 def render(state):
     model = state.get("thread", {}).get("model", {})
     title = model.get("display_name") or model.get("id") or "Codex"
-    parts = []
-    if infinite_n_active():
-        parts.append(n_badge())
-    parts.append(text((title + " " + (model.get("reasoning_level") or "")).strip(), "cyan"))
+    parts = [text((title + " " + (model.get("reasoning_level") or "")).strip(), "cyan")]
     snapshots = state.get("account", {}).get("rate_limits", [])
     live = next((s for s in snapshots if s.get("limit_id") == "codex"), {})
     # 窗口缺失或过期时重新查询整组数据，避免混用两次账号响应。
@@ -10814,6 +10813,8 @@ def render(state):
                       "children": [text(f" {label}剩 {left}% ", "#202934")]})
         if reset:
             parts.append(text("重置 " + countdown(reset - now), "#F1C66C"))
+    if infinite_n_active():
+        parts.append(n_badge())
     return {"type": "row", "props": {"gap": 1, "wrap": "wrap", "rowGap": 0}, "children": parts}
 
 
@@ -20062,7 +20063,7 @@ manage_agy_infinite_n() {
 # Box 将选定原文写入 ~/.codex/config.toml 顶层 developer_instructions，并升级 Box 自带的 box-quota 状态栏脚本：
 # 只有开启成功（配置校验通过且 ACTIVE=1）时底部状态栏才显示橘色 N；失败、卸载后自动隐藏。不注册任何后台项。
 CODEX_INFINITE_DISPLAY="codex无限N"
-CODEX_INFINITE_VERSION="1.0.0"
+CODEX_INFINITE_VERSION="1.0.1"
 CODEX_INFINITE_DEFAULT_VARIANT="original"
 CODEX_INFINITE_CONFIG_BEGIN="# >>> codex-infinite-n begin >>>"
 CODEX_INFINITE_CONFIG_END="# <<< codex-infinite-n end <<<"
