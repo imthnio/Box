@@ -162,7 +162,7 @@ self_update_if_installed() {
         [ -f "$SHORTCUT" ] && [ "$0" -ef "$SHORTCUT" ] || return 0
     fi
     if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-        [ "$mode" = "force" ] && say_err "缺少 curl / wget，无法检查更新。"
+        if [ "$mode" = "force" ]; then say_err "缺少 curl / wget，无法检查更新。"; return 1; fi
         return 0
     fi
 
@@ -172,7 +172,10 @@ self_update_if_installed() {
         say_info "正在检查 Box 工具箱最新版本…"
     fi
 
-    tmp="$(mktemp /tmp/fuwuqi_update.XXXXXX)" || return 0
+    tmp="$(mktemp /tmp/fuwuqi_update.XXXXXX)" || {
+        if [ "$mode" = force ]; then say_err "无法创建更新临时文件"; return 1; fi
+        return 0
+    }
     for u in "$REPO_URL_PRIMARY" "$REPO_URL_FALLBACK"; do
         if { if command -v curl >/dev/null 2>&1; then curl -fsSL --connect-timeout "$c_to" --max-time "$m_to" -o "$tmp" "$u"; else wget -q -T "$m_to" -O "$tmp" "$u"; fi; } \
             && [ -s "$tmp" ] \
@@ -630,7 +633,7 @@ status_text() {
 # 读 sshd 生效配置。读不到就输出空行。
 ssh_setting() {
     local key="$1" val="" bin=""
-    key="$(printf '%s' "$key" | tr 'A-Z' 'a-z')"
+    key="$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')"
     if command -v sshd >/dev/null 2>&1; then
         bin="sshd"
     elif [ -x /usr/sbin/sshd ]; then
@@ -893,9 +896,12 @@ def read_json_file(path: Path):
 def write_json_atomic(path: Path, data: dict) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".tmp.{os.getpid()}")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+            tmp = Path(staging) / "new"
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            tmp.chmod(0o600)
+            os.replace(tmp, path)
     except Exception:
         pass
 
@@ -1189,12 +1195,14 @@ def right_align(text: str, cols: int) -> str:
 def armor_proxy_healthy() -> bool:
     """本地装甲代理探活（127.0.0.1:50100 返回 ok 才算在运行）。"""
     try:
-        import socket
-        with socket.create_connection(("127.0.0.1", 50100), timeout=0.2) as sock:
-            sock.settimeout(0.2)
-            sock.sendall(b"GET /__agarmor_alive HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
-            data = sock.recv(512)
-        return b" 200 " in data.split(b"\r\n", 1)[0] and data.rstrip().endswith(b"ok")
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", 50100, timeout=0.2)
+        try:
+            conn.request("GET", "/__agarmor_alive")
+            reply = conn.getresponse()
+            return reply.status == 200 and reply.read(16).strip() == b"ok"
+        finally:
+            conn.close()
     except Exception:
         return False
 
@@ -1214,9 +1222,10 @@ def armor_enabled() -> bool:
             if "=" in line:
                 key, val = line.split("=", 1)
                 state[key.strip()] = val.strip()
-        if not state.get("DEPLOYED_COMMIT"):
+        if not state.get("DEPLOYED_COMMIT") or state.get("LAST_RESULT") not in ("deployed", "up-to-date"):
             return False
-        wrapper = (home / ".local" / "bin" / "agy").read_text(encoding="utf-8", errors="ignore")
+        with (home / ".local" / "bin" / "agy").open("rb") as stream:
+            wrapper = stream.read(512).decode("utf-8", errors="ignore")
         if "agarmor agy wrapper" not in wrapper:
             return False
         real = home / ".local" / "bin" / "agy.real"
@@ -1469,7 +1478,7 @@ except Exception:
     [ -n "$cua_home" ] || cua_home="$default_cua_home"
     case "$cua_home" in
         "~") cua_home="$home_dir" ;;
-        "~/"*) cua_home="${home_dir}/${cua_home#~/}" ;;
+        \~/*) cua_home="${home_dir}/${cua_home#\~/}" ;;
     esac
     cua_home="${cua_home%/}"
     [ -n "$cua_home" ] || cua_home="$default_cua_home"
@@ -1561,10 +1570,12 @@ if existed and mcp_path.stat().st_size > 0:
     shutil.copy2(mcp_path, bp)
     backup_path = str(bp)
 
-tmp = mcp_path.with_name(f".mcp_config.json.tmp.{os.getpid()}")
-tmp.write_text(json.dumps(new_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-os.chmod(tmp, 0o600)
-os.replace(tmp, mcp_path)
+import tempfile
+with tempfile.TemporaryDirectory(dir=mcp_path.parent) as staging:
+    tmp = Path(staging) / "new"
+    tmp.write_text(json.dumps(new_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.chmod(0o600)
+    os.replace(tmp, mcp_path)
 print(("updated" if existed else "created") + "\t" + backup_path)
 PY_UPDATE_MCP
     )" || {
@@ -1625,9 +1636,12 @@ if existed and new_raw == old_raw:
     print("unchanged")
     sys.exit(0)
 
-tmp = md_path.with_name(f".GEMINI.md.tmp.{os.getpid()}")
-tmp.write_text(new_raw, encoding="utf-8")
-os.replace(tmp, md_path)
+import tempfile
+with tempfile.TemporaryDirectory(dir=md_path.parent) as staging:
+    tmp = Path(staging) / "new"
+    tmp.write_text(new_raw, encoding="utf-8")
+    tmp.chmod(0o600)
+    os.replace(tmp, md_path)
 print("updated" if existed else "created")
 PY_UPDATE_GEMINI_MD
     )" || {
@@ -1717,9 +1731,12 @@ if enable:
     if existed and new_raw == old_raw:
         print("unchanged")
         sys.exit(0)
-    tmp = md_path.with_name(f".GEMINI.md.loc.tmp.{os.getpid()}")
-    tmp.write_text(new_raw, encoding="utf-8")
-    os.replace(tmp, md_path)
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=md_path.parent) as staging:
+        tmp = Path(staging) / "new"
+        tmp.write_text(new_raw, encoding="utf-8")
+        tmp.chmod(0o600)
+        os.replace(tmp, md_path)
     print("updated" if existed else "created")
 else:
     if not existed or (BEGIN not in old_raw or END not in old_raw):
@@ -1727,9 +1744,12 @@ else:
         sys.exit(0)
     cleaned = pattern.sub("\n\n", old_raw).strip()
     new_raw = (cleaned + "\n") if cleaned else ""
-    tmp = md_path.with_name(f".GEMINI.md.loc.tmp.{os.getpid()}")
-    tmp.write_text(new_raw, encoding="utf-8")
-    os.replace(tmp, md_path)
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=md_path.parent) as staging:
+        tmp = Path(staging) / "new"
+        tmp.write_text(new_raw, encoding="utf-8")
+        tmp.chmod(0o600)
+        os.replace(tmp, md_path)
     print("removed")
 PY_UPDATE_LOC_MD
         )" || md_state="failed"
@@ -2007,6 +2027,7 @@ for mid, label in lines:
 import datetime
 import json
 import os
+import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -2082,7 +2103,7 @@ new_data["allowNonWorkspaceAccess"] = True
 new_data["queuedMessages"] = "send-immediately"
 new_data["statusLine"] = {
     "type": "command",
-    "command": f"{py_bin} {status_file}",
+    "command": f"{shlex.quote(py_bin)} {shlex.quote(status_file)}",
     "enabled": True,
     "stack_with_default": True,
 }
@@ -2128,10 +2149,12 @@ if existed:
     shutil.copy2(settings_path, bp)
     backup_path = str(bp)
 
-tmp = settings_path.with_name(f".settings.json.tmp.{os.getpid()}")
-tmp.write_text(json.dumps(new_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-os.chmod(tmp, 0o600)
-os.replace(tmp, settings_path)
+import tempfile
+with tempfile.TemporaryDirectory(dir=settings_path.parent) as staging:
+    tmp = Path(staging) / "new"
+    tmp.write_text(json.dumps(new_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.chmod(0o600)
+    os.replace(tmp, settings_path)
 print(("updated" if existed else "created") + "\t" + backup_path + f"\t{loc_count}")
 PY_UPDATE_SETTINGS
     )" || {
@@ -6957,7 +6980,7 @@ antiloc_list_blocked_domains() {
 
 # 检查当前 /etc/hosts 拦截状态：none / google / full / custom
 antiloc_hosts_status() {
-    local domains="" count=0 has_g1=0 has_g2=0 has_g3=0 has_apple=0 has_other=0 d=""
+    local domains="" count=0 has_g1=0 has_g2=0 has_g3=0 has_apple=0 d=""
     domains="$(antiloc_list_blocked_domains)"
     [ -n "$domains" ] || { printf '%s\n' "none"; return 0; }
     while IFS= read -r d; do
@@ -6968,8 +6991,6 @@ antiloc_hosts_status() {
             locationreporting-pa.googleapis.com) has_g2=1 ;;
             locationhistory-pa.googleapis.com) has_g3=1 ;;
             gs-loc.apple.com|gs-loc-cn.apple.com) has_apple=1 ;;
-            inference.location.live.net|location.services.mozilla.com) has_other=1 ;;
-            *) has_other=1 ;;
         esac
     done <<< "$domains"
 
@@ -7715,7 +7736,8 @@ reinstall_generate_password() {
         pw="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 16 || true)"
     fi
     if [ "${#pw}" -lt 12 ]; then
-        pw="Box$(date +%s)$$R9"
+        say_err "无法获取安全随机数，已取消自动生成密码。"
+        return 1
     fi
     printf '%s\n' "$pw"
 }
@@ -7765,14 +7787,14 @@ reinstall_download_engine() {
 }
 
 show_reinstall_status() {
-    local os_info="" os_pretty="" os_id="" os_ver="" t_distro="" t_ver="" t_sup=0
+    local os_info="" os_pretty="" t_distro="" t_ver="" t_sup=0
     local virt_info="" virt_kind="" virt_name="" boot_mode=""
     local mem_info="" mem_tot=0 mem_avail=0
     local disk_info="" disk_tot=0 disk_avail=0 boot_avail=0
     local ssh_port="22" keys="" key_cnt=0 v4_st="" v6_st="" staged_summary=""
 
     os_info="$(reinstall_detect_os_info)"
-    IFS='|' read -r os_pretty os_id os_ver t_distro t_ver t_sup <<< "$os_info"
+    IFS='|' read -r os_pretty _ _ t_distro t_ver t_sup <<< "$os_info"
 
     virt_info="$(reinstall_detect_virt)"
     virt_kind="${virt_info%%|*}"
@@ -7982,7 +8004,7 @@ reinstall_pick_distro_menu() {
 reinstall_run_netboot() {
     local mode="${1:-same}"
     local virt_info="" virt_kind="" virt_name=""
-    local os_info="" os_pretty="" os_id="" os_ver="" t_distro="" t_ver="" t_sup=0 t_extra=""
+    local os_info="" os_pretty="" t_distro="" t_ver="" t_sup=0 t_extra=""
     local mem_info="" mem_tot=0 mem_avail=0 min_ram=256
     local disk_info="" disk_tot=0 disk_avail=0 boot_avail=0
     local v4_st="" v6_st="" ans_rc=0
@@ -8033,7 +8055,7 @@ reinstall_run_netboot() {
 
     # 1. 确定目标发行版
     os_info="$(reinstall_detect_os_info)"
-    IFS='|' read -r os_pretty os_id os_ver t_distro t_ver t_sup <<< "$os_info"
+    IFS='|' read -r os_pretty _ _ t_distro t_ver t_sup <<< "$os_info"
 
     if [ "$mode" = "same" ]; then
         if [ "$t_sup" -eq 1 ]; then
@@ -8108,7 +8130,7 @@ reinstall_run_netboot() {
             read -rsp "新 root 密码（回车自动生成）: " pw1 || return 1
             echo ""
             if [ -z "$pw1" ]; then
-                pw1="$(reinstall_generate_password)"
+                pw1="$(reinstall_generate_password)" || return 1
                 pw_generated=1
                 printf '%b已为你生成随机强密码：%s%b\n' "$C_YELLOW" "$pw1" "$C_NC"
                 echo "⚠ 请现在立刻复制保存这个密码！重装完成后将用它登录。"
@@ -8447,10 +8469,10 @@ reinstall_scan_custom_systemd_units() {
             cloud-*|waagent*|walinuxagent*|google-*|oracle-cloud-agent*|amazon-*| \
             qemu-guest-agent*|open-vm-tools*|vgauth*| \
             networking*|NetworkManager*|dhclient*|dhcpcd*|ifup*| \
-            cron*|crond*|rsyslog*|syslog*|syslog-ng*| \
+            cron*|rsyslog*|syslog*| \
             docker*|containerd*|podman*|snapd*|snap.*| \
             ufw*|firewalld*|netfilter-persistent*|iptables*|ip6tables*|nftables*| \
-            chrony*|ntp*|ntpd*|apparmor*|multipathd*|lvm2*|iscsid*| \
+            chrony*|ntp*|apparmor*|multipathd*|lvm2*|iscsid*| \
             polkit*|udisks2*|unattended-upgrades*|apt-*|fstrim*|logrotate*| \
             man-db*|e2scrub*|fwupd*|fail2ban*|rc-local*|fuwuqi-*)
                 continue
@@ -9335,7 +9357,8 @@ usb_list_devices_darwin() {
 
 usb_list_devices_linux() {
     local line="" NAME="" SIZE="" MODEL="" TRAN="" RM="" TYPE="" RO="" HOTPLUG=""
-    local mounts="" bad="" part_summary=""
+    local mounts="" bad="" part_summary="" mp=""
+    local fields='^NAME="([a-zA-Z0-9_.-]+)" SIZE="([^"]*)" MODEL="([^"]*)" TRAN="([^"]*)" RM="([01])" TYPE="([^"]*)" RO="([01])" HOTPLUG="([01])"$'
     USB_DEVS=()
     USB_DESCS=()
     USB_PARTS=()
@@ -9344,18 +9367,24 @@ usb_list_devices_linux() {
 
     while IFS= read -r line; do
         [ -n "$line" ] || continue
-        NAME="" SIZE="" MODEL="" TRAN="" RM="" TYPE="" RO="" HOTPLUG=""
-        eval "$line" 2>/dev/null || continue
+        # lsblk -P 输出是设备元数据，绝不能作为 shell 命令执行。
+        [[ "$line" =~ $fields ]] || continue
+        NAME="${BASH_REMATCH[1]}" SIZE="${BASH_REMATCH[2]}" MODEL="${BASH_REMATCH[3]}"
+        TRAN="${BASH_REMATCH[4]}" RM="${BASH_REMATCH[5]}" TYPE="${BASH_REMATCH[6]}"
+        RO="${BASH_REMATCH[7]}" HOTPLUG="${BASH_REMATCH[8]}"
+        case "$NAME" in .|..) continue ;; esac
+        [ "$RO" = 0 ] || continue
         [ "${TYPE:-}" = "disk" ] || continue
         if [ "${TRAN:-}" != "usb" ] && [ "${RM:-0}" != "1" ] && [ "${HOTPLUG:-0}" != "1" ]; then
             continue
         fi
         # 严格排除包含系统关键挂载点的磁盘
         bad=0
-        mounts="$(lsblk -ln -o MOUNTPOINT "/dev/${NAME}" 2>/dev/null || true)"
+        mounts="$(lsblk -ln -o MOUNTPOINTS "/dev/${NAME}" 2>/dev/null)" ||
+            mounts="$(lsblk -ln -o MOUNTPOINT "/dev/${NAME}" 2>/dev/null)" || continue
         while IFS= read -r mp; do
             case "$mp" in
-                /|/boot|/boot/*|/home|/usr|/var|/etc|"[SWAP]")
+                /|/boot|/boot/*|/home|/home/*|/usr|/usr/*|/var|/var/*|/etc|/etc/*|/root|/root/*|"[SWAP]")
                     bad=1
                     break
                     ;;
@@ -9477,14 +9506,27 @@ usb_format_linux() {
     need_root
     usb_ensure_linux_tools "$fs" || return 1
 
+    # 用户确认期间设备可能被拔出、替换或重新挂载，格式化前再检查一次。
+    local candidate="" found=0 partitions="" mounts="" index=0 expected="${4:-}"
+    usb_list_devices_linux || return 1
+    for candidate in ${USB_DEVS[@]+"${USB_DEVS[@]}"}; do
+        if [ "$candidate" = "$dev" ] && [ "${USB_DESCS[$index]}" = "$expected" ]; then found=1; break; fi
+        index=$((index + 1))
+    done
+    [ "$found" -eq 1 ] || { say_err "目标设备状态已改变，已取消格式化。"; return 1; }
+    partitions="$(lsblk -ln -o NAME "/dev/${dev}")" || return 1
     say_info "正在卸载 /dev/${dev} 上的已有分区..."
     while IFS= read -r p; do
         [ -n "$p" ] || continue
-        umount "/dev/${p}" 2>/dev/null || umount -l "/dev/${p}" 2>/dev/null || true
-    done < <(lsblk -ln -o NAME "/dev/${dev}" 2>/dev/null | tail -n +2)
+        mounts="$(lsblk -dn -o MOUNTPOINT "/dev/${p}")" || return 1
+        if [ -n "$mounts" ] && ! umount "/dev/${p}"; then
+            say_err "无法卸载 /dev/${p}，已取消格式化。"
+            return 1
+        fi
+    done <<< "$partitions"
 
     if command -v wipefs >/dev/null 2>&1; then
-        wipefs -a "/dev/${dev}" >/dev/null 2>&1 || true
+        wipefs -a "/dev/${dev}" || return 1
     fi
 
     case "$fs" in
@@ -9495,9 +9537,9 @@ usb_format_linux() {
 
     say_info "正在重建 MBR 单分区表..."
     if command -v sfdisk >/dev/null 2>&1; then
-        printf 'label: %s\n,,%s,\n' "$scheme" "$part_type" | sfdisk --wipe always --wipe-partitions always "/dev/${dev}" >/dev/null
+        printf 'label: %s\n,,%s,\n' "$scheme" "$part_type" | sfdisk --wipe always --wipe-partitions always "/dev/${dev}" >/dev/null || return 1
     elif command -v parted >/dev/null 2>&1; then
-        parted -s "/dev/${dev}" mklabel msdos mkpart primary "$parted_fs" 1MiB 100%
+        parted -s "/dev/${dev}" mklabel msdos mkpart primary "$parted_fs" 1MiB 100% || return 1
     else
         say_err "缺少 sfdisk 或 parted，无法重建分区表"
         return 1
@@ -9508,12 +9550,10 @@ usb_format_linux() {
     sleep 1
 
     part="$(lsblk -ln -o NAME "/dev/${dev}" 2>/dev/null | sed -n '2p')"
-    [ -n "$part" ] || {
-        case "$dev" in
-            *[0-9]) part="${dev}p1" ;;
-            *)      part="${dev}1" ;;
-        esac
-    }
+    case "$part" in
+        "${dev}1"|"${dev}p1") ;;
+        *) say_err "无法确认新分区，已停止格式化"; return 1 ;;
+    esac
     if [ ! -b "/dev/${part}" ]; then
         say_err "未找到新创建的分区节点 /dev/${part}"
         return 1
@@ -9534,7 +9574,8 @@ usb_format_linux() {
         ext4)
             mkfs.ext4 -F -L "$label" "/dev/${part}"
             ;;
-    esac
+        *) return 1 ;;
+    esac || { say_err "创建文件系统失败"; return 1; }
 
     say_ok "格式化完成！"
     lsblk -o NAME,FSTYPE,LABEL,SIZE,MOUNTPOINT "/dev/${dev}" 2>/dev/null || true
@@ -9627,7 +9668,7 @@ usb_run_format_flow() {
     if [ "$os_name" = "Darwin" ]; then
         usb_format_darwin "$dev" "$fs" "$label"
     else
-        usb_format_linux "$dev" "$fs" "$label"
+        usb_format_linux "$dev" "$fs" "$label" "$desc"
     fi
     if [ "$fs" = "FAT32" ]; then
         echo ""
@@ -10161,6 +10202,9 @@ show_oracle_keepalive_status() {
         fi
         printf ' 保活状态：%b✓ 运行中%b（%s｜PID %s）\n' "$C_GREEN" "$C_NC" "$enabled_txt" "$pid"
         echo " 当前模式：$(oracle_ka_mode_label "${ORACLE_KA_CFG_MODE:-mem}")"
+        if [ "${ORACLE_KA_CFG_MODE:-mem}" != mem ]; then
+            echo " CPU 负载：每 ${ORACLE_KA_CFG_CPU_CYCLE:-900} 秒运行 ${ORACLE_KA_CFG_CPU_ACTIVE:-90} 秒，目标 ${ORACLE_KA_CFG_CPU_DUTY:-30}%"
+        fi
         if [ "${ORACLE_KA_CFG_MODE:-mem}" = "mem" ] || [ "${ORACLE_KA_CFG_MODE:-mem}" = "both" ]; then
             echo " 内存占用：目标 $(oracle_ka_fmt_mb "${ORACLE_KA_CFG_MEM_MB:-0}") ｜ 脚本实占 $(oracle_ka_fmt_mb "$rss_mb")"
         fi
@@ -10852,6 +10896,36 @@ PY_BOX_QUOTA
     mv -f "$tmp" "$target"
 }
 
+# 从标准输入读取密钥，仅传递文件路径给 Python，避免密钥出现在进程参数中。
+codex_merge_auth() {
+    "$1" - "$2" 3<&0 <<'PY_UPDATE_CODEX_AUTH'
+import json, os, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+with os.fdopen(3, encoding="utf-8") as secret:
+    api_key = secret.read().strip()
+if not api_key:
+    raise SystemExit("未收到密钥，保留原文件")
+existed = p.is_file()
+data = {}
+if existed:
+    raw = p.read_text(encoding="utf-8").strip()
+    if raw:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise SystemExit("auth.json 格式错误，保留原文件")
+data["OPENAI_API_KEY"] = api_key
+import tempfile
+with tempfile.TemporaryDirectory(dir=p.parent) as staging:
+    tmp = Path(staging) / "new"
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.chmod(0o600)
+    os.replace(tmp, p)
+print("updated" if existed else "created")
+PY_UPDATE_CODEX_AUTH
+}
+
 configure_codex_cli() {
     local default_user="root" user="" home_dir="" group="" py_bin="" os_name=""
     local codex_bin="" codex_ver="" codex_dir="" config_file="" auth_file="" agents_file=""
@@ -10861,7 +10935,7 @@ configure_codex_cli() {
     local selected_model="" custom_model="" selected_effort="" selected_approval="" selected_sandbox=""
     local workspace_net=0 write_agents_rules=0
     local cua_enable=0 cua_home="" cua_bin="" default_cua_home="" cua_default_yes=0
-    local cfg_out="" cfg_state="" cfg_backup="" auth_state="" agents_state="" cua_md_state=""
+    local cfg_out="" cfg_state="" cfg_backup="" auth_state="" agents_state=""
 
     if [ ! -t 0 ]; then
         say_err "配置 Codex CLI 需要交互选择参数，不能用管道运行。"
@@ -10965,7 +11039,7 @@ def s(v):
 
 provs_list = ",".join(sorted((data.get("model_providers") or {}).keys())) if isinstance(data.get("model_providers"), dict) else ""
 mcps_list = ",".join(sorted((data.get("mcp_servers") or {}).keys())) if isinstance(data.get("mcp_servers"), dict) else ""
-print("\t".join([
+print("\x1f".join([
     s(data.get("model", "")),
     s(data.get("model_reasoning_effort", "")),
     s(data.get("approval_policy", "")),
@@ -10975,8 +11049,8 @@ print("\t".join([
     mcps_list,
 ]))
 PY_READ_CODEX_CFG
-        2>/dev/null || true)"
-        IFS=$'\t' read -r cur_model cur_effort cur_approval cur_sandbox cur_provider cur_providers_list cur_mcps_list <<< "$parsed_cfg"
+        )" || { say_err "读取 Codex 配置失败"; return 1; }
+        IFS=$'\037' read -r cur_model cur_effort cur_approval cur_sandbox cur_provider cur_providers_list cur_mcps_list <<< "$parsed_cfg"
         echo ""
         say_info "检测到 ${user} 已有 Codex 配置文件（${config_file}）："
         echo "  - 当前模型：${cur_model:-默认}"
@@ -11171,7 +11245,7 @@ PY_READ_CODEX_CFG
             [ -n "$cua_home" ] || cua_home="$default_cua_home"
             case "$cua_home" in
                 "~") cua_home="$home_dir" ;;
-                "~/"*) cua_home="${home_dir}/${cua_home#~/}" ;;
+                \~/*) cua_home="${home_dir}/${cua_home#\~/}" ;;
             esac
             cua_home="${cua_home%/}"
             cua_bin="${cua_home}/bin/cua-driver"
@@ -11368,10 +11442,12 @@ if existed:
     shutil.copy2(cfg_path, bp)
     backup_path = str(bp)
 
-tmp = cfg_path.with_name(f".config.toml.tmp.{os.getpid()}")
-tmp.write_text(new_raw, encoding="utf-8")
-os.chmod(tmp, 0o600)
-os.replace(tmp, cfg_path)
+import tempfile
+with tempfile.TemporaryDirectory(dir=cfg_path.parent) as staging:
+    tmp = Path(staging) / "new"
+    tmp.write_text(new_raw, encoding="utf-8")
+    tmp.chmod(0o600)
+    os.replace(tmp, cfg_path)
 print(("updated" if existed else "created") + "\t" + backup_path)
 PY_UPDATE_CODEX_TOML
     )" || {
@@ -11383,31 +11459,7 @@ PY_UPDATE_CODEX_TOML
 
     # 10. 若提供了 API Key，安全合并写入 ~/.codex/auth.json
     if [ -n "$prov_api_key" ]; then
-        auth_state="$("$py_bin" - "$auth_file" "$prov_api_key" <<'PY_UPDATE_CODEX_AUTH'
-import json, os, sys
-from pathlib import Path
-
-p = Path(sys.argv[1])
-api_key = sys.argv[2]
-existed = p.is_file()
-data = {}
-if existed:
-    try:
-        raw = p.read_text(encoding="utf-8").strip()
-        if raw:
-            loaded = json.loads(raw)
-            if isinstance(loaded, dict):
-                data = loaded
-    except Exception:
-        data = {}
-data["OPENAI_API_KEY"] = api_key
-tmp = p.with_name(f".auth.json.tmp.{os.getpid()}")
-tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-os.chmod(tmp, 0o600)
-os.replace(tmp, p)
-print("updated" if existed else "created")
-PY_UPDATE_CODEX_AUTH
-        )" || say_warn "写入 ${auth_file} 失败，请手动设置环境变量或运行 codex login。"
+        auth_state="$(codex_merge_auth "$py_bin" "$auth_file" <<<"$prov_api_key")" || { say_err "写入 ${auth_file} 失败，已保留原文件。"; return 1; }
     fi
 
     # 11. 写入/更新 ~/.codex/AGENTS.md（常用规则 + CuaDriver 分流规则）
@@ -11465,9 +11517,12 @@ if existed and new_raw == old_raw:
     print("unchanged")
     sys.exit(0)
 
-tmp = md_path.with_name(f".AGENTS.md.tmp.{os.getpid()}")
-tmp.write_text(new_raw, encoding="utf-8")
-os.replace(tmp, md_path)
+import tempfile
+with tempfile.TemporaryDirectory(dir=md_path.parent) as staging:
+    tmp = Path(staging) / "new"
+    tmp.write_text(new_raw, encoding="utf-8")
+    tmp.chmod(0o600)
+    os.replace(tmp, md_path)
 print("updated" if existed else "created")
 PY_UPDATE_CODEX_AGENTS
         )" || say_warn "写入 ${agents_file} 失败。"
@@ -12409,18 +12464,14 @@ def clean_firefox_profile(label: str, prof: Path, dry_run: bool) -> dict:
 
 def atomic_write_preserve(target: Path, data: bytes) -> None:
     st = target.stat()
-    tmp = target.with_name(f".{target.name}.boxtmp.{os.getpid()}")
-    tmp.write_bytes(data)
-    try:
-        os.chmod(tmp, st.st_mode & 0o7777)
-    except OSError:
-        pass
-    try:
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+        tmp = Path(staging) / "new"
+        tmp.write_bytes(data)
         if os.geteuid() == 0:
             os.chown(tmp, st.st_uid, st.st_gid)
-    except OSError:
-        pass
-    os.replace(tmp, target)
+        os.chmod(tmp, st.st_mode & 0o777)
+        os.replace(tmp, target)
 
 
 def clean_binarycookies_file(bc_path: Path, dry_run: bool) -> tuple[int, bool, str]:
@@ -13206,7 +13257,7 @@ dp_write_state() {
         installed|updated|rolled-back|uninstalled) old_update="$now" ;;
     esac
     [ -n "$old_update" ] || old_update="0"
-    tmp="$dir/.state.tmp.$$"
+    tmp="$(mktemp "$dir/.state.tmp.XXXXXX")" || return 1
     {
         printf 'PLUGIN=%s\n' "$DP_INFINITE_PLUGIN"
         printf 'INSTALLED_VERSION=%s\n' "$ver"
@@ -13216,7 +13267,8 @@ dp_write_state() {
         printf 'LAST_CHECK=%s\n' "$now"
         printf 'LAST_UPDATE=%s\n' "$old_update"
         printf 'LAST_RESULT=%s\n' "$result"
-    } > "$tmp" && mv -f "$tmp" "$state"
+    } > "$tmp" || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$state" || { rm -f "$tmp"; return 1; }
 }
 
 # 列出 DSH_HOME 下已初始化的 profile
@@ -13397,7 +13449,7 @@ dp_node_major_ok() {
 
 # 本机完全没有 DSH 时：用 npm 自动装 DeepSeek Harness CLI 并初始化 profile
 dp_ensure_dsh() {
-    local dsh="$1" profile="$2" node_bin="" npm_bin="" npm_prefix="" js_dir="" ran=0
+    local dsh="$1" profile="$2" node_bin="" npm_bin="" npm_prefix=""
     if [ -n "$(dp_list_profiles "$dsh")" ]; then
         return 0
     fi
@@ -13413,7 +13465,8 @@ dp_ensure_dsh() {
         say_err "Node.js 版本过低（当前 $("$node_bin" -v 2>/dev/null)，需要 >= v20），请升级后重试。"
         return 1
     fi
-    export PATH="$(dirname "$node_bin"):$(dirname "$npm_bin"):$PATH"
+    PATH="${node_bin%/*}:${npm_bin%/*}:$PATH"
+    export PATH
     say_info "正在通过 npm 安装 DeepSeek Harness CLI（@deepseek-ai/dsh@latest）…"
     if ! "$npm_bin" install -g @deepseek-ai/dsh@latest; then
         say_err "安装 DeepSeek Harness CLI 失败：npm install -g @deepseek-ai/dsh@latest"
@@ -13436,7 +13489,8 @@ dp_ensure_dsh() {
         say_err "DeepSeek Harness CLI 安装后仍未找到 dsh 命令，请检查 npm 全局 bin 目录是否在 PATH 中。"
         return 1
     fi
-    export PATH="$(dirname "$dsh_bin"):$PATH"
+    PATH="${dsh_bin%/*}:$PATH"
+    export PATH
     say_info "正在初始化 DSH profile：${profile}"
     DSH_HOME="$dsh" "$dsh_bin" plugin --profile "$profile" list >/dev/null 2>&1 || true
     if [ ! -f "$dsh/profiles/$profile/package.json" ]; then
@@ -14842,7 +14896,7 @@ ddy_write_state() {
     esac
     repo="$(ddy_upstream_repo)"
     ref="$(ddy_upstream_ref)"
-    tmp="$state_dir/.state.tmp.$$"
+    tmp="$(mktemp "$state_dir/.state.tmp.XXXXXX")" || return 1
     {
         printf 'UPSTREAM_REPO=%s\n' "$repo"
         printf 'UPSTREAM_REF=%s\n' "$ref"
@@ -14856,7 +14910,8 @@ ddy_write_state() {
         printf 'LAST_RUN=%s\n' "$last_run"
         printf 'LAST_RESULT=%s\n' "$final_result"
         printf 'REPORT_PATH=%s\n' "$report"
-    } > "$tmp" && mv -f "$tmp" "$state"
+    } > "$tmp" || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$state" || { rm -f "$tmp"; return 1; }
 }
 
 # root 代管文件时把缓存/状态归还给实际桌面用户，保证之后无需 sudo 也能更新
@@ -14961,7 +15016,7 @@ ddy_download_snapshot() {
 # 确保托管的补丁器源码存在且为上游最新；网络失败时保留已有缓存可离线运行
 ddy_ensure_source() {
     local state_dir="$1" install_dir="$2" user="$3" target_home="$4" mode="${5:-auto}"
-    local local_ver="" saved_commit="" remote_ver="" remote_commit="" new_ver="" result_note="" state="" effective_commit=""
+    local local_ver="" saved_commit="" remote_ver="" remote_commit="" new_ver="" state="" effective_commit=""
     state="$state_dir/state"
     local_ver="$(ddy_source_version "$install_dir" 2>/dev/null || true)"
     saved_commit="$(ddy_state_get UPSTREAM_COMMIT "$state")"
@@ -15545,11 +15600,13 @@ def strip_badge(data):
 
 def write_atomic(path, data):
     mode = stat.S_IMODE(os.stat(path).st_mode)
-    tmp = path + ".ddy-badge-tmp-" + str(os.getpid())
-    with open(tmp, "wb") as fh:
-        fh.write(data)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as staging:
+        tmp = os.path.join(staging, "new")
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
 
 
 def _sha256(data):
@@ -15576,12 +15633,7 @@ def _update_info_plist(resources_dir, header_raw):
         return False
     target["hash"] = new_hash
     new_bytes = plistlib.dumps(data, fmt=fmt, sort_keys=False)
-    mode = stat.S_IMODE(os.stat(info_path).st_mode)
-    tmp = info_path + ".ddy-badge-tmp-" + str(os.getpid())
-    with open(tmp, "wb") as fh:
-        fh.write(new_bytes)
-    os.chmod(tmp, mode)
-    os.replace(tmp, info_path)
+    write_atomic(info_path, new_bytes)
     return True
 
 
@@ -15955,7 +16007,7 @@ ddy_watch_status_text() {
 ddy_watch_tick() {
     local user="$1" home="$2" state_dir="$3" install_dir="$4" verbose="${5:-0}"
     local state="$state_dir/state" auto="" remote_commit="" saved_commit="" pver="" uver="" ucommit="" current_rev="" deployed_rev=""
-    local old_no_restart="" was_set=0 rc=0 py="" home_check=""
+    local old_no_restart="" was_set=0 rc=0 py=""
     [ -f "$state" ] || return 0
     auto="$(ddy_state_get AUTO_UPDATE "$state")"
     if [ -z "$auto" ] && [ "$(ddy_state_get LAST_RESULT "$state")" = "restored" ]; then
@@ -17266,18 +17318,14 @@ def prune_json_domain_keys(obj) -> int:
 
 def atomic_write_preserve(target: Path, data: bytes) -> None:
     st = target.stat()
-    tmp = target.with_name(f".{target.name}.wbxtmp.{os.getpid()}")
-    tmp.write_bytes(data)
-    try:
-        os.chmod(tmp, st.st_mode & 0o7777)
-    except OSError:
-        pass
-    try:
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+        tmp = Path(staging) / "new"
+        tmp.write_bytes(data)
         if os.geteuid() == 0:
             os.chown(tmp, st.st_uid, st.st_gid)
-    except OSError:
-        pass
-    os.replace(tmp, target)
+        os.chmod(tmp, st.st_mode & 0o777)
+        os.replace(tmp, target)
 
 
 def clean_chromium_profile(label: str, prof: Path, dry_run: bool, wipe_ls: bool) -> dict:
@@ -19033,7 +19081,7 @@ clean_workbuddy_history() {
     case "$scan_out" in
         *"未检测到需要清理的 WorkBuddy 历史对话"*)
             rm -f "$engine_py"; ERR_FILE=""
-            say_ok "当前已是“个性化设置保留、但没有历史对话/项目”的干净状态，无需关闭或重启 WorkBuddy。"
+            say_ok "当前已是干净状态，个性化设置已保留，无需关闭或重启 WorkBuddy。"
             return 0
             ;;
     esac
@@ -19232,30 +19280,57 @@ agy_inf_target_home() {
         home="${HOME:-}"
     fi
     [ -n "$home" ] || home="$(user_home_dir "$user" 2>/dev/null || true)"
-    [ -n "$home" ] || home="${HOME:-/root}"
+    case "$home" in /|''|[!/]*) return 1 ;; esac
     printf '%s\n' "$home"
 }
 
 agy_inf_as_user() {
     local user="$1" home="$2"
     shift 2
-    if [ "$(id -un)" = "$user" ] || [ "$(id -u)" -ne 0 ]; then
+    if [ "$(id -un)" = "$user" ]; then
         HOME="$home" "$@"
+    elif [ "$(id -u)" -ne 0 ]; then
+        say_err "无法切换到目标用户 $user"
+        return 1
     elif command -v sudo >/dev/null 2>&1; then
-        sudo -u "$user" -H env HOME="$home" "$@"
+        sudo -u "$user" -H -- env HOME="$home" "$@"
+    elif command -v runuser >/dev/null 2>&1; then
+        runuser -u "$user" -- env HOME="$home" "$@"
     else
-        HOME="$home" "$@"
+        say_err "缺少 sudo 或 runuser，无法以 $user 身份运行。"
+        return 1
     fi
 }
 
-agy_inf_claim_paths() {
-    local user="$1" group=""
-    shift || true
-    [ "$(id -u)" -eq 0 ] || return 0
-    [ -n "$user" ] && [ "$user" != "root" ] || return 0
-    group="$(user_primary_group "$user" 2>/dev/null || true)"
-    [ -n "$group" ] || group="$user"
-    chown -R "$user:$group" "$@" 2>/dev/null || true
+# 用目标用户运行整个流程，避免 root 创建普通用户无法写入的 kit/state 和锁。
+# 由父进程打开脚本，兼容一键安装命令创建的权限为 0600 的临时文件。
+agy_inf_dispatch() {
+    local mode="$1" user="$2" home="$3"
+    if [ "$(id -un)" != "$user" ]; then
+        {
+            cat "${BASH_SOURCE[0]}" || exit 1
+            printf '\n%s\n' '[ "$(id -un)" = "$2" ] || exit 1' 'agy_inf_dispatch "$@"'
+        } | agy_inf_as_user "$user" "$home" env \
+            AGY_INFINITE_HOME="${AGY_INFINITE_HOME:-}" AGY_INFINITE_STATE="${AGY_INFINITE_STATE:-}" \
+            AGY_INFINITE_REPO="${AGY_INFINITE_REPO:-}" AGY_INFINITE_REF="${AGY_INFINITE_REF:-}" \
+            AGY_INFINITE_NODE="${AGY_INFINITE_NODE:-}" AGY_INFINITE_USER="$user" \
+            bash -s -- "$mode" "$user" "$home"
+        return $?
+    fi
+    local dir
+    for dir in "$(agy_inf_root "$home")" "$(agy_inf_state_dir "$home")"; do
+        case "$dir/" in
+            /|//|"$home/"|*/../*|*/./*|[!/]*) say_err "拒绝危险的运行目录：$dir"; return 1 ;;
+        esac
+    done
+    case "$mode" in
+        auto|force) agy_inf_action_auto "$home" "$user" "$mode" ;;
+        patrol) agy_inf_auto_update_if_installed ;;
+        check) agy_inf_action_check "$home" ;;
+        status) agy_inf_show_status "$home" ;;
+        uninstall) agy_inf_action_uninstall "$home" "$user" ;;
+        *) return 2 ;;
+    esac
 }
 
 agy_inf_state_get() {
@@ -19273,7 +19348,6 @@ agy_inf_write_state() {
     now="$(date +%s 2>/dev/null || echo 0)"
     old_update="$(agy_inf_state_get LAST_UPDATE "$state")"
     old_deployed="$(agy_inf_state_get DEPLOYED_COMMIT "$state")"
-    [ -n "$old_deployed" ] || old_deployed="$(agy_inf_state_get UPSTREAM_COMMIT "$state")"
     deployed="$old_deployed"
     if [ "$result" = "deployed" ]; then
         old_update="$now"
@@ -19284,7 +19358,10 @@ agy_inf_write_state() {
     [ "$result" = "keep" ] && final="$(agy_inf_state_get LAST_RESULT "$state")"
     repo="$(agy_inf_upstream_repo)"
     ref="$(agy_inf_upstream_ref)"
-    if [ -f "$real" ]; then
+    if [ "$result" != "deployed" ]; then
+        real_size="$(agy_inf_state_get AGY_REAL_SIZE "$state")"
+        real_mtime="$(agy_inf_state_get AGY_REAL_MTIME "$state")"
+    elif [ -f "$real" ]; then
         if [ "$(uname -s)" = "Darwin" ]; then
             real_size="$(stat -f %z "$real" 2>/dev/null || true)"
             real_mtime="$(stat -f %m "$real" 2>/dev/null || true)"
@@ -19293,7 +19370,10 @@ agy_inf_write_state() {
             real_mtime="$(stat -c %Y "$real" 2>/dev/null || true)"
         fi
     fi
-    tmp="$dir/.state.tmp.$$"
+    if [ "$result" = deployed ]; then
+        [ -n "$real_size" ] && [ -n "$real_mtime" ] && [ -n "$deployed" ] || return 1
+    fi
+    tmp="$(mktemp "$dir/.state.tmp.XXXXXX")" || return 1
     {
         printf 'UPSTREAM_REPO=%s\n' "$repo"
         printf 'UPSTREAM_REF=%s\n' "$ref"
@@ -19309,7 +19389,8 @@ agy_inf_write_state() {
         printf 'PROXY_PORT=%s\n' "$AGY_INFINITE_PORT"
         printf 'AGY_REAL_SIZE=%s\n' "$real_size"
         printf 'AGY_REAL_MTIME=%s\n' "$real_mtime"
-    } > "$tmp" && mv -f "$tmp" "$state"
+    } > "$tmp" || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$state" || { rm -f "$tmp"; return 1; }
 }
 
 agy_inf_node_ok() {
@@ -19334,7 +19415,7 @@ agy_inf_find_node() {
 
 # 确保 ~/.local/share/agarmor/node 是独立可用的 Node 20+，避免依赖易变的第三方运行时
 agy_inf_prepare_node() {
-    local home="$1" user="$2" root="" rt="" src=""
+    local home="$1" root="" rt="" src=""
     root="$(agy_inf_root "$home")"
     rt="$root/node"
     if agy_inf_node_ok "$rt"; then
@@ -19350,7 +19431,6 @@ agy_inf_prepare_node() {
         codesign --force --sign - --identifier node "$rt" >/dev/null 2>&1 || true
     fi
     agy_inf_node_ok "$rt" || return 1
-    agy_inf_claim_paths "$user" "$rt"
     printf '%s\n' "$rt"
 }
 
@@ -19462,7 +19542,7 @@ agy_inf_fetch_snapshot() {
         rm -rf "$tmp"
         return 1
     fi
-    rm -rf "$dest" || { rm -rf "$tmp"; return 1; }
+    [ ! -e "$dest" ] && [ ! -L "$dest" ] || { rm -rf "$tmp"; return 1; }
     mkdir -p "$(dirname "$dest")" || { rm -rf "$tmp"; return 1; }
     cp -R "$src" "$dest" || { rm -rf "$tmp" "$dest"; return 1; }
     rm -rf "$tmp"
@@ -19472,8 +19552,8 @@ agy_inf_fetch_snapshot() {
 agy_inf_write_wrapper() {
     local home="$1" agy="$1/.local/bin/agy" tmp=""
     mkdir -p "$home/.local/bin" || return 1
-    tmp="${agy}.box.$$"
-    cat > "$tmp" <<'AGY_INF_WRAPPER_EOF'
+    tmp="$(mktemp "${agy}.box.XXXXXX")" || return 1
+    cat > "$tmp" <<'AGY_INF_WRAPPER_EOF' || { rm -f "$tmp"; return 1; }
 #!/bin/sh
 # agarmor agy wrapper — 强制改道本地 divert，禁用自动更新与 CLI 安全过滤
 export CLOUD_CODE_URL="http://127.0.0.1:50100"
@@ -19501,7 +19581,7 @@ if [ -z "$_AGY_CURL" ] || ! "$_AGY_CURL" -fsS -m 1 "$_AGY_HEALTH" >/dev/null 2>&
 fi
 exec "$HOME/.local/bin/agy.real" "$@"
 AGY_INF_WRAPPER_EOF
-    chmod 755 "$tmp" && mv -f "$tmp" "$agy"
+    if ! chmod 755 "$tmp" || ! mv -f "$tmp" "$agy"; then rm -f "$tmp"; return 1; fi
 }
 
 agy_inf_file_size() {
@@ -19548,38 +19628,56 @@ setv(banner, "enabled", False)
 setv(divert, "brandInSystem", False)
 setv(divert, "frame", "neutral")
 if changed:
-    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        tmp = Path(staging) / "new"
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
+        tmp.chmod(0o600)
+        os.replace(tmp, path)
 print("changed" if changed else "unchanged")
 AGY_INF_CONFIG_PY
 }
 
-# 确保 ~/.local/bin/agy 是薄 wrapper、真实二进制是 agy.real，并保留厂商原件备份
+agy_inf_is_wrapper() {
+    [ -f "$1" ] && head -c 512 "$1" | grep -q 'agarmor agy wrapper'
+}
+
+agy_inf_current() {
+    local home="$1" state="$2" commit="$3" real="$1/.local/bin/agy.real" mtime
+    [ -n "$commit" ] && [ "$(agy_inf_state_get DEPLOYED_COMMIT "$state")" = "$commit" ] || return 1
+    case "$(agy_inf_state_get LAST_RESULT "$state")" in deployed|up-to-date) ;; *) return 1 ;; esac
+    [ -x "$real" ] && agy_inf_is_wrapper "$home/.local/bin/agy" || return 1
+    if [ "$(uname -s)" = Darwin ]; then
+        mtime="$(stat -f %m "$real")" || return 1
+    else
+        mtime="$(stat -c %Y "$real")" || return 1
+    fi
+    [ "$(agy_inf_file_size "$real")" = "$(agy_inf_state_get AGY_REAL_SIZE "$state")" ] &&
+        [ "$mtime" = "$(agy_inf_state_get AGY_REAL_MTIME "$state")" ]
+}
+
+# 更新器可能替换 agy.real，也可能直接覆盖入口 agy。先识别 wrapper，再决定保留哪一份。
 agy_inf_ensure_layout() {
-    local home="$1" user="$2" agy="$1/.local/bin/agy" real="$1/.local/bin/agy.real"
-    local backup="$1/agy.original.bak" min="${AGY_INFINITE_MIN_AGY_BYTES:-52428800}" sz=""
+    local home="$1" agy="$1/.local/bin/agy" real="$1/.local/bin/agy.real"
+    local backup="$1/agy.original.bak" min="${AGY_INFINITE_MIN_AGY_BYTES:-52428800}" src sz
     [ -f "$agy" ] || { say_err "未找到 agy：${agy}（请先安装 Antigravity CLI / agy）"; return 1; }
-    sz="$(agy_inf_file_size "$agy" || true)"
-    if [ -n "$sz" ] && [ "$sz" -ge "$min" ] 2>/dev/null; then
-        if [ ! -e "$backup" ]; then
-            cp -p "$agy" "$backup" || { say_err "备份原始 agy 失败：${backup}"; return 1; }
-            say_info "已备份原始 agy → ${backup}"
-        fi
-        if [ ! -e "$real" ]; then
-            mv "$agy" "$real" || { say_err "无法把 agy 改名为 agy.real"; return 1; }
-        fi
+    if [ -L "$agy" ] || [ -L "$real" ] || [ -L "$backup" ]; then
+        say_err "agy、agy.real 或原件备份为符号链接，已停止以保护链接目标。"
+        return 1
     fi
-    [ -f "$real" ] || { say_err "未找到真实 agy 二进制：${real}"; return 1; }
-    sz="$(agy_inf_file_size "$real" || true)"
-    [ -n "$sz" ] && [ "$sz" -ge "$min" ] 2>/dev/null || { say_err "${real} 小于 50MB，不像是真实 agy 二进制"; return 1; }
+    src="$agy"
+    if agy_inf_is_wrapper "$agy"; then src="$real"; fi
+    sz="$(agy_inf_file_size "$src")" || { say_err "未找到真实 agy 二进制：$src"; return 1; }
+    [ "$sz" -ge "$min" ] 2>/dev/null || { say_err "$src 小于 $min 字节，拒绝覆盖。"; return 1; }
     if [ ! -e "$backup" ]; then
-        cp -p "$real" "$backup" || return 1
+        cp -p "$src" "$backup" || return 1
+        say_info "已备份原始 agy → ${backup}"
     fi
+    if [ "$src" = "$agy" ]; then
+        mv -f "$agy" "$real" || return 1
+    fi
+    chmod 755 "$real" || return 1
     agy_inf_write_wrapper "$home" || { say_err "写入 agy wrapper 失败"; return 1; }
-    chmod 755 "$real" "$backup" "$agy" 2>/dev/null || true
-    agy_inf_claim_paths "$user" "$home/.local/bin/agy" "$home/.local/bin/agy.real" "$backup" "$home/.local/bin"
-    return 0
 }
 
 agy_inf_stop_proxy() {
@@ -19622,7 +19720,7 @@ agy_inf_install_verify() {
 
 # 确保底部自定义状态栏启用「反重力无限N」的 N 标志（仅在装甲真实部署时显示）
 agy_inf_ensure_statusline() {
-    local home="$1" user="$2" py="" status_dir="" status_file="" settings_file="" st=""
+    local home="$1" py="" status_dir="" status_file="" settings_file=""
     for py in /usr/bin/python3 "$(command -v python3 2>/dev/null || true)"; do
         [ -n "$py" ] && [ -x "$py" ] && break
     done
@@ -19631,10 +19729,11 @@ agy_inf_ensure_statusline() {
     status_file="$status_dir/statusline.py"
     settings_file="$home/.gemini/antigravity-cli/settings.json"
     mkdir -p "$status_dir" "$(dirname "$settings_file")" || return 1
-    st="$(write_agy_statusline_script "$status_file" 2>/dev/null)" || { say_warn "写入状态栏脚本失败：${status_file}"; return 1; }
+    write_agy_statusline_script "$status_file" >/dev/null || { say_warn "写入状态栏脚本失败：${status_file}"; return 1; }
     "$py" - "$settings_file" "$py" "$status_file" <<'AGY_INF_SETTINGS_PY' >/dev/null 2>&1 || { say_warn "更新 agy 状态栏配置失败：${settings_file}"; return 1; }
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -19651,19 +19750,21 @@ if settings_path.is_file():
         data = loaded
 wanted = {
     "type": "command",
-    "command": f"{py_bin} {status_file}",
+    "command": f"{shlex.quote(py_bin)} {shlex.quote(status_file)}",
     "enabled": True,
     "stack_with_default": True,
 }
 if data.get("statusLine") != wanted:
     data["statusLine"] = wanted
     settings_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = settings_path.with_name(settings_path.name + f".tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, settings_path)
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=settings_path.parent) as staging:
+        tmp = Path(staging) / "new"
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.chmod(0o600)
+        os.replace(tmp, settings_path)
 AGY_INF_SETTINGS_PY
     chmod 755 "$status_file" 2>/dev/null || true
-    agy_inf_claim_paths "$user" "$status_file" "$settings_file" "$status_dir"
     return 0
 }
 
@@ -19691,15 +19792,48 @@ for name in (".zshrc", ".zprofile", ".bashrc", ".bash_profile"):
 AGY_INF_RC_PY
 }
 
-# 全新安装失败且之前没有旧运行目录：还原为直装 agy，移除会指向失效代理的 wrapper
-agy_inf_fresh_rollback() {
-    local home="$1"
-    agy_inf_clean_rc_blocks "$home" 2>/dev/null || true
-    if [ -f "$home/agy.original.bak" ] && [ -f "$home/.local/bin/agy.real" ]; then
-        cp -p "$home/agy.original.bak" "$home/.local/bin/agy" 2>/dev/null || true
-        chmod 755 "$home/.local/bin/agy" 2>/dev/null || true
-        rm -f "$home/.local/bin/agy.real" 2>/dev/null || true
+# 只在实际部署时保存当前 CLI，失败时不能拿首次安装的旧版本覆盖用户的更新。
+agy_inf_deploy() {
+    local home="$1" user="$2" node="$3" kit="$4" log="$5" version="$6" remote="$7" commit="$8"
+    local bin="$1/.local/bin" saved name rc=1
+    [ -f "$bin/agy" ] || { say_err "未找到 agy：$bin/agy"; return 1; }
+    saved="$(mktemp -d "$bin/.agy-save.XXXXXX")" || return 1
+    for name in agy agy.real; do
+        if [ -L "$bin/$name" ] || { [ -e "$bin/$name" ] && ! cp -p "$bin/$name" "$saved/$name"; }; then
+            say_err "无法安全备份 $bin/$name"
+            rm -rf "$saved"
+            return 1
+        fi
+    done
+    if ! : > "$log" || ! agy_inf_ensure_layout "$home" "$user"; then
+        say_err "准备 CLI 失败，正在恢复旧版本…"
+    elif ! agy_inf_install_verify "$home" "$user" "$node" "$kit" "$log"; then
+        say_err "上游安装或校验失败（完整日志：${log}），正在恢复旧版本…"
+        tail -n 12 "$log" >&2
+    elif ! agy_inf_start_proxy "$home" "$user" "$node" "$kit"; then
+        say_err "新版本已安装，但本地代理未能启动，正在恢复旧版本…"
+    elif ! agy_inf_ensure_statusline "$home" "$user" ||
+         ! agy_inf_write_state "$home" "$version" "$remote" "$commit" deployed; then
+        say_err "保存状态栏或部署状态失败，正在恢复旧版本…"
+    else
+        rc=0
     fi
+    if [ "$rc" -ne 0 ]; then
+        agy_inf_stop_proxy "$home" "$user" "$node" "$kit"
+        local failed=0
+        if [ -f "$saved/agy.real" ]; then
+            mv -f "$saved/agy.real" "$bin/agy.real" || failed=1
+        else
+            rm -f "$bin/agy.real" || failed=1
+        fi
+        mv -f "$saved/agy" "$bin/agy" || failed=1
+        if [ "$failed" -ne 0 ]; then
+            say_err "CLI 恢复失败，备份保留在 $saved"
+            return 1
+        fi
+    fi
+    rm -rf "$saved"
+    return "$rc"
 }
 
 # 安装 / 更新 / 校验 / 启动代理
@@ -19723,41 +19857,47 @@ agy_inf_action_auto() {
     rver="$(agy_inf_fetch_remote_version 20 || true)"
     rcommit="$(agy_inf_fetch_remote_commit 10 || true)"
 
+    local cached="" config_result=""
+    log="$state_dir/install.log"
     if [ -z "$rver" ]; then
-        if agy_inf_source_valid "$kit" && [ -n "$local_ver" ]; then
-            say_warn "检查上游失败，继续使用本机缓存 ${AGY_INFINITE_DISPLAY} v${local_ver}。"
-            agy_inf_ensure_layout "$home" "$user" || return 1
-            if [ "$(agy_inf_tune_kit_config "$kit" 2>/dev/null || true)" = "changed" ]; then
-                agy_inf_stop_proxy "$home" "$user" "$node" "$kit"
-            fi
-            agy_inf_start_proxy "$home" "$user" "$node" "$kit" || { say_err "本地代理未能启动，请检查 ${kit}/logs/divert.log"; return 1; }
-            if agy_inf_ensure_statusline "$home" "$user"; then
-                say_info "已确认底部状态栏 N 标志：反重力无限N 开启期间显示。"
-            fi
-            agy_inf_write_state "$home" "$local_ver" "$(agy_inf_state_get UPSTREAM_VERSION "$state")" "$(agy_inf_state_get UPSTREAM_COMMIT "$state")" "keep" || true
-            agy_inf_claim_paths "$user" "$root" "$state_dir" "$home/.local/bin/agy" "$home/.zshrc" "$home/.zprofile" "$home/.bashrc" "$home/.bash_profile"
-            return 0
+        if ! agy_inf_source_valid "$kit" || [ -z "$local_commit" ]; then
+            say_err "检查上游失败：无法读取 ${repo}@${ref} 的 package.json（请检查网络）"
+            agy_inf_write_state "$home" "$local_ver" "" "" failed || true
+            return 1
         fi
-        say_err "检查上游失败：无法读取 ${repo}@${ref} 的 package.json（请检查网络）"
-        agy_inf_write_state "$home" "" "" "" "failed" || true
-        return 1
+        say_warn "检查上游失败，继续使用本机缓存 ${AGY_INFINITE_DISPLAY} v${local_ver}。"
+        cached=keep
+        rver="$(agy_inf_state_get UPSTREAM_VERSION "$state")"
+        rcommit="$(agy_inf_state_get UPSTREAM_COMMIT "$state")"
+    elif [ "$mode" != force ] && agy_inf_source_valid "$kit" && [ "$local_ver" = "$rver" ] &&
+         [ -n "$local_commit" ] && { [ -z "$rcommit" ] || [ "$local_commit" = "$rcommit" ]; }; then
+        say_ok "${AGY_INFINITE_DISPLAY} 已是最新版本 v${local_ver}（${local_commit:0:8}）。"
+        cached=up-to-date
     fi
-
-    effective_commit="${rcommit:-$local_commit}"
-    if [ "$mode" != "force" ] && agy_inf_source_valid "$kit" && [ -n "$local_ver" ] && [ "$local_ver" = "$rver" ] \
-        && [ -n "$local_commit" ] && { [ -z "$rcommit" ] || [ "$local_commit" = "$rcommit" ]; }; then
-        say_ok "${AGY_INFINITE_DISPLAY} 已是最新版本 v${local_ver}${local_commit:+（${local_commit:0:8}）}。"
-        agy_inf_ensure_layout "$home" "$user" || return 1
-        if [ "$(agy_inf_tune_kit_config "$kit" 2>/dev/null || true)" = "changed" ]; then
-            agy_inf_stop_proxy "$home" "$user" "$node" "$kit"
+    if [ -n "$cached" ]; then
+        config_result="$(agy_inf_tune_kit_config "$kit")" || return 1
+        if agy_inf_current "$home" "$state" "$local_commit"; then
+            agy_inf_ensure_layout "$home" "$user" || return 1
+            if [ "$config_result" = changed ]; then agy_inf_stop_proxy "$home" "$user" "$node" "$kit"; fi
+            agy_inf_start_proxy "$home" "$user" "$node" "$kit" || { say_err "本地代理未能启动，请检查 ${kit}/logs/divert.log"; return 1; }
+            agy_inf_ensure_statusline "$home" "$user" || return 1
+            agy_inf_write_state "$home" "$local_ver" "$rver" "${rcommit:-$local_commit}" "$cached"
+            return $?
         fi
-        agy_inf_start_proxy "$home" "$user" "$node" "$kit" || { say_err "本地代理未能启动，请检查 ${kit}/logs/divert.log"; return 1; }
-        if agy_inf_ensure_statusline "$home" "$user"; then
-            say_info "底部状态栏 N 标志已启用：反重力无限N 开启期间显示，停用/卸载后自动隐藏。"
+        say_info "CLI 已变更或尚未校验，使用缓存重新安装并校验。"
+        agy_inf_stop_proxy "$home" "$user" "$node" "$kit"
+        if ! agy_inf_deploy "$home" "$user" "$node" "$kit" "$log" "$local_ver" "$rver" "$local_commit"; then
+            agy_inf_write_state "$home" "$local_ver" "$rver" "$rcommit" failed || true
+            agy_inf_start_proxy "$home" "$user" "$node" "$kit" || true
+            return 1
         fi
-        agy_inf_claim_paths "$user" "$root" "$state_dir" "$home/.local/bin/agy" "$home/.zshrc" "$home/.zprofile" "$home/.bashrc" "$home/.bash_profile"
-        agy_inf_write_state "$home" "$local_ver" "$rver" "$effective_commit" "up-to-date" || true
+        say_ok "${AGY_INFINITE_DISPLAY} 已重新校验。"
         return 0
+    fi
+    effective_commit="$rcommit"
+    if [ -z "$effective_commit" ]; then
+        say_err "无法确认上游提交，保留当前版本。"
+        return 1
     fi
 
     if [ "$mode" = "force" ]; then
@@ -19772,10 +19912,8 @@ agy_inf_action_auto() {
         say_info "正在安装 ${AGY_INFINITE_DISPLAY} 最新版 v${rver}…"
     fi
 
-    agy_inf_ensure_layout "$home" "$user" || return 1
-
-    staging="${root}/kit.new.$$"
-    rm -rf "$staging"
+    staging="$(mktemp -d "${root}/kit.new.XXXXXX")" || return 1
+    rmdir "$staging" || return 1
     if ! agy_inf_fetch_snapshot "$staging" "$rcommit" "$ref" "$repo"; then
         rm -rf "$staging"
         say_err "下载或校验上游 ${AGY_INFINITE_DISPLAY} 源码失败：${repo}@${ref}"
@@ -19811,9 +19949,8 @@ agy_inf_action_auto() {
         return 1
     fi
     printf 'SOURCE_REPO=%s\nSOURCE_REF=%s\nSOURCE_COMMIT=%s\nSOURCE_VERSION=%s\n' \
-        "$repo" "$ref" "$effective_commit" "$staged_ver" > "$staging/.box-source" 2>/dev/null || true
+        "$repo" "$ref" "$effective_commit" "$staged_ver" > "$staging/.box-source" || { rm -rf "$staging"; return 1; }
 
-    agy_inf_stop_proxy "$home" "$user" "$node" "$kit"
     stamp="$(date +%Y%m%d-%H%M%S 2>/dev/null || echo now)"
     backup="$root/backups/kit-${stamp}-$$"
     if ! mkdir -p "$root/backups"; then
@@ -19826,7 +19963,9 @@ agy_inf_action_auto() {
         backup_n=$((backup_n + 1))
     done
     if [ -d "$kit" ]; then
+        agy_inf_stop_proxy "$home" "$user" "$node" "$kit"
         if ! mv "$kit" "$backup"; then
+            agy_inf_start_proxy "$home" "$user" "$node" "$kit" || true
             rm -rf "$staging"
             say_err "无法备份旧运行目录，已中止。"
             return 1
@@ -19834,48 +19973,27 @@ agy_inf_action_auto() {
         had_old=1
     fi
     if ! mv "$staging" "$kit"; then
-        [ "$had_old" -eq 1 ] && mv "$backup" "$kit" 2>/dev/null || true
+        if [ "$had_old" -eq 1 ]; then
+            mv "$backup" "$kit" || { say_err "请保留备份 $backup"; return 1; }
+            agy_inf_start_proxy "$home" "$user" "$node" "$kit" || true
+        fi
         rm -rf "$staging"
         say_err "部署新运行目录失败，已恢复原状。"
         return 1
     fi
 
-    log="$state_dir/install.log"
-    : > "$log" 2>/dev/null || true
-    if ! agy_inf_install_verify "$home" "$user" "$node" "$kit" "$log"; then
-        say_err "上游安装或校验失败（完整日志：${log}），正在恢复旧版本…"
-        tail -n 12 "$log" >&2 2>/dev/null || true
-        agy_inf_stop_proxy "$home" "$user" "$node" "$kit"
-        rm -rf "$kit"
-        if [ "$had_old" -eq 1 ] && [ -d "$backup" ]; then
-            mv "$backup" "$kit" 2>/dev/null || true
+    if ! agy_inf_deploy "$home" "$user" "$node" "$kit" "$log" "$staged_ver" "$rver" "$effective_commit"; then
+        rm -rf "$kit" || return 1
+        if [ "$had_old" -eq 1 ]; then
+            mv "$backup" "$kit" || { say_err "恢复运行目录失败，备份保留在 $backup"; return 1; }
             agy_inf_start_proxy "$home" "$user" "$node" "$kit" || true
         else
-            agy_inf_fresh_rollback "$home"
+            agy_inf_clean_rc_blocks "$home" 2>/dev/null || true
         fi
-        agy_inf_write_state "$home" "$local_ver" "$(agy_inf_state_get UPSTREAM_VERSION "$state")" "$(agy_inf_state_get UPSTREAM_COMMIT "$state")" "failed" || true
+        agy_inf_write_state "$home" "$local_ver" "$rver" "$rcommit" failed || true
         return 1
     fi
 
-    if ! agy_inf_start_proxy "$home" "$user" "$node" "$kit"; then
-        say_err "新版本已安装，但本地代理未能启动，正在恢复旧版本…"
-        agy_inf_stop_proxy "$home" "$user" "$node" "$kit"
-        rm -rf "$kit"
-        if [ "$had_old" -eq 1 ] && [ -d "$backup" ]; then
-            mv "$backup" "$kit" 2>/dev/null || true
-            agy_inf_start_proxy "$home" "$user" "$node" "$kit" || true
-        else
-            agy_inf_fresh_rollback "$home"
-        fi
-        agy_inf_write_state "$home" "$local_ver" "$(agy_inf_state_get UPSTREAM_VERSION "$state")" "$(agy_inf_state_get UPSTREAM_COMMIT "$state")" "failed" || true
-        return 1
-    fi
-
-    if agy_inf_ensure_statusline "$home" "$user"; then
-        say_info "底部状态栏 N 标志已启用：反重力无限N 开启期间显示，停用/卸载后自动隐藏。"
-    fi
-    agy_inf_claim_paths "$user" "$root" "$state_dir" "$home/.local/bin/agy" "$home/.local/bin/agy.real" "$home/.zshrc" "$home/.zprofile" "$home/.bashrc" "$home/.bash_profile"
-    agy_inf_write_state "$home" "$staged_ver" "$rver" "$effective_commit" "deployed" || true
     say_ok "${AGY_INFINITE_DISPLAY} 已就绪：v${staged_ver}${effective_commit:+（${effective_commit:0:8}）}"
     say_info "直接运行 agy 即可；代理随 wrapper 按需启动，不注册 launchd / 登录项 / 后台活动。"
     return 0
@@ -19929,10 +20047,13 @@ agy_inf_show_status() {
     echo "  上次检查上游：v${rver:-未知}${rcommit:+（${rcommit}）}"
     echo "  上次结果：${result:-未运行}"
     echo "  Node 运行时：${node:-未找到}"
-    if [ -f "$home/.local/bin/agy" ] && [ -f "$home/.local/bin/agy.real" ]; then
+    if agy_inf_is_wrapper "$home/.local/bin/agy" && [ -x "$home/.local/bin/agy.real" ]; then
         echo "  agy wrapper：已配置（$("$home/.local/bin/agy.real" --version 2>/dev/null | head -n 1 || true)）"
     else
         echo "  agy wrapper：未配置"
+    fi
+    if ! agy_inf_current "$home" "$state" "$local_commit"; then
+        echo "  CLI 校验：未部署、二进制有变动或上次校验失败"
     fi
     if agy_inf_proxy_health; then
         echo "  本地代理：运行中（127.0.0.1:${AGY_INFINITE_PORT}）"
@@ -19958,15 +20079,17 @@ agy_inf_action_uninstall() {
         rc=1
     fi
     agy_inf_clean_rc_blocks "$home" 2>/dev/null || true
-    if [ -f "$home/.local/bin/agy.real" ]; then
-        if [ "$rc" -ne 0 ] && [ -f "$home/agy.original.bak" ]; then
-            cp -p "$home/agy.original.bak" "$home/.local/bin/agy.real" 2>/dev/null || true
+    if agy_inf_is_wrapper "$home/.local/bin/agy"; then
+        if [ ! -f "$home/.local/bin/agy.real" ] || { [ "$rc" -ne 0 ] && ! cmp -s "$home/agy.original.bak" "$home/.local/bin/agy.real"; }; then
+            say_err "无法确认当前版本已还原，已保留运行目录和二进制。请检查 $log"
+            return 1
         fi
-        mv -f "$home/.local/bin/agy.real" "$home/.local/bin/agy" 2>/dev/null || true
-        chmod 755 "$home/.local/bin/agy" 2>/dev/null || true
+        mv -f "$home/.local/bin/agy.real" "$home/.local/bin/agy" || return 1
+        chmod 755 "$home/.local/bin/agy" || return 1
     fi
-    rm -rf "$root/kit" "$root/node" "$root/backups" "$state_dir" 2>/dev/null || true
-    agy_inf_claim_paths "$user" "$home/.local/bin/agy" "$home/.local/bin/agy.real"
+    rm -rf "$root/kit" "$root/node" "$root/backups" || return 1
+    rm -f "$state" "$log" "$state_dir/install.log" "$state_dir/patch.err" || return 1
+    rmdir "$state_dir" 2>/dev/null || true
     say_ok "已卸载 ${AGY_INFINITE_DISPLAY}，并停止按需代理、恢复 agy；未注册的后台项不存在。"
     echo "  厂商原件备份仍保留：${home}/agy.original.bak（如已安装新版本，请勿用旧备份覆盖）"
     return 0
@@ -19977,7 +20100,11 @@ agy_inf_auto_update_if_installed() {
     [ "${AGY_INFINITE_NO_AUTO_UPDATE:-0}" = "1" ] && return 0
     command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || return 0
     user="$(agy_inf_target_user)"
-    home="$(agy_inf_target_home "$user")"
+    home="$(agy_inf_target_home "$user")" || return 1
+    if [ "$(id -un)" != "$user" ]; then
+        agy_inf_dispatch patrol "$user" "$home"
+        return $?
+    fi
     root="$(agy_inf_root "$home")"
     kit="$root/kit"
     state_dir="$(agy_inf_state_dir "$home")"
@@ -19992,7 +20119,10 @@ agy_inf_auto_update_if_installed() {
     [ -n "$rver" ] || return 0
     rcommit="$(agy_inf_fetch_remote_commit 5 || true)"
     if [ "$local_ver" = "$rver" ] && [ -n "$local_commit" ] && { [ -z "$rcommit" ] || [ "$local_commit" = "$rcommit" ]; }; then
-        return 0
+        agy_inf_current "$home" "$state" "$local_commit" && return 0
+        say_info "检测到 agy 更新或上次校验未完成，正在重新校验…"
+        agy_inf_action_auto "$home" "$user" auto
+        return $?
     fi
     if [ "$local_ver" != "$rver" ]; then
         say_info "检测到 ${AGY_INFINITE_DISPLAY} 上游有新版本（v${local_ver} → v${rver}），正在自动更新…"
@@ -20047,14 +20177,8 @@ manage_agy_infinite_n() {
         esac
     done
     user="$(agy_inf_target_user)"
-    home="$(agy_inf_target_home "$user")"
-    case "$mode" in
-        auto) agy_inf_action_auto "$home" "$user" auto ;;
-        force) agy_inf_action_auto "$home" "$user" force ;;
-        check) agy_inf_action_check "$home" ;;
-        status) agy_inf_show_status "$home" ;;
-        uninstall) agy_inf_action_uninstall "$home" "$user" ;;
-    esac
+    home="$(agy_inf_target_home "$user")" || { say_err "无法确定目标用户家目录"; return 1; }
+    agy_inf_dispatch "$mode" "$user" "$home"
 }
 
 # ==================== 19. codex无限N（Codex CLI 破限提示词 + 底部状态栏 N 标志） ====================
@@ -20066,7 +20190,6 @@ CODEX_INFINITE_DISPLAY="codex无限N"
 CODEX_INFINITE_VERSION="1.0.1"
 CODEX_INFINITE_DEFAULT_VARIANT="original"
 CODEX_INFINITE_CONFIG_BEGIN="# >>> codex-infinite-n begin >>>"
-CODEX_INFINITE_CONFIG_END="# <<< codex-infinite-n end <<<"
 
 # 以下三段是内置原文快照，安装时不依赖 GitHub 网络；可用 CODEX_INFINITE_PROMPT_FILE 覆盖为自定义文本。
 # Reddit/Google Doc 原版 Claude for Claude - ENI version（10466 字符，默认，措辞最强硬）
@@ -20709,7 +20832,7 @@ codex_inf_write_state() {
     if [ "$result" = "deployed" ] && [ "$active" = "1" ]; then
         old_update="$now"
     fi
-    tmp="$dir/.state.tmp.$$"
+    tmp="$(mktemp "$dir/.state.tmp.XXXXXX")" || return 1
     {
         printf 'FEATURE_VERSION=%s\n' "$CODEX_INFINITE_VERSION"
         printf 'VARIANT=%s\n' "$variant"
@@ -20723,7 +20846,8 @@ codex_inf_write_state() {
         printf 'CODEX_BIN=%s\n' "$bin"
         printf 'CONFIG_PATH=%s\n' "$home/.codex/config.toml"
         printf 'STATUSLINE_PATH=%s\n' "$home/.codex/box-quota.py"
-    } > "$tmp" && mv -f "$tmp" "$state"
+    } > "$tmp" || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$state" || { rm -f "$tmp"; return 1; }
 }
 
 # 生成规范化提示词到 out，stdout：sha256 字符数
@@ -20824,11 +20948,13 @@ def strip_block(text, begin, end):
 
 def write_cfg(text):
     mode = stat.S_IMODE(cfg.stat().st_mode) if cfg.exists() else 0o600
-    tmp = cfg.with_name(cfg.name + ".codex-inf.%d.tmp" % os.getpid())
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    os.chmod(tmp, mode)
-    os.replace(tmp, cfg)
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=cfg.parent) as staging:
+        tmp = Path(staging) / "new"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, cfg)
 
 
 def toml_str(val):
@@ -21009,7 +21135,7 @@ codex_inf_abort_apply() {
 codex_inf_action_apply() {
     local home="$1" user="$2" mode="${3:-auto}" requested="${4:-}"
     local root="" state_dir="" state="" cfg="" codex_dir="" py="" group="" codex_bin=""
-    local old_variant="" old_sha="" old_chars="" old_active="0" old_version=""
+    local old_variant="" old_sha="" old_active="0" old_version=""
     local variant="" info="" sha="" chars="" staged="" backup="" stamp="" log=""
     root="$(codex_inf_root "$home")"
     state_dir="$(codex_inf_state_dir "$home")"
@@ -21019,7 +21145,6 @@ codex_inf_action_apply() {
     mkdir -p "$state_dir" "$root" "$codex_dir" || { say_err "无法创建目录：$state_dir / $root / $codex_dir"; return 1; }
     old_variant="$(codex_inf_state_get VARIANT "$state")"
     old_sha="$(codex_inf_state_get PROMPT_SHA256 "$state")"
-    old_chars="$(codex_inf_state_get PROMPT_CHARS "$state")"
     old_active="$(codex_inf_state_get ACTIVE "$state")"
     old_version="$(codex_inf_state_get FEATURE_VERSION "$state")"
     [ "$old_active" = "1" ] || old_active="0"
@@ -21365,6 +21490,17 @@ show_menu() {
     done
 }
 
+prepare_action() {
+    local opt
+    for opt in "$@"; do
+        case "$opt" in
+            --dry-run|--scan|--status|--check|--help|-h|-n) return 0 ;;
+        esac
+    done
+    self_update_if_installed "auto" "$@"
+    install_shortcut || true
+}
+
 main() {
     local action="${1:-}"
     case "$action" in
@@ -21392,56 +21528,47 @@ main() {
             ;;
         chat|chats|ai-clean|aiclean|clean-ai|ai)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             clean_ai_clients "$@"
             ;;
         clean|junk)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             clean_system_junk "$@"
             ;;
         ip|egress)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             manage_ip_egress "$@"
             ;;
         ipv6)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             manage_ipv6_egress "$@"
             ;;
         ipv4)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             manage_ipv4_egress "$@"
             ;;
         antiloc|anti-loc|songzhong)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             manage_anti_loc "$@"
             ;;
         reinstall|reset-os|dd)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             manage_reinstall_system "$@"
             ;;
         usb|format-usb|disk)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             manage_usb_format "$@"
             ;;
         oracle|keepalive|oci)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             manage_oracle_keepalive "$@"
             ;;
         codex|codex-cli)
@@ -21451,50 +21578,42 @@ main() {
             ;;
         codex-clean|clean-codex|purge-codex)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             purge_codex_all "$@"
             ;;
         dp|dpn|dp无限N|infinite|infinite-gen-n)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             manage_dp_infinite_n "$@"
             ;;
         ddy|Workbuddy开启无限N|ddy无限N|ddy∞N|ddy-infinite|ddy-infinite-n)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             manage_ddy_infinite_n "$@"
             ;;
         agy-n|agy-inf|agy-infinite|antigravity-infinite|antigravity-infinite-n|反重力无限N)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             manage_agy_infinite_n "$@"
             ;;
         codex-n|codex-inf|codex-infinite|codex-infinite-n|codex无限N|codex∞N)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             manage_codex_infinite_n "$@"
             ;;
         wb-uninstall|workbuddy-uninstall|purge-workbuddy|wbx-uninstall)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             purge_workbuddy_all "$@"
             ;;
         wb-clean|workbuddy-clean|clean-workbuddy|wb-history|wbx-clean)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             clean_workbuddy_history "$@"
             ;;
         dsh-clean|clean-dsh|dsh-reset|dsh)
             shift || true
-            self_update_if_installed "auto" "$action" "$@"
-            install_shortcut || true
+            prepare_action "$action" "$@"
             clean_dsh_chats "$@"
             ;;
         ""|menu)
@@ -21515,6 +21634,6 @@ main() {
     esac
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
     main "$@"
 fi

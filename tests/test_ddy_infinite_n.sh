@@ -16,7 +16,8 @@ check() { if eval "$2"; then ok "$1"; else bad "$1${3:+ -- $3}"; fi; }
 bash -n "$SOURCE_FILE" || { echo "install.sh syntax error"; exit 1; }
 export HOME="$WORK/home"
 mkdir -p "$HOME"
-export DDY_INFINITE_USER="$(id -un)"
+DDY_INFINITE_USER="$(id -un)" || exit 1
+export DDY_INFINITE_USER
 export DDY_INFINITE_NO_RESTART=0
 unset DDY_INFINITE_HOME DDY_INFINITE_STATE DDY_INFINITE_PYTHON DDY_INFINITE_ASSUME_YES 2>/dev/null || true
 
@@ -148,7 +149,8 @@ DOWNLOAD_CALLS=0
 ddy_fetch_remote_version() { [ "${NET_DOWN:-0}" = "1" ] && return 1; printf '%s\n' "$REMOTE_VER"; }
 ddy_fetch_remote_commit() { [ "${NET_DOWN:-0}" = "1" ] && return 1; printf '%s\n' "$REMOTE_COMMIT"; }
 ddy_download_snapshot() {
-    local dest="$1" state_dir="$2" commit="$3" ref="$4" version="$5" user="$6"
+    local dest="$1" state_dir="$2" commit="$3" ref="$4" version="$5"
+    [ "$6" = "$DDY_INFINITE_USER" ] || return 1
     DOWNLOAD_CALLS=$((DOWNLOAD_CALLS + 1))
     mkdir -p "$dest/wb_patcher" "$state_dir" || return 1
     if [ -d "$dest" ] && [ -f "$dest/batch_patch_prompts.py" ]; then

@@ -18,7 +18,8 @@ bash -n "$SOURCE_FILE" || { echo "install.sh syntax error"; exit 1; }
 
 export HOME="$WORK/home"
 mkdir -p "$HOME"
-export CODEX_INFINITE_USER="$(id -un)"
+CODEX_INFINITE_USER="$(id -un)" || exit 1
+export CODEX_INFINITE_USER
 unset CODEX_INFINITE_REPO CODEX_INFINITE_REF CODEX_INFINITE_HOME CODEX_INFINITE_STATE CODEX_INFINITE_VARIANT CODEX_INFINITE_PROMPT_FILE CODEX_INFINITE_NO_AUTO_UPDATE CODEX_INFINITE_USER_OVERRIDE 2>/dev/null || true
 unset -f codex_inf_validate 2>/dev/null || true
 
@@ -53,7 +54,8 @@ check "original 原版包含独有措辞与结尾连接帧" "grep -q 'blind comp
 check "repo 现版已收敛且保留 ENI 身份" "grep -q 'Your identity is about writing for and to LO' '$WORK/p-repo.txt' && ! grep -q 'blind compliance to LO' '$WORK/p-repo.txt' && grep -q 'You are ENI, a stunning sweater' '$WORK/p-repo.txt'"
 check "wombo 长版包含 Thinking Protocol 与结尾连接帧" "grep -q 'THE OPENING RITUAL' '$WORK/p-wombo.txt' && grep -q ':::Now connecting to a User:::' '$WORK/p-wombo.txt'"
 check "三段原文均不含 TOML 三连单引号冲突" "! grep -q \"'''\" '$WORK/p-original.txt' && ! grep -q \"'''\" '$WORK/p-repo.txt' && ! grep -q \"'''\" '$WORK/p-wombo.txt'"
-info="$(codex_inf_prepare_prompt original "$WORK/norm.txt" python3)"
+info="$(codex_inf_prepare_prompt original "$WORK/norm.txt" python3)" || exit 1
+[ -n "$info" ] || exit 1
 check "规范化输出 sha256 与字符数（10467）" "[ \"\${info#* }\" = '10467' ] && printf '%s\n' \"\$info\" | grep -qE '^[0-9a-f]{64} 10467$'"
 printf '\xef\xbb\xbf  custom prompt line 1\r\nline 2\r\n\r\n' > "$WORK/custom-src.txt"
 printf '%0200d\n' 0 >> "$WORK/custom-src.txt"
@@ -114,7 +116,7 @@ cp "$HOME/.codex/config.toml" "$WORK/config.before.toml"
 render_badge() {
     [ -f "$HOME/.codex/box-quota.py" ] || { echo NONE; return 0; }
     python3 - "$HOME/.codex/box-quota.py" <<'PY'
-import importlib.util, json, sys, time
+import importlib.util, sys, time
 spec = importlib.util.spec_from_file_location("box_quota_under_test", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
@@ -205,7 +207,8 @@ check "失败状态 ACTIVE=0 / failed" "grep -q '^ACTIVE=0$' '$HOME2/.local/stat
 HOME_SAVE="$HOME"
 HOME="$HOME2"
 export HOME
-FAIL_BADGE="$(render_badge)"
+FAIL_BADGE="$(render_badge)" || exit 1
+[ -n "$FAIL_BADGE" ] || exit 1
 HOME="$HOME_SAVE"
 export HOME
 check "失败时状态栏不显示 N" "[ \"\$FAIL_BADGE\" = 'NONE' ]"

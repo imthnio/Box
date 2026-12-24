@@ -23,6 +23,32 @@ mkdir -p "$HOME" "$TMPDIR"
 # shellcheck source=/dev/null
 source "$SOURCE_FILE"
 
+echo "== Linux 磁盘列表只解析设备字段，查询失败时停止 =="
+(
+    lsblk() {
+        case "$*" in
+            *" -P "*)
+                printf '%s\n' 'NAME="sdb" SIZE="32G" MODEL="USB $(touch unexpected)" TRAN="usb" RM="1" TYPE="disk" RO="0" HOTPLUG="1"'
+                for dev in sdc sdd sde; do
+                    printf 'NAME="%s" SIZE="64G" MODEL="Test" TRAN="usb" RM="1" TYPE="disk" RO="0" HOTPLUG="1"\n' "$dev"
+                done ;;
+            */dev/sdc) echo /boot/efi ;;
+            */dev/sdd) return 1 ;;
+            */dev/sde) echo / ;;
+            *) echo /media/usb ;;
+        esac
+    }
+    cd "$WORK" || exit 1
+    usb_list_devices_linux && [ "${#USB_DEVS[@]}" -eq 1 ] && [ "${USB_DEVS[0]}" = sdb ] && [ ! -e unexpected ]
+) && ok "设备名称不执行，系统盘和状态不明的磁盘被排除" || bad "磁盘列表过滤失败"
+
+(
+    self_update_if_installed() { : > "$WORK/unwanted-update"; }
+    install_shortcut() { : > "$WORK/unwanted-shortcut"; }
+    manage_agy_infinite_n() { [ "$1" = --status ]; }
+    main agy-n --status && [ ! -e "$WORK/unwanted-update" ] && [ ! -e "$WORK/unwanted-shortcut" ]
+) && ok "只读查询不下载或安装快捷命令" || bad "只读查询发生写入"
+
 echo "== 静态接线 =="
 check "ensure_python3 支持 --no-install 只读保护" "grep -q 'ensure_python3 --no-install' '$SOURCE_FILE' && grep -q '只读扫描/预演不会自动安装软件' '$SOURCE_FILE'"
 check "两套引擎均使用主机名边界匹配函数" "[ \"\$(grep -c 'def _domain_boundary_hit' '$SOURCE_FILE')\" -eq 2 ]"

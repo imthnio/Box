@@ -10,7 +10,8 @@ ROOT="$WORK/rootfs"
 export BOX_WORKBUDDY_TEST_ROOT="$ROOT"
 export HOME="$ROOT/home"
 mkdir -p "$HOME" "$ROOT/Applications" "$ROOT/Users/Shared" "$ROOT/tmp"
-export DDY_INFINITE_USER="$(id -un)"
+DDY_INFINITE_USER="$(id -un)" || exit 1
+export DDY_INFINITE_USER
 unset DDY_INFINITE_NO_RESTART DDY_INFINITE_NO_WATCHER DDY_INFINITE_WATCH_TICK 2>/dev/null || true
 
 PASS=0
@@ -544,15 +545,15 @@ check "输出删除统计与复检通过" "grep -q '已删除 .*WorkBuddy' '$WOR
 check "彻底卸载 --yes 默认退出浏览器并清除相关 LocalStorage" "[ '$CLOSE_BROWSER_CALLS' -eq $((CLOSE_BROWSER_BEFORE + 1)) ] && grep -q '已清理浏览器网页登录数据' '$WORK/uninstall.out' && grep -q '已彻底清空 1 个 Chromium 配置档中含 WorkBuddy / CodeBuddy 痕迹的 LocalStorage 与 SessionStorage' '$WORK/uninstall.out' && grep -q '已清理 2 个 Shell 配置文件中的 WORKBUDDY_\* 环境变量/API 密钥行' '$WORK/uninstall.out'"
 check "复检输出明确包含 已安装 CLI、Shell 与浏览器登录账号" "grep -q '复检通过：未发现 WorkBuddy 应用、已安装 CLI' '$WORK/uninstall.out' && grep -q 'Shell 环境变量或浏览器网页登录账号残留' '$WORK/uninstall.out'"
 check "应用本体、~/Applications 副本、废纸篓副本全部删除" "[ ! -e '$ROOT/Applications/WorkBuddy.app' ] && [ ! -e '$HOME/Applications/WorkBuddy AI.app' ] && [ ! -e '$HOME/.Trash/WorkBuddy.app' ]"
-check "~/.workbuddy*（含 API/auth/项目/设置）全部删除" "[ ! -e '$W' ] && [ ! -e '$HOME/.workbuddy-key-fallback' ] && [ ! -e '$HOME/.workbuddy-key-fallback-dir' ]"
+check "家目录下的 .workbuddy*（含 API/auth/项目/设置）全部删除" "[ ! -e '$W' ] && [ ! -e '$HOME/.workbuddy-key-fallback' ] && [ ! -e '$HOME/.workbuddy-key-fallback-dir' ]"
 check "重装自动登录的根因已清除：CodeBuddyExtension 账号/令牌、~/.codebuddy 内置 CLI 数据、Logs/CodeBuddy 全部删除" "[ ! -e '$HOME/Library/Application Support/CodeBuddyExtension' ] && [ ! -e '$HOME/.codebuddy' ] && [ ! -e '$HOME/Library/Logs/CodeBuddy' ]"
 check "CrashReporter 中 WorkBuddy 崩溃报告删除，其它应用崩溃报告保留" "[ ! -e '$HOME/Library/Application Support/CrashReporter/WorkBuddy Computer Use_00000000-0000-0000-0000-000000000000.plist' ] && grep -q 'OTHER_CRASH_PLIST_KEEP' '$HOME/Library/Application Support/CrashReporter/UnrelatedApp_00000000.plist'"
 check "退出残留的 /tmp Unix 套接字被 unlink 删除" "[ ! -e '$ROOT/tmp/WorkBuddy.sock' ] && [ ! -S '$ROOT/tmp/WorkBuddy.sock' ]"
-check "~/WorkBuddy 项目目录全部删除" "[ ! -e '$HOME/WorkBuddy' ]"
+check "家目录下的 WorkBuddy 项目目录全部删除" "[ ! -e '$HOME/WorkBuddy' ]"
 for rel in "Application Support/com.tencent.workbuddy.mac" "Application Support/WorkBuddyPatcher" "Application Support/WorkBuddy" "Caches/com.tencent.workbuddy.mac" "HTTPStorages/com.tencent.workbuddy.mac" "WebKit/com.tencent.workbuddy.mac" "Containers/com.tencent.workbuddy.mac.WechatShare" "Application Scripts/com.tencent.workbuddy.mac.WechatShare" "Preferences/com.tencent.workbuddy.mac.plist" "Logs/WorkBuddy" "Saved Application State/com.tencent.workbuddy.mac.savedState" "LaunchAgents/com.fuwuqi.ddy-infinite-n.plist" "Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.tencent.workbuddy.mac.sfl4"; do
     if [ ! -e "$HOME/Library/$rel" ]; then PASS=$((PASS + 1)); else bad "Library 残留: $rel"; fi
 done
-ok "~/Library 下 WorkBuddy/com.tencent.workbuddy*/WorkBuddyPatcher/最近文稿/LaunchAgent 全部删除"
+ok "家目录下的 Library 下 WorkBuddy/com.tencent.workbuddy*/WorkBuddyPatcher/最近文稿/LaunchAgent 全部删除"
 check "Workbuddy开启无限N 工具缓存与状态在彻底卸载时删除" "[ ! -e '$HOME/.local/share/fuwuqi/ddy-infinite-n' ] && [ ! -e '$HOME/.local/state/fuwuqi/ddy-infinite-n' ]"
 check "临时套接字与 /Users/Shared 的 WorkBuddy 日志删除" "[ ! -e '$ROOT/tmp/workbuddy-sandbox-center-123' ] && [ ! -e '$ROOT/Users/Shared/WorkBuddyCrash.log' ]"
 check "macOS WebKit 沙箱临时目录（com.apple.WebKit.*+com.tencent.workbuddy.mac）全部删除" "[ ! -e '$ROOT/tmp/com.apple.WebKit.WebContent+com.tencent.workbuddy.mac' ] && [ ! -e '$ROOT/tmp/com.apple.WebKit.GPU+com.tencent.workbuddy.mac' ] && [ ! -e '$ROOT/tmp/com.apple.WebKit.Networking+com.tencent.workbuddy.mac' ] && [ ! -e '$ROOT/tmp/com.tencent.workbuddy.mac' ]"
@@ -766,7 +767,6 @@ printf 'rebuilt-by-webkit\n' > "$RETRY_TMP/container.plist"
 python3 - "$WORK/engine_retry.py" "$RETRY_HOME" "$ROOT" "$(id -un)" > "$WORK/uninstall-rebuild.out" 2>&1 <<'PYRETRY'
 import importlib.util
 import os
-import shutil
 import sys
 from pathlib import Path
 

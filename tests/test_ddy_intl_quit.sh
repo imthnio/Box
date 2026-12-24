@@ -16,7 +16,8 @@ check() { if eval "$2"; then ok "$1"; else bad "$1${3:+ -- $3}"; fi; }
 bash -n "$SOURCE_FILE" || { echo "install.sh syntax error"; exit 1; }
 export HOME="$WORK/home"
 mkdir -p "$HOME/Applications"
-export DDY_INFINITE_USER="$(id -un)"
+DDY_INFINITE_USER="$(id -un)" || exit 1
+export DDY_INFINITE_USER
 
 # shellcheck source=/dev/null
 source "$SOURCE_FILE"

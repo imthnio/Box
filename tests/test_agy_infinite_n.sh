@@ -18,7 +18,8 @@ bash -n "$SOURCE_FILE" || { echo "install.sh syntax error"; exit 1; }
 
 export HOME="$WORK/home"
 mkdir -p "$HOME"
-export AGY_INFINITE_USER="$(id -un)"
+AGY_INFINITE_USER="$(id -un)" || exit 1
+export AGY_INFINITE_USER
 export AGY_INFINITE_MIN_AGY_BYTES=16
 unset AGY_INFINITE_REPO AGY_INFINITE_REF AGY_INFINITE_HOME AGY_INFINITE_STATE AGY_INFINITE_NODE AGY_INFINITE_NO_AUTO_UPDATE 2>/dev/null || true
 
@@ -39,6 +40,15 @@ manage_agy_infinite_n --help > "$WORK/help.out" 2>&1
 check "--help 返回 0 并显示用法" "[ $? -eq 0 ] && grep -q '反重力无限N ——' '$WORK/help.out' && grep -q 'fuwuqi agy-n --force' '$WORK/help.out'"
 manage_agy_infinite_n --definitely-unknown > "$WORK/unknown.out" 2>&1
 check "未知参数返回 2" "[ $? -eq 2 ] && grep -q '未知参数' '$WORK/unknown.out'"
+
+# 模拟父进程为 root、子进程为目标用户。管道内必须能加载原脚本且只执行指定动作。
+(
+    target="$(id -un)"
+    id() { if [ "$1" = "-un" ]; then echo simulated-parent; else command id "$@"; fi; }
+    agy_inf_as_user() { shift 2; "$@"; }
+    agy_inf_dispatch status "$target" "$HOME"
+) > "$WORK/dispatch.out" 2>&1
+check "跨用户子进程接收脚本并按指定 HOME 查询" "[ $? -eq 0 ] && grep -Fq '$HOME/.local/share/agarmor/kit' '$WORK/dispatch.out'"
 
 echo "== 版本解析与状态文件 =="
 FIX="$WORK/fixture"
@@ -79,24 +89,26 @@ check "不存在的源码目录返回非零" "! agy_inf_source_version '$WORK/no
 check "完整夹具通过源码结构校验" "agy_inf_source_valid '$FIX'"
 rm -f "$FIX/src/layers/cli.mjs"
 check "缺关键文件时源码校验失败" "! agy_inf_source_valid '$FIX'"
-git_check_dummy=1
-cp "$WORK/fixture/package.json" "$WORK/package-check.json"
 check "状态目录随 HOME 隔离" "[ \"\$(agy_inf_state_dir '$HOME')\" = '$HOME/.local/state/agarmor-infinite-n' ]"
 check "运行根目录默认 ~/.local/share/agarmor" "[ \"\$(agy_inf_root '$HOME')\" = '$HOME/.local/share/agarmor' ]"
 
-AGY_INFINITE_VER=3.9.9
 ag_inf_commit_a="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 ag_inf_commit_b="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 ag_inf_commit_c="cccccccccccccccccccccccccccccccccccccccc"
 ag_inf_commit_d="dddddddddddddddddddddddddddddddddddddddd"
 ag_inf_commit_e="eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 ag_inf_commit_f="ffffffffffffffffffffffffffffffffffffffff"
+mkdir -p "$HOME/.local/bin"
+check "没有真实 CLI 时禁止写入已部署状态" "! agy_inf_write_state '$HOME' 3.9.9 3.9.9 '$ag_inf_commit_a' deployed"
+cp "$FIX/package.json" "$HOME/.local/bin/agy.real"
 agy_inf_write_state "$HOME" "3.9.9" "3.9.9" "$ag_inf_commit_a" "deployed"
 STATE_FILE="$(agy_inf_state_dir "$HOME")/state"
 check "状态记录已部署版本与提交" "grep -q '^INSTALLED_VERSION=3.9.9$' '$STATE_FILE' && grep -q '^DEPLOYED_COMMIT=$ag_inf_commit_a$' '$STATE_FILE' && grep -q '^LAST_RESULT=deployed$' '$STATE_FILE'"
 agy_inf_write_state "$HOME" "3.9.9" "3.9.9" "$ag_inf_commit_b" "failed"
 check "失败状态记录 failed 但不覆盖上次成功部署提交" "grep -q '^LAST_RESULT=failed$' '$STATE_FILE' && grep -q '^DEPLOYED_COMMIT=$ag_inf_commit_a$' '$STATE_FILE' && grep -q '^UPSTREAM_COMMIT=$ag_inf_commit_b$' '$STATE_FILE'"
 agy_inf_write_state "$HOME" "3.9.9" "3.9.9" "$ag_inf_commit_a" "deployed"
+
+rm -f "$HOME/.local/bin/agy.real"
 
 echo "== CLI-only 兼容补丁（真实 Python，隔离夹具） =="
 # 恢复缺失的 cli.mjs 供后续补丁与编排使用
@@ -138,7 +150,7 @@ chmod 755 "$FRESH/.local/bin/agy"
 ORIG_SUM="$(shasum "$FRESH/.local/bin/agy" | awk '{print $1}')"
 agy_inf_ensure_layout "$FRESH" "$(id -un)" > "$WORK/layout.out" 2>&1
 check "直装 agy 被改名为 agy.real 并保留原件备份" "[ -f '$FRESH/.local/bin/agy.real' ] && [ -f '$FRESH/agy.original.bak' ] && [ \"\$(shasum '$FRESH/agy.original.bak' | awk '{print \$1}')\" = '$ORIG_SUM' ] && [ \"\$(shasum '$FRESH/.local/bin/agy.real' | awk '{print \$1}')\" = '$ORIG_SUM' ]"
-check "~/.local/bin/agy 变为可执行薄 wrapper" "[ -x '$FRESH/.local/bin/agy' ] && grep -q '^#!/bin/sh$' '$FRESH/.local/bin/agy' && grep -q 'agarmor agy wrapper' '$FRESH/.local/bin/agy' && grep -q 'AGY_CLI_DISABLE_AUTO_UPDATE=1' '$FRESH/.local/bin/agy' && grep -q 'AGY_INFINITE_N_ACTIVE=1' '$FRESH/.local/bin/agy' && grep -q 'divert start' '$FRESH/.local/bin/agy' && grep -q 'exec \"\$HOME/.local/bin/agy.real\" \"\$@\"' '$FRESH/.local/bin/agy'"
+check "家目录下的 .local/bin/agy 变为可执行薄 wrapper" "[ -x '$FRESH/.local/bin/agy' ] && grep -q '^#!/bin/sh$' '$FRESH/.local/bin/agy' && grep -q 'agarmor agy wrapper' '$FRESH/.local/bin/agy' && grep -q 'AGY_CLI_DISABLE_AUTO_UPDATE=1' '$FRESH/.local/bin/agy' && grep -q 'AGY_INFINITE_N_ACTIVE=1' '$FRESH/.local/bin/agy' && grep -q 'divert start' '$FRESH/.local/bin/agy' && grep -q 'exec \"\$HOME/.local/bin/agy.real\" \"\$@\"' '$FRESH/.local/bin/agy'"
 check "wrapper 不经过 bash，不注册 launchd" "! grep -q '/bin/bash\|launchctl\|KeepAlive' '$FRESH/.local/bin/agy'"
 HOME="$FRESH" "$FRESH/.local/bin/agy" --version > "$WORK/wrap-run.out" 2>&1
 check "wrapper 正确转发到 agy.real" "grep -q '^fake-agy-original --version$' '$WORK/wrap-run.out'"
@@ -171,7 +183,7 @@ agy_inf_fetch_snapshot() {
 }
 agy_inf_install_verify() {
     INSTALL_CALLS=$((INSTALL_CALLS + 1))
-    [ "$FAIL_INSTALL" = "1" ] && { printf 'fixture install failure\n' >> "$5"; return 1; }
+    [ "$FAIL_INSTALL" = "1" ] && { printf 'damaged' > "$1/.local/bin/agy.real"; printf 'fixture install failure\n' >> "$5"; return 1; }
     return 0
 }
 agy_inf_stop_proxy() { STOP_CALLS=$((STOP_CALLS + 1)); return 0; }
@@ -277,6 +289,64 @@ FRESH_FAIL_RC=$?
 FAIL_INSTALL=0
 check "全新安装失败：还原直装 agy、移除 wrapper 与 kit" "[ '$FRESH_FAIL_RC' -ne 0 ] && [ -f '$FRESH2/.local/bin/agy' ] && [ ! -f '$FRESH2/.local/bin/agy.real' ] && ! grep -q 'agarmor agy wrapper' '$FRESH2/.local/bin/agy' && [ \"\$(shasum '$FRESH2/.local/bin/agy' | awk '{print \$1}')\" = '$FRESH2_SUM' ] && [ ! -d '$FRESH2/.local/share/agarmor/kit' ]"
 
+echo "== CLI 升级后同一上游提交必须重新校验 =="
+UPSTREAM_VER="4.0.0"; UPSTREAM_COMMIT="$ag_inf_commit_c"; UPSTREAM_KIT="$WORK/upstream-v2"
+UPGRADE="$WORK/upgrade"
+mkdir -p "$UPGRADE"
+cp -R "$HOME/." "$UPGRADE/"
+U_STATE="$UPGRADE/.local/state/agarmor-infinite-n/state"
+U_REAL="$UPGRADE/.local/bin/agy.real"
+U_ENTRY="$UPGRADE/.local/bin/agy"
+OLD_SIZE="$(agy_inf_state_get AGY_REAL_SIZE "$U_STATE")"
+printf '#!/bin/sh\necho 1.6.3\n' > "$U_REAL"
+cp "$U_REAL" "$WORK/expected-163"
+BEFORE_SNAP=$SNAP_CALLS; BEFORE_INST=$INSTALL_CALLS
+FAIL_INSTALL=1
+HOME="$UPGRADE" manage_agy_infinite_n > "$WORK/retry-fail.out" 2>&1
+RETRY_RC=$?
+FAIL_INSTALL=0
+if [ "$RETRY_RC" -ne 0 ] && [ "$INSTALL_CALLS" -eq $((BEFORE_INST+1)) ] &&
+   cmp -s "$U_REAL" "$WORK/expected-163" && agy_inf_is_wrapper "$U_ENTRY" &&
+   [ "$(agy_inf_state_get AGY_REAL_SIZE "$U_STATE")" = "$OLD_SIZE" ] &&
+   [ "$(agy_inf_state_get LAST_RESULT "$U_STATE")" = failed ]; then
+    ok "校验失败恢复用户刚更新的 CLI，保留上次成功指纹"
+else
+    bad "失败后 CLI 或指纹不正确"
+fi
+FAIL_FETCH=1
+if HOME="$UPGRADE" manage_agy_infinite_n > "$WORK/retry-ok.out" 2>&1 &&
+   [ "$INSTALL_CALLS" -eq $((BEFORE_INST+2)) ] && [ "$SNAP_CALLS" -eq "$BEFORE_SNAP" ] &&
+   agy_inf_current "$UPGRADE" "$U_STATE" "$ag_inf_commit_c"; then
+    ok "离线复用缓存重新校验 1.6.3，成功后更新指纹"
+else
+    bad "离线校验失败"
+fi
+FAIL_FETCH=0
+printf '\n# new binary\n' >> "$U_REAL"
+if HOME="$UPGRADE" agy_inf_auto_update_if_installed > "$WORK/patrol.out" 2>&1 &&
+   [ "$INSTALL_CALLS" -eq $((BEFORE_INST+3)) ] && [ "$SNAP_CALLS" -eq "$BEFORE_SNAP" ]; then
+    ok "上游未变时菜单巡检仍识别 agy.real 变化"
+else
+    bad "巡检漏掉 CLI 变化"
+fi
+cp "$WORK/expected-163" "$U_ENTRY"
+if HOME="$UPGRADE" manage_agy_infinite_n > "$WORK/new-entry.out" 2>&1 &&
+   cmp -s "$U_REAL" "$WORK/expected-163" && agy_inf_is_wrapper "$U_ENTRY" &&
+   [ "$INSTALL_CALLS" -eq $((BEFORE_INST+4)) ]; then
+    ok "更新器覆盖 agy 时采用新版入口，保留原备份"
+else
+    bad "新版入口被丢弃"
+fi
+FAIL_SNAP=1
+cp "$WORK/expected-163" "$U_ENTRY"
+if ! HOME="$UPGRADE" manage_agy_infinite_n --force > "$WORK/no-snapshot.out" 2>&1 &&
+   cmp -s "$U_ENTRY" "$WORK/expected-163"; then
+    ok "下载失败不覆盖 CLI 入口"
+else
+    bad "下载失败仍改写入口"
+fi
+FAIL_SNAP=0
+
 echo "== 卸载：停止代理、还原直装 agy、清理运行目录 =="
 manage_agy_infinite_n --uninstall > "$WORK/uninstall.out" 2>&1
 UN_RC=$?
@@ -328,6 +398,9 @@ check "本地代理失效/不可达：不显示 N" "grep -q '^ *Google AI Pro | 
 sl_write_state "$((SL_SIZE + 1))" "$SL_MTIME"
 HOME="$SL_HOME" NO_COLOR=1 AGY_INFINITE_N_ACTIVE=1 /usr/bin/python3 "$WORK/sl_render.py" "$SL_SCRIPT" 1 1 "$SL_PAYLOAD" > "$WORK/sl-fingerprint.out" 2>&1
 check "agy.real 被替换/改动导致指纹不一致：不显示 N" "! grep -q '^ *N ' '$WORK/sl-fingerprint.out'"
+printf 'DEPLOYED_COMMIT=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nLAST_RESULT=failed\nAGY_REAL_SIZE=%s\nAGY_REAL_MTIME=%s\n' "$SL_SIZE" "$SL_MTIME" > "$SL_HOME/.local/state/agarmor-infinite-n/state"
+HOME="$SL_HOME" NO_COLOR=1 AGY_INFINITE_N_ACTIVE=1 /usr/bin/python3 "$WORK/sl_render.py" "$SL_SCRIPT" 1 1 "$SL_PAYLOAD" > "$WORK/sl-old-fail.out" 2>&1
+check "保留旧提交但最近一次部署失败时隐藏 N" "grep -q '^ *Google AI Pro | ' '$WORK/sl-old-fail.out' && ! grep -q '^ *N ' '$WORK/sl-old-fail.out'"
 printf 'DEPLOYED_COMMIT=\nLAST_RESULT=failed\nAGY_REAL_SIZE=%s\nAGY_REAL_MTIME=%s\n' "$SL_SIZE" "$SL_MTIME" > "$SL_HOME/.local/state/agarmor-infinite-n/state"
 HOME="$SL_HOME" NO_COLOR=1 AGY_INFINITE_N_ACTIVE=1 /usr/bin/python3 "$WORK/sl_render.py" "$SL_SCRIPT" 1 1 "$SL_PAYLOAD" > "$WORK/sl-failed.out" 2>&1
 check "没有成功部署提交记录时不显示 N" "! grep -q '^ *N ' '$WORK/sl-failed.out'"

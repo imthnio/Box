@@ -1,4 +1,5 @@
 """菜单 11 离线回归。伪终端驱动真实交互，只在临时 HOME 中模拟下载和安装。"""
+import json
 import os
 from pathlib import Path
 import pty
@@ -90,6 +91,33 @@ class CodexInstall(unittest.TestCase):
         self.assertIn("codex-cli 1.2.3", output)
         self.assertIn("/.local/bin/codex login", output)
         self.assertIn(str(self.home / ".local/bin/codex"), self.config.read_text())
+
+    def merge_key(self, original, expected_status):
+        self.install(".codex/auth.json", original)
+        auth = self.home / ".codex/auth.json"
+        result = subprocess.run(
+            ["bash", "-c", 'source ./install.sh; codex_merge_auth python3 "$1"', "box", str(auth)],
+            cwd=ROOT, input="fixture-value", text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, expected_status, result.stderr)
+        self.assertNotIn("fixture-value", result.stdout + result.stderr)
+        return auth
+
+    def test_key_merge_preserves_fields_and_permissions(self):
+        auth = self.merge_key('{"retained": "yes"}', 0)
+        self.assertEqual(json.loads(auth.read_text()), {"retained": "yes", "OPENAI_API_KEY": "fixture-value"})
+        self.assertEqual(auth.stat().st_mode & 0o777, 0o600)
+
+    def test_invalid_auth_is_not_replaced(self):
+        for raw in ["[1,2]", "{broken"]:
+            with self.subTest(raw=raw):
+                self.assertEqual(self.merge_key(raw, 1).read_text(), raw)
+
+    def test_missing_model_does_not_shift_provider(self):
+        self.install(".codex/config.toml", 'model_provider = "fixture-provider"\n')
+        output = self.menu("retry", answers="\n0\n0\n0\n\n\n")
+        self.assertIn("当前模型：默认", output)
+        self.assertIn("模型提供商：fixture-provider", output)
 
     def test_retry_after_config_only_install(self):
         self.install(".codex/config.toml", '# existing\nmodel = "local-model"\n')
