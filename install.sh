@@ -19446,6 +19446,7 @@ agy_inf_source_valid() {
 }
 
 # 给上游快照打 CLI-only 兼容补丁（幂等）：直装 ~/.local/bin/agy 可被发现；无桌面版时回退最新画像。
+# 兼容上游 v3.5 的逐项候选写法与 v3.6+ 的 names/dirs 循环写法（后者已内置 'agy' 候选，无需再插入）。
 agy_inf_patch_source() {
     local dir="$1" py="${2:-python3}"
     "$py" - "$dir" <<'AGY_INF_PATCH_PY'
@@ -19459,44 +19460,117 @@ prof_path = root / "src/host/profile.mjs"
 if not cli_path.is_file() or not prof_path.is_file():
     raise SystemExit("compat-patch: missing src/layers/cli.mjs or src/host/profile.mjs")
 
+
+def fn_block(text, marker):
+    """定位顶层函数并返回 (start, end)；先配对参数括号，再配对函数体花括号（跳过字符串与注释）。"""
+    start = text.find(marker)
+    if start < 0:
+        return None
+    n = len(text)
+
+    def skip_string(j, q):
+        j += 1
+        while j < n and text[j] != q:
+            if text[j] == "\\":
+                j += 1
+            j += 1
+        return j + 1
+
+    def skip_comment(j):
+        if text[j + 1] == "/":
+            k = text.find("\n", j)
+            return n if k < 0 else k
+        k = text.find("*/", j + 2)
+        return n if k < 0 else k + 2
+
+    i = text.find("(", start)
+    if i < 0:
+        return None
+    depth = 0
+    j = i
+    while j < n:
+        ch = text[j]
+        if ch in "'\"`":
+            j = skip_string(j, ch)
+            continue
+        if ch == "/" and j + 1 < n and text[j + 1] in "/*":
+            j = skip_comment(j)
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    if j >= n:
+        return None
+    b = text.find("{", j)
+    if b < 0:
+        return None
+    depth = 0
+    j = b
+    while j < n:
+        ch = text[j]
+        if ch in "'\"`":
+            j = skip_string(j, ch)
+            continue
+        if ch == "/" and j + 1 < n and text[j + 1] in "/*":
+            j = skip_comment(j)
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return (start, j + 1)
+        j += 1
+    return None
+
+
 cli = cli_path.read_text(encoding="utf-8")
-if "join(HOME, '.local', 'bin', 'agy')," not in cli:
-    if "join(HOME, '.local', 'bin', 'agy.real')" not in cli or "cliTargets" not in cli:
+covered = re.search(r"join\(HOME,[ \t]*['\"]\.local['\"],[ \t]*['\"]bin['\"],[ \t]*['\"]agy['\"]\)", cli)
+if not covered:
+    span = fn_block(cli, "export function cliTargets(")
+    if not span:
         raise SystemExit("compat-patch: upstream cliTargets layout changed")
-    pat = re.compile(r"^([ \t]*join\(HOME,[ \t]*['\"]\.local['\"],[ \t]*['\"]bin['\"],[ \t]*['\"]agy\.real['\"]\),[ \t]*)$", re.M)
-    m = pat.search(cli)
-    if not m:
-        raise SystemExit("compat-patch: cannot locate agy.real candidate line")
-    line = m.group(1)
-    indent = line[:len(line) - len(line.lstrip())]
-    cli = cli[:m.end()] + "\n" + indent + "join(HOME, '.local', 'bin', 'agy')," + cli[m.end():]
-    cli_path.write_text(cli, encoding="utf-8")
+    block = cli[span[0]:span[1]]
+    # 上游 v3.6+ 用 names 列表（已含 'agy'）统一遍历 ~/.local/bin 与 ~/.gemini/bin，无需再插入候选
+    if not re.search(r"['\"]agy\.real['\"][ \t]*,[ \t]*['\"]agy['\"]", cli):
+        pat = re.compile(r"^([ \t]*join\(HOME,[ \t]*['\"]\.local['\"],[ \t]*['\"]bin['\"],[ \t]*['\"]agy\.real['\"]\),[ \t]*)$", re.M)
+        m = pat.search(block)
+        if not m:
+            raise SystemExit("compat-patch: upstream cliTargets layout changed")
+        line = m.group(1)
+        indent = line[:len(line) - len(line.lstrip())]
+        pos = span[0] + m.end()
+        cli = cli[:pos] + "\n" + indent + "join(HOME, '.local', 'bin', 'agy')," + cli[pos:]
+        cli_path.write_text(cli, encoding="utf-8")
 
 prof = prof_path.read_text(encoding="utf-8")
 if "CLI-only 安装" not in prof:
-    old = (
-        "export function loadProfile(cfg, version = null, { autoAdapt = false, saveAdapted = true } = {}) {\n"
-        "  const v = version || hostVersion(cfg.hostRoot)\n"
-        "  if (!v) return { ok: false, error: 'host-version-unknown' }\n"
-    )
-    new = (
-        "export function loadProfile(cfg, version = null, { autoAdapt = false, saveAdapted = true } = {}) {\n"
-        "  let v = version || hostVersion(cfg.hostRoot)\n"
-        "  // CLI-only 安装（没有 Antigravity.app）：读不到宿主版本时回退到仓库内最新画像（L6 agy CLI 层使用）\n"
-        "  if (!v) {\n"
-        "    const newest = listProfiles(cfg).slice().sort((a, b) => cmpVer(b, a))[0]\n"
-        "    if (newest) v = newest\n"
-        "  }\n"
-        "  if (!v) return { ok: false, error: 'host-version-unknown' }\n"
-    )
-    if old not in prof:
-        # 上游若已自行支持 CLI-only（loadProfile 中已经回退最新画像），则不再重复打补丁
-        start = prof.find("export function loadProfile(")
-        block = prof[start:start + 1600] if start >= 0 else ""
-        if not ("newest" in block and "listProfiles(cfg)" in block):
+    span = fn_block(prof, "export function loadProfile(")
+    if not span:
+        raise SystemExit("compat-patch: upstream loadProfile layout changed")
+    block = prof[span[0]:span[1]]
+    # 上游若已自行支持 CLI-only（loadProfile 中已经回退最新画像），则不再重复打补丁
+    if not ("newest" in block and "listProfiles(cfg)" in block):
+        pat = re.compile(r"^([ \t]*)(?:const|let)[ \t]+v[ \t]*=[ \t]*version[ \t]*\|\|[ \t]*hostVersion\(cfg\.hostRoot\)[ \t]*$", re.M)
+        m = pat.search(block)
+        if not m:
             raise SystemExit("compat-patch: upstream loadProfile layout changed")
-    else:
-        prof = prof.replace(old, new, 1)
+        indent = m.group(1)
+        repl = (
+            indent + "let v = version || hostVersion(cfg.hostRoot)\n"
+            + indent + "// CLI-only 安装（没有 Antigravity.app）：读不到宿主版本时回退到仓库内最新画像（L6 agy CLI 层使用）\n"
+            + indent + "if (!v) {\n"
+            + indent + "  const newest = listProfiles(cfg).slice().sort((a, b) => cmpVer(b, a))[0]\n"
+            + indent + "  if (newest) v = newest\n"
+            + indent + "}"
+        )
+        pos = span[0] + m.start()
+        end = span[0] + m.end()
+        prof = prof[:pos] + repl + prof[end:]
         prof_path.write_text(prof, encoding="utf-8")
 AGY_INF_PATCH_PY
 }
@@ -19709,13 +19783,50 @@ agy_inf_start_proxy() {
     return 1
 }
 
+# 判断 verify --json 结果是否属于「已装甲且校验干净、env 已对齐，仅缺原件库备份」
+agy_inf_verify_only_missing_original() {
+    local node="$1" json="$2"
+    printf '%s' "$json" | "$node" -e '
+let s = ""
+process.stdin.on("data", (d) => { s += d })
+process.stdin.on("end", () => {
+  let j
+  try { j = JSON.parse(s) } catch { process.exit(1) }
+  const cli = j && j.layers && j.layers.cli
+  const rows = cli && Array.isArray(cli.rows) ? cli.rows : []
+  if (!rows.length) process.exit(1)
+  if (!rows.every((r) => r && r.armored && r.clean)) process.exit(1)
+  if (cli.env && cli.env.pending) process.exit(1)
+  if (rows.every((r) => r.hasOrig)) process.exit(1)
+  process.exit(0)
+})' >/dev/null 2>&1
+}
+
 # 实际调用上游 agarmor：安装 L6 并 verify。测试可替换本函数。
+# 旧版装甲的原件库（~/agarmor/host-backups）或 ~/agy.original.bak 被清理后，上游会因缺原件拒绝 noop；
+# 此时若二进制已装甲且校验干净（仅缺原件备份），沿用现有装甲继续部署，避免升级卡死。
 agy_inf_install_verify() {
     local home="$1" user="$2" node="$3" kit="$4" log="$5"
-    {
-        agy_inf_as_user "$user" "$home" "$node" "$kit/bin/agarmor.mjs" install --layer=cli --apply \
-            && agy_inf_as_user "$user" "$home" "$node" "$kit/bin/agarmor.mjs" verify --layer=cli
-    } >>"$log" 2>&1
+    local out="" json="" rc=0
+    out="$(agy_inf_as_user "$user" "$home" "$node" "$kit/bin/agarmor.mjs" install --layer=cli --apply 2>&1)" || rc=$?
+    printf '%s\n' "$out" >>"$log"
+    if [ "$rc" -ne 0 ]; then
+        case "$out" in
+            *"已装甲但原件库缺原件"*) ;;
+            *) return "$rc" ;;
+        esac
+        json="$(agy_inf_as_user "$user" "$home" "$node" "$kit/bin/agarmor.mjs" verify --layer=cli --json 2>>"$log")" || true
+        printf '%s\n' "$json" >>"$log"
+        if agy_inf_verify_only_missing_original "$node" "$json"; then
+            say_warn "当前 agy 已被旧版装甲且校验干净，但原件备份库缺失（~/agarmor/host-backups 与 ~/agy.original.bak）；已沿用现有装甲继续部署。"
+            say_warn "如需恢复一键回滚能力，请重新安装 Antigravity CLI 后再运行本功能。"
+            return 0
+        fi
+        return "$rc"
+    fi
+    out="$(agy_inf_as_user "$user" "$home" "$node" "$kit/bin/agarmor.mjs" verify --layer=cli 2>&1)" || rc=$?
+    printf '%s\n' "$out" >>"$log"
+    return "$rc"
 }
 
 # 确保底部自定义状态栏启用「反重力无限N」的 N 标志（仅在装甲真实部署时显示）

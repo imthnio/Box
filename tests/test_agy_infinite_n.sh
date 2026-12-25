@@ -142,6 +142,73 @@ PYBAD
 agy_inf_patch_source "$WORK/bad-fixture" python3 > "$WORK/bad.out" 2>&1
 check "上游结构变化时补丁明确失败（不静默错改）" "[ $? -ne 0 ] && grep -q 'compat-patch:' '$WORK/bad.out'"
 
+# 上游 v3.6+：cliTargets 改为 names/dirs 循环（已内置 'agy' 候选），只补 loadProfile，不重复插入
+V36="$WORK/v36-fixture"
+cp -R "$FIX" "$V36"
+cat > "$V36/src/layers/cli.mjs" <<'EOF'
+export function cliTargets() {
+  const names = IS_WIN ? ['agy.real.exe', 'agy.exe', 'agy.real', 'agy'] : ['agy.real', 'agy']
+  const dirs = [join(HOME, '.local', 'bin'), join(HOME, '.gemini', 'bin')]
+  const cands = []
+  for (const d of dirs) for (const n of names) cands.push(join(d, n))
+  return cands
+}
+EOF
+V36_CLI_SUM="$(shasum "$V36/src/layers/cli.mjs" | awk '{print $1}')"
+agy_inf_patch_source "$V36" python3 > "$WORK/v36.out" 2>&1
+check "上游 v3.6+ names/dirs 布局补丁成功" "[ $? -eq 0 ]"
+check "上游 v3.6+ 已内置 agy 候选：不改 cli.mjs、不重复插入" "[ \"\$(shasum '$V36/src/layers/cli.mjs' | awk '{print \$1}')\" = '$V36_CLI_SUM' ] && ! grep -q \"join(HOME, '.local', 'bin', 'agy'),\" '$V36/src/layers/cli.mjs'"
+check "上游 v3.6+ 仍补齐 loadProfile 回退" "grep -q 'CLI-only 安装' '$V36/src/host/profile.mjs' && grep -q 'if (newest) v = newest' '$V36/src/host/profile.mjs'"
+agy_inf_patch_source "$V36" python3 >/dev/null 2>&1
+check "上游 v3.6+ 重复打补丁幂等" "[ \"\$(grep -c 'CLI-only 安装' '$V36/src/host/profile.mjs')\" = 1 ] && [ \"\$(shasum '$V36/src/layers/cli.mjs' | awk '{print \$1}')\" = '$V36_CLI_SUM' ]"
+BADCLI="$WORK/badcli-fixture"
+cp -R "$FIX" "$BADCLI"
+printf 'export function cliTargets() { return [] }\n' > "$BADCLI/src/layers/cli.mjs"
+agy_inf_patch_source "$BADCLI" python3 > "$WORK/badcli.out" 2>&1
+check "cliTargets 结构变化时补丁明确失败" "[ $? -ne 0 ] && grep -q 'compat-patch: upstream cliTargets layout changed' '$WORK/badcli.out'"
+
+echo "== 已装甲但原件库缺失：沿用现有装甲继续部署 =="
+if command -v node >/dev/null 2>&1; then
+    NO_ORIG_NODE="$(command -v node)"
+    check "仅缺原件库的 verify JSON 被识别" "agy_inf_verify_only_missing_original '$NO_ORIG_NODE' '{\"layers\":{\"cli\":{\"clean\":false,\"rows\":[{\"clean\":true,\"armored\":true,\"hasOrig\":false}],\"env\":{\"pending\":0}}}}'"
+    check "有原件时不算缺原件" "! agy_inf_verify_only_missing_original '$NO_ORIG_NODE' '{\"layers\":{\"cli\":{\"clean\":true,\"rows\":[{\"clean\":true,\"armored\":true,\"hasOrig\":true}],\"env\":{\"pending\":0}}}}'"
+    check "装甲不干净时不放过" "! agy_inf_verify_only_missing_original '$NO_ORIG_NODE' '{\"layers\":{\"cli\":{\"clean\":false,\"rows\":[{\"clean\":false,\"armored\":true,\"hasOrig\":false}],\"env\":{\"pending\":0}}}}'"
+    check "env 未对齐时不放过" "! agy_inf_verify_only_missing_original '$NO_ORIG_NODE' '{\"layers\":{\"cli\":{\"clean\":false,\"rows\":[{\"clean\":true,\"armored\":true,\"hasOrig\":false}],\"env\":{\"pending\":1}}}}'"
+    check "非 JSON 输出不放过" "! agy_inf_verify_only_missing_original '$NO_ORIG_NODE' 'cli(agy): DIRTY'"
+    NO_ORIG_KIT="$WORK/no-orig-kit"
+    mkdir -p "$NO_ORIG_KIT/bin"
+    cat > "$NO_ORIG_KIT/bin/agarmor.mjs" <<'EOF'
+const args = process.argv.slice(2)
+const mode = process.env.NO_ORIG_MODE || 'missing'
+if (args[0] === 'install') {
+  if (mode === 'ok') { console.log('OK    全部已对齐'); process.exit(0) }
+  console.log('WARN  cli: /x/agy.real 已装甲但原件库缺原件，跳过（先回滚或补原件）')
+  process.exit(3)
+}
+if (args.includes('--json')) {
+  const rows = mode === 'dirty'
+    ? [{ file: '/x/agy.real', clean: false, armored: true, hasOrig: false, reasons: ['residual:x'] }]
+    : [{ file: '/x/agy.real', clean: true, armored: true, hasOrig: false, reasons: [] }]
+  console.log(JSON.stringify({ version: '2.42.0', layers: { cli: { clean: false, targets: 1, rows, env: { pending: 0, notes: [] } } } }))
+  process.exit(3)
+}
+if (mode === 'ok') { console.log('cli(agy): clean  目标=1  已装甲=1  env=ok'); process.exit(0) }
+console.log('cli(agy): DIRTY  目标=1  已装甲=1  env=ok')
+process.exit(3)
+EOF
+    NO_ORIG_HOME="$WORK/no-orig-home"
+    mkdir -p "$NO_ORIG_HOME/.local/bin"
+    NO_ORIG_LOG="$WORK/no-orig.log"; : > "$NO_ORIG_LOG"
+    NO_ORIG_MODE=missing agy_inf_install_verify "$NO_ORIG_HOME" "$(id -un)" "$NO_ORIG_NODE" "$NO_ORIG_KIT" "$NO_ORIG_LOG" > "$WORK/no-orig.out" 2>&1
+    check "已装甲仅缺原件：视为部署成功并提示" "[ $? -eq 0 ] && grep -q '沿用现有装甲继续部署' '$WORK/no-orig.out' && grep -q '已装甲但原件库缺原件' '$NO_ORIG_LOG' && grep -q 'hasOrig' '$NO_ORIG_LOG'"
+    NO_ORIG_MODE=dirty agy_inf_install_verify "$NO_ORIG_HOME" "$(id -un)" "$NO_ORIG_NODE" "$NO_ORIG_KIT" "$NO_ORIG_LOG" > "$WORK/no-orig-dirty.out" 2>&1
+    check "已装甲但不干净：仍然失败，不误判" "[ $? -ne 0 ] && ! grep -q '沿用现有装甲继续部署' '$WORK/no-orig-dirty.out'"
+    NO_ORIG_MODE=ok agy_inf_install_verify "$NO_ORIG_HOME" "$(id -un)" "$NO_ORIG_NODE" "$NO_ORIG_KIT" "$NO_ORIG_LOG" > "$WORK/no-orig-ok.out" 2>&1
+    check "正常 install + verify 路径不受影响" "[ $? -eq 0 ] && ! grep -q '沿用现有装甲继续部署' '$WORK/no-orig-ok.out'"
+else
+    echo "  SKIP 未找到 node，跳过 verify JSON 判定测试"
+fi
+
 echo "== wrapper / 原始备份布局 =="
 FRESH="$WORK/fresh-layout"
 mkdir -p "$FRESH/.local/bin"
