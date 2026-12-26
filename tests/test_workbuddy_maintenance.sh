@@ -45,7 +45,7 @@ wbx_close_browsers() { CLOSE_BROWSER_CALLS=$((CLOSE_BROWSER_CALLS + 1)); return 
 
 echo "== 构建隔离 WorkBuddy 全量痕迹夹具 =="
 W="$HOME/.workbuddy"
-mkdir -p "$W"/{projects/Users-test-WorkBuddy-demo,sessions,workspace/sessions/demo,file-history/demo,changes-detail/demo,changes-index,user-display,file-tree-manifests/trees,plans,memory,shell-snapshots,attachment-staging,editor-sdk-backup/editor-backups-v1,editor-sdk-static-cache,audit-log,logs/database,cache/conversation-product-spill,app/data,app/attachment-staging,app/CodeCache,app/Crashpad/pending,app/cache/experts,app/session/Cache/Cache_Data,app/session/'Code Cache',app/session/GPUCache,app/session/DawnGraphiteCache,app/session/DawnWebGPUCache,app/session/'Shared Dictionary',app/session/'Session Storage',app/session/'Service Worker',app/session/blob_storage,app/session/'Local Storage'/leveldb,plugins,skills/my-skill,wb-patcher-guard,auth,storage/user-demo/global,user-demo-personal,appearance-resources/theme-demo}
+mkdir -p "$W"/{projects/Users-test-WorkBuddy-demo,sessions,workspace/sessions/demo,file-history/demo,changes-detail/demo,changes-index,user-display,file-tree-manifests/trees,plans,memory,shell-snapshots,attachment-staging,editor-sdk-backup/editor-backups-v1,editor-sdk-static-cache,audit-log,logs/database,cache/conversation-product-spill,artifact-index,blobs/ab,knowledge-upload-tmp,app/data,app/attachment-staging,app/CodeCache,app/Crashpad/pending,app/cache/experts,app/session/Cache/Cache_Data,app/session/'Code Cache',app/session/GPUCache,app/session/DawnGraphiteCache,app/session/DawnWebGPUCache,app/session/'Shared Dictionary',app/session/'Session Storage',app/session/'Service Worker',app/session/blob_storage,app/session/'Local Storage'/leveldb,plugins,skills/my-skill,wb-patcher-guard,auth,storage/user-demo/global,user-demo-personal,appearance-resources/theme-demo}
 printf 'SETTINGS_KEEP personal theme dark\n' > "$W/settings.json"
 printf 'API_LOGIN_KEEP token-value\n' > "$W/auth/workbuddy-desktop.info"
 printf 'API_FALLBACK_KEEP\n' > "$HOME/.workbuddy-key-fallback"
@@ -96,6 +96,9 @@ rm -f "$W/109d5399-5b7e-4cf4-91c9-500705d782b6-sidebar-placeholder"
 mkdir -p "$W/109d5399-5b7e-4cf4-91c9-500705d782b6"
 printf '{"items":[{"id":"chat-history-secret"}]}\n' > "$W/109d5399-5b7e-4cf4-91c9-500705d782b6/sidebar-list-snapshot.json"
 printf '{"sessions":["expert-history-secret"]}\n' > "$W/app/data/expert-history.json"
+printf '{"artifacts":[{"name":"old-chat-artifact-secret"}]}\n' > "$W/artifact-index/old-session.json"
+printf 'OLD_BLOB_IMAGE_SECRET\n' > "$W/blobs/ab/abcdef"
+printf 'upload tmp secret\n' > "$W/knowledge-upload-tmp/upload.tmp"
 printf 'staged attachment secret\n' > "$W/app/attachment-staging/upload.tmp"
 printf 'code cache byte\n' > "$W/app/CodeCache/cache.bin"
 printf 'client cache\n' > "$W/app/cache/experts/metadata.json"
@@ -233,6 +236,7 @@ clean_workbuddy_history --dry-run > "$WORK/history-dry.out" 2>&1
 HD_RC=$?
 check "历史清理 --dry-run 返回成功" "[ '$HD_RC' -eq 0 ]" "rc=$HD_RC"
 check "预演列出会话/项目/日志/缓存类别" "grep -q '会话记录与项目对话' '$WORK/history-dry.out' && grep -q 'operation\|审计日志' '$WORK/history-dry.out' && grep -q '运行/会话日志' '$WORK/history-dry.out'"
+check "预演列出历史会话产物索引与附件缓存" "grep -q '历史会话产物索引' '$WORK/history-dry.out' && grep -q '历史会话附件/图片缓存' '$WORK/history-dry.out'"
 check "预演列出 SQLite 历史表行数" "grep -q 'sessions: 2 行' '$WORK/history-dry.out' && grep -q 'workspaces: 2 行' '$WORK/history-dry.out' && grep -q 'automation_runs: 1 行' '$WORK/history-dry.out'"
 check "预演列出默认工作区历史项目" "grep -q 'WorkBuddy 默认工作区里的项目文件' '$WORK/history-dry.out'"
 check "预演列出外部目录但声明不删" "grep -q '不会删除的外部目录' '$WORK/history-dry.out' && grep -q '$ROOT/external-mycode' '$WORK/history-dry.out'"
@@ -248,7 +252,7 @@ HC_RC=$?
 check "历史清理执行返回成功" "[ '$HC_RC' -eq 0 ]" "rc=$HC_RC"
 check "清理前自动关闭 WorkBuddy，--no-restart 不启动" "[ '$CLOSE_CALLS' -eq 1 ] && [ '$LAUNCH_CALLS' -eq 0 ]"
 check "输出完成摘要与严格保留说明" "grep -q '历史清理完成' '$WORK/history-clean.out' && grep -q '已保留：WorkBuddy 应用' '$WORK/history-clean.out'"
-for rel in projects sessions workspace file-history changes-detail changes-index user-display file-tree-manifests plans memory shell-snapshots attachment-staging editor-sdk-backup editor-sdk-static-cache audit-log logs cache app/attachment-staging app/CodeCache app/Crashpad app/cache 'app/session/Cache' 'app/session/Code Cache' 'app/session/GPUCache' 'app/session/DawnGraphiteCache' 'app/session/DawnWebGPUCache' 'app/session/Shared Dictionary' 'app/session/Session Storage' 'app/session/blob_storage' 'app/session/Service Worker'; do
+for rel in projects sessions workspace file-history changes-detail changes-index user-display file-tree-manifests plans memory shell-snapshots attachment-staging editor-sdk-backup editor-sdk-static-cache audit-log logs cache artifact-index blobs knowledge-upload-tmp app/attachment-staging app/CodeCache app/Crashpad app/cache 'app/session/Cache' 'app/session/Code Cache' 'app/session/GPUCache' 'app/session/DawnGraphiteCache' 'app/session/DawnWebGPUCache' 'app/session/Shared Dictionary' 'app/session/Session Storage' 'app/session/blob_storage' 'app/session/Service Worker'; do
     if [ -d "$W/$rel" ] && [ -z "$(find "$W/$rel" -mindepth 1 -print -quit 2>/dev/null)" ]; then
         PASS=$((PASS + 1))
     else
@@ -257,6 +261,7 @@ for rel in projects sessions workspace file-history changes-detail changes-index
 done
 ok "所有会话/项目/日志/缓存目录已清空（目录保留）"
 check "侧边栏列表快照与 expert-history 已删除" "[ ! -e '$W/109d5399-5b7e-4cf4-91c9-500705d782b6/sidebar-list-snapshot.json' ] && [ ! -e '$W/app/data/expert-history.json' ]"
+check "历史会话产物索引 artifact-index、附件缓存 blobs、上传临时文件已清空" "[ -z \"\$(find '$W/artifact-index' '$W/blobs' '$W/knowledge-upload-tmp' -mindepth 1 -print -quit 2>/dev/null)\" ]"
 check "默认工作区项目文件已清空且根目录保留为空" "[ -d '$HOME/WorkBuddy' ] && [ -z \"\$(find '$HOME/WorkBuddy' -mindepth 1 -print -quit)\" ]"
 check "外部原始代码目录未被删除" "grep -q 'EXTERNAL_USER_CODE_KEEP' '$ROOT/external-mycode/keep.txt'"
 check "settings.json 逐字节保留" "cmp -s '$W/settings.json' '$WORK/before/settings.json'"
@@ -282,6 +287,104 @@ check "SQLite quick_check=ok 且已 VACUUM/安全删除聊天文本不残留" "g
 CLOSE_BEFORE=$CLOSE_CALLS
 clean_workbuddy_history --yes --no-restart > "$WORK/history-clean-again.out" 2>&1
 check "再次清理判定已是干净状态、幂等且不再关闭客户端" "[ $? -eq 0 ] && grep -q '当前已是.*干净状态' '$WORK/history-clean-again.out' && [ '$CLOSE_CALLS' -eq '$CLOSE_BEFORE' ]"
+
+echo "== 菜单17：数据库被占用时的重试与 VACUUM 容错 =="
+# 回归：WorkBuddy 退出瞬间/后台收尾时数据库可能仍被短暂占用，旧版只尝试一次，
+# 会报 database is locked 并留下“文件已清、历史列表还在”的半成品状态。
+wbx_make_engine > "$WORK/engine_hist.py" || bad "导出历史清理引擎失败"
+python3 - "$WORK/engine_hist.py" "$WORK/hist-lock-home" > "$WORK/hist-db-lock.out" 2>&1 <<'PYHLOCK'
+import importlib.util
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+engine, home = sys.argv[1:3]
+home = Path(home)
+w = home / ".workbuddy"
+w.mkdir(parents=True, exist_ok=True)
+db = w / "workbuddy.db"
+conn = sqlite3.connect(str(db))
+conn.execute("PRAGMA journal_mode=WAL")
+conn.executescript('''
+CREATE TABLE sessions(id TEXT PRIMARY KEY, cwd TEXT);
+CREATE TABLE workspaces(path TEXT PRIMARY KEY, last_opened_at INTEGER);
+''')
+conn.execute("INSERT INTO sessions VALUES ('s-old', '/tmp/old')")
+conn.execute("INSERT INTO workspaces VALUES ('/tmp/old', 1)")
+conn.commit()
+conn.close()
+
+spec = importlib.util.spec_from_file_location("wbx_hist_engine", engine)
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+# 子进程持有写锁约 5 秒，模拟 WorkBuddy 尚未完全退出/后台仍在收尾
+holder = subprocess.Popen([sys.executable, "-c", (
+    "import sqlite3, sys, time\n"
+    "c = sqlite3.connect(sys.argv[1], timeout=10)\n"
+    "c.execute('BEGIN IMMEDIATE')\n"
+    "c.execute(\"DELETE FROM sessions\")\n"
+    "time.sleep(5)\n"
+    "c.rollback(); c.close()\n"
+), str(db)])
+time.sleep(0.4)
+t0 = time.time()
+ok, errs, before = m.clean_history_db(db)
+elapsed = time.time() - t0
+holder.wait()
+c = sqlite3.connect(str(db))
+left = (c.execute("SELECT count(*) FROM sessions").fetchone()[0], c.execute("SELECT count(*) FROM workspaces").fetchone()[0])
+c.close()
+print("LOCK_RESULT", ok, before, len(errs), left[0] == 0 and left[1] == 0)
+print("LOCK_RETRIED", elapsed >= 3.0)
+
+# VACUUM 容错：让 VACUUM 抛 database is locked；历史表已清空、quick_check=ok 时应判定成功并给出提示
+vdb = w / "vacuum.db"
+vc = sqlite3.connect(str(vdb))
+vc.execute("PRAGMA journal_mode=WAL")
+vc.executescript('''
+CREATE TABLE sessions(id TEXT PRIMARY KEY, cwd TEXT);
+''')
+vc.execute("INSERT INTO sessions VALUES ('v-old', '/tmp/v')")
+vc.commit()
+vc.close()
+
+class VacuumFailConn:
+    def __init__(self, real):
+        self._real = real
+    def execute(self, sql, *a, **k):
+        if str(sql).strip().upper().startswith("VACUUM"):
+            raise sqlite3.OperationalError("database is locked")
+        return self._real.execute(sql, *a, **k)
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+orig_connect = m.sqlite3.connect
+def fake_connect(*a, **k):
+    real = orig_connect(*a, **k)
+    if a and str(a[0]) == str(vdb):
+        return VacuumFailConn(real)
+    return real
+
+m.sqlite3.connect = fake_connect
+try:
+    ok2, errs2, before2 = m.clean_history_db(vdb)
+finally:
+    m.sqlite3.connect = orig_connect
+c = sqlite3.connect(str(vdb))
+left2 = c.execute("SELECT count(*) FROM sessions").fetchone()[0]
+c.close()
+print("VACUUM_FAIL_RESULT", ok2, before2, left2, len(errs2), any("VACUUM" in e for e in errs2))
+PYHLOCK
+check "数据库被占用时自动重试并最终清空历史表" "grep -q '^LOCK_RESULT True 2 0 True$' '$WORK/hist-db-lock.out' && grep -q '^LOCK_RETRIED True$' '$WORK/hist-db-lock.out'" "$(cat '$WORK/hist-db-lock.out' | tr '\n' ' ')"
+check "VACUUM 失败不误报整体失败：表已清空仍返回成功并带提示" "grep -q '^VACUUM_FAIL_RESULT True 1 0 1 True$' '$WORK/hist-db-lock.out'"
+
+echo "== 菜单17：内部运行拦截与帮助 =="
+check "测试沙箱不触发内部环境拦截（wbx_in_workbuddy_context 返回非 0）" "! wbx_in_workbuddy_context"
+check "内部环境拦截函数已接线到正式清理入口" "grep -q 'wbx_in_workbuddy_context' '$SOURCE_FILE' && grep -q 'WorkBuddy 客户端内部的终端/会话' '$SOURCE_FILE'"
+check "清理帮助补充 artifact-index/blobs 与系统终端提示" "grep -q 'artifact-index 历史会话产物索引' '$SOURCE_FILE' && grep -q '系统「终端」' '$SOURCE_FILE'"
 
 echo "== 构建菜单16 新增夹具：已安装 CLI/扩展/系统安装目录/Shell 密钥/浏览器网页账号 =="
 # A) 已安装的 WorkBuddy CLI、全局 npm 包、编辑器扩展、Homebrew 与系统安装目录

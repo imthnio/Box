@@ -15199,7 +15199,7 @@ ddy_signal_workbuddy() {
 }
 
 ddy_close_workbuddy() {
-    local user="$1" i=0 home="" app="" app_id="" app_name="WorkBuddy"
+    local user="$1" i=0 home="" app="" app_id="" app_name="WorkBuddy" os_pid=""
     ddy_workbuddy_running || return 0
     say_info "检测到 WorkBuddy 正在运行，正在自动退出客户端以释放文件锁…"
     if [ "$(uname -s)" = "Darwin" ] && command -v osascript >/dev/null 2>&1; then
@@ -15212,35 +15212,54 @@ ddy_close_workbuddy() {
             app_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$app/Contents/Info.plist" 2>/dev/null || true)"
             [ -n "$app_name" ] || app_name="WorkBuddy"
         fi
+        # AppleEvent 退出在终端没有“自动化”授权时会弹权限框并一直卡住；
+        # 放后台轮询，最多等 6 秒，没退就直接走 TERM/KILL，绝不阻塞在授权弹窗上。
         if [ "$(id -un)" = "$user" ]; then
             if [ -n "$app_id" ]; then
-                osascript -e "tell application id \"$app_id\" to quit" >/dev/null 2>&1 || true
+                osascript -e "with timeout of 4 seconds" -e "tell application id \"$app_id\" to quit" -e "end timeout" >/dev/null 2>&1 &
             else
-                osascript -e "tell application \"$app_name\" to quit" >/dev/null 2>&1 || true
+                osascript -e "with timeout of 4 seconds" -e "tell application \"$app_name\" to quit" -e "end timeout" >/dev/null 2>&1 &
             fi
+            os_pid=$!
         elif [ "$(id -u)" -eq 0 ]; then
             if [ -n "$app_id" ]; then
-                sudo -u "$user" -H osascript -e "tell application id \"$app_id\" to quit" >/dev/null 2>&1 || true
+                sudo -u "$user" -H osascript -e "with timeout of 4 seconds" -e "tell application id \"$app_id\" to quit" -e "end timeout" >/dev/null 2>&1 &
             else
-                sudo -u "$user" -H osascript -e "tell application \"$app_name\" to quit" >/dev/null 2>&1 || true
+                sudo -u "$user" -H osascript -e "with timeout of 4 seconds" -e "tell application \"$app_name\" to quit" -e "end timeout" >/dev/null 2>&1 &
             fi
+            os_pid=$!
         fi
         i=0
-        while [ "$i" -lt 8 ]; do
-            ddy_workbuddy_running || return 0
+        while [ "$i" -lt 6 ]; do
+            if ! ddy_workbuddy_running; then
+                if [ -n "$os_pid" ]; then
+                    pkill -TERM -P "$os_pid" >/dev/null 2>&1 || true
+                    kill "$os_pid" >/dev/null 2>&1 || true
+                fi
+                return 0
+            fi
             sleep 1
             i=$((i + 1))
         done
+        if [ -n "$os_pid" ]; then
+            pkill -TERM -P "$os_pid" >/dev/null 2>&1 || true
+            kill "$os_pid" >/dev/null 2>&1 || true
+        fi
     fi
     ddy_signal_workbuddy TERM
     i=0
-    while [ "$i" -lt 6 ]; do
+    while [ "$i" -lt 8 ]; do
         ddy_workbuddy_running || return 0
         sleep 1
         i=$((i + 1))
     done
     ddy_signal_workbuddy KILL
-    sleep 1
+    i=0
+    while [ "$i" -lt 3 ]; do
+        ddy_workbuddy_running || return 0
+        sleep 1
+        i=$((i + 1))
+    done
     if ddy_workbuddy_running; then
         say_err "WorkBuddy 仍在运行，无法安全写入；请手动完全退出后重试。"
         return 1
@@ -16771,6 +16790,9 @@ def build_history_plan(home: Path, keep_files: bool) -> dict:
             ("audit-log", "操作审计日志与审计状态 (.workbuddy/audit-log)"),
             ("logs", "运行/会话日志 (.workbuddy/logs)"),
             ("cache", "会话与产品配置缓存 (.workbuddy/cache)"),
+            ("artifact-index", "历史会话产物索引 (.workbuddy/artifact-index)"),
+            ("blobs", "历史会话附件/图片缓存 (.workbuddy/blobs)"),
+            ("knowledge-upload-tmp", "知识库上传临时文件 (.workbuddy/knowledge-upload-tmp)"),
             ("app/attachment-staging", "客户端附件暂存 (app/attachment-staging)"),
             ("app/CodeCache", "客户端代码缓存 (app/CodeCache)"),
             ("app/cache", "客户端缓存 (app/cache)"),
@@ -16850,62 +16872,113 @@ def print_history_scan(plan: dict) -> None:
             print(f"    - {path}")
 
 
-def clean_history_db(db_path: Path) -> Tuple[bool, List[str], int]:
-    notes: List[str] = []
-    before = 0
-    tables = set(sqlite_tables(db_path))
-    if not tables:
-        return True, notes, 0
-    try:
-        conn = sqlite3.connect(str(db_path), timeout=12)
+def _is_sqlite_busy(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return "locked" in low or "busy" in low
+
+
+def _history_delete_rows(db_path: Path, tables: List[str], attempts: int = 10) -> Tuple[bool, int, str]:
+    """清空历史表；数据库被其他连接短暂占用（WorkBuddy 尚未完全退出/正在收尾）时自动重试。"""
+    last = ""
+    for _ in range(max(1, attempts)):
+        conn = None
         try:
-            conn.execute("PRAGMA busy_timeout=12000")
+            conn = sqlite3.connect(str(db_path), timeout=3)
+            conn.execute("PRAGMA busy_timeout=3000")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA secure_delete=ON")
-            existing = [t for t in HISTORY_TABLES if t in tables]
-            for t in existing:
+            before = 0
+            for t in tables:
                 try:
                     before += int(conn.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0])
                 except Exception:
                     pass
             conn.execute("BEGIN IMMEDIATE")
-            for t in existing:
+            for t in tables:
                 conn.execute(f'DELETE FROM "{t}"')
             conn.commit()
+            return True, before, ""
+        except Exception as exc:
+            last = str(exc)
+            try:
+                if conn is not None:
+                    conn.rollback()
+            except Exception:
+                pass
+            if not _is_sqlite_busy(exc):
+                return False, 0, last
+            time.sleep(1.0)
         finally:
-            conn.close()
-        # 重新连接清理空闲页与 WAL，避免已删除聊天文本/标题残留在数据库页中。
+            try:
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass
+    return False, 0, last
+
+
+def clean_history_db(db_path: Path) -> Tuple[bool, List[str], int]:
+    notes: List[str] = []
+    tables = set(sqlite_tables(db_path))
+    if not tables:
+        return True, notes, 0
+    existing = [t for t in HISTORY_TABLES if t in tables]
+    ok, before, err = _history_delete_rows(db_path, existing)
+    if not ok:
+        if "locked" in err.lower() or "busy" in err.lower():
+            return False, [f"{db_path}: 清空历史表失败（数据库被占用，WorkBuddy 可能仍在运行或后台还在收尾；请完全退出客户端后重试）: {err}"], 0
+        return False, [f"{db_path}: {err}"], 0
+    # 重新连接清理空闲页与 WAL，避免已删除聊天文本/标题残留在数据库页中。
+    # VACUUM 在数据库仍有其他连接占用时可能失败；只要历史表已清空且完整性检查通过就视为成功，
+    # 并把“空闲页可能仍有残留”的提示带回给用户，不再把已清空误报成整体失败。
+    conn = None
+    try:
         conn = sqlite3.connect(str(db_path), timeout=12)
+        conn.execute("PRAGMA busy_timeout=12000")
+        conn.execute("PRAGMA secure_delete=ON")
         try:
-            conn.execute("PRAGMA busy_timeout=12000")
-            conn.execute("PRAGMA secure_delete=ON")
-            try:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except Exception:
-                pass
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+        vacuum_ok = False
+        try:
             conn.execute("VACUUM")
+            vacuum_ok = True
+        except Exception as exc:
+            notes.append(f"{db_path}: VACUUM 未完成（{exc}）；历史表已清空，但空闲页里可能仍有旧文本残留，完全退出 WorkBuddy 后再清理一次即可彻底抹除")
+        if vacuum_ok:
             try:
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except Exception:
                 pass
-            integrity = conn.execute("PRAGMA quick_check").fetchone()
-            if not integrity or str(integrity[0]).lower() != "ok":
-                return False, [f"{db_path}: quick_check={integrity}"], before
-            left = db_history_counts(db_path)
-            bad = {k: v for k, v in left.items() if v}
-            if bad:
-                return False, [f"{db_path}: 仍有历史表残留 {bad}"], before
-        finally:
-            conn.close()
+        integrity = conn.execute("PRAGMA quick_check").fetchone()
+        if not integrity or str(integrity[0]).lower() != "ok":
+            return False, [f"{db_path}: quick_check={integrity}"], before
+        left: Dict[str, int] = {}
+        for t in existing:
+            try:
+                left[t] = int(conn.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0])
+            except Exception:
+                pass
+        bad = {k: v for k, v in left.items() if v}
+        if bad:
+            return False, [f"{db_path}: 仍有历史表残留 {bad}"], before
     except Exception as exc:
         return False, [f"{db_path}: {exc}"], before
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
     return True, notes, before
 
 
-def clean_history_plan(plan: dict, uid: int, gid: int) -> Tuple[int, List[str], int, int]:
+def clean_history_plan(plan: dict, uid: int, gid: int) -> Tuple[int, List[str], int, int, List[str]]:
     freed = 0
     ok_count = 0
     errors: List[str] = []
+    notes: List[str] = []
     rows = 0
     for it in plan["items"]:
         p: Path = it["path"]
@@ -16932,9 +17005,11 @@ def clean_history_plan(plan: dict, uid: int, gid: int) -> Tuple[int, List[str], 
         rows += count
         if not ok:
             errors.extend(errs)
+        else:
+            notes.extend(errs)
         for suffix in ("", "-wal", "-shm"):
             safe_chown(Path(str(db) + suffix), uid, gid)
-    return ok_count, errors, freed, rows
+    return ok_count, errors, freed, rows, notes
 
 
 # ==================== 彻底卸载：已安装软件 / CLI / 编辑器扩展 / 安装目录 ====================
@@ -18564,14 +18639,18 @@ def main() -> int:
         if not plan["items"] and not plan["db_reports"]:
             print("✓ 未检测到需要清理的 WorkBuddy 历史项目或会话数据，当前已是干净状态。")
             return 0
-        ok_count, errors, freed, rows = clean_history_plan(plan, uid, gid)
+        ok_count, errors, freed, rows, notes = clean_history_plan(plan, uid, gid)
         if errors:
             print("")
             print("✗ 部分 WorkBuddy 历史数据清理失败：")
             for err in errors:
                 print("    - " + err)
+            if rows:
+                print(f"  （已清空 {rows} 行 SQLite 会话/项目记录；剩余失败项请完全退出 WorkBuddy 后再次运行清理）")
             return 1
         print("")
+        for note in notes:
+            print("  ! " + note)
         print(f"✓ 历史清理完成：移除了 {ok_count} 个会话/项目文件或缓存子项，清空 {rows} 行 SQLite 会话/项目记录，释放约 {fmt_bytes(freed)}。")
         print("✓ 已保留：WorkBuddy 应用、settings.json、登录/API 凭证(auth/keychain)、个性化主题/偏好、已安装插件/Skills/Agents、Workbuddy开启无限N 破甲设置与徽标。")
         print("✓ 默认工作区目录仍保留为空目录；外部登记的原始代码目录没有被删除。")
@@ -18814,12 +18893,37 @@ wbx_clean_usage() {
 
 会清理：~/.workbuddy/projects 对话、sessions/workspace/file-history/changes-detail/changes-index、
         user-display/file-tree-manifests/plans、会话记忆 memory、附件暂存、编辑器备份、审计/运行日志、
+        artifact-index 历史会话产物索引、blobs 历史会话图片/附件缓存、
         blob_storage/Crashpad 等会话缓存与侧边栏列表快照、expert-history、
         SQLite 中 sessions/session_*/workspaces/spaces/space_*/automation_runs/automation_*运行状态/buddy_snapshots，
         以及 ~/WorkBuddy 默认工作区里的历史项目文件（可用 --keep-workspace-files 保留）。
 会保留：WorkBuddy 应用与 Workbuddy开启无限N 补丁/徽标、settings.json、auth/login/keychain/API 凭证、主题/外观等
         个性化偏好、插件/Skills/Agents/SOUL/IDENTITY/USER/根 MEMORY.md、自动化定义与外部原始代码目录。
+提示：清理需要退出 WorkBuddy，请务必在系统「终端」里运行（不要用 WorkBuddy 内置终端/会话），
+      否则客户端退出会连带中断清理，出现“清到一半失败”的假象。
 WBX_CLEAN_HELP
+}
+
+# 判断当前脚本是否运行在 WorkBuddy 客户端内部（内置终端/会话沙箱）。
+# 在客户端内部清理会退出 WorkBuddy 并连带杀掉宿主进程，导致清理半途而废，必须先拦下来。
+wbx_in_workbuddy_context() {
+    local pid="$$" i=0 cmd="" ppid=""
+    # 回归测试沙箱（BOX_WORKBUDDY_TEST_ROOT）不拦截，便于自动化验证
+    [ -n "${BOX_WORKBUDDY_TEST_ROOT:-}" ] && return 1
+    [ -n "${BOX_WB_CLEAN_ALLOW_INTERNAL:-}" ] && return 1
+    while [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null && [ "$i" -lt 24 ]; do
+        cmd="$(ps -o command= -p "$pid" 2>/dev/null || true)"
+        case "$cmd" in
+            *"/WorkBuddy"*".app/Contents/"*|*"/.workbuddy-ai/binaries/node/"*|*"/.workbuddy/binaries/node/"*|*"@genie/agent-harness"*|*"--agent-harness-private"*)
+                return 0 ;;
+        esac
+        ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
+        [ -n "$ppid" ] || break
+        [ "$ppid" = "$pid" ] && break
+        pid="$ppid"
+        i=$((i + 1))
+    done
+    return 1
 }
 
 # 入口：fuwuqi wb-uninstall / 菜单 16
@@ -19025,6 +19129,12 @@ clean_workbuddy_history() {
         say_err "清理 WorkBuddy 历史项目需要交互确认，不能用管道运行（仅扫描请加 --dry-run，直接执行请加 --yes）。"
         return 1
     fi
+    if [ "$dry_run" -eq 0 ] && wbx_in_workbuddy_context; then
+        say_err "检测到当前是在 WorkBuddy 客户端内部的终端/会话里运行：清理需要退出 WorkBuddy，会连带中断本会话并让清理半途而废。"
+        say_info "请打开系统「终端」应用（或 SSH 登录），再运行：fuwuqi wb-clean --yes"
+        say_info "（只预览不清理可以直接运行：fuwuqi wb-clean --dry-run）"
+        return 1
+    fi
     [ -n "$target_user" ] || target_user="$(ddy_target_user)"
     case "$target_user" in
         ''|*[!a-zA-Z0-9._-]*) say_err "用户名不合法：${target_user}"; return 1 ;;
@@ -19098,6 +19208,12 @@ clean_workbuddy_history() {
     if ! ddy_close_workbuddy "$user"; then
         rm -f "$engine_py"; ERR_FILE=""
         say_err "无法完全退出 WorkBuddy，已中止历史清理；未改动任何数据。"
+        say_info "请手动完全退出 WorkBuddy（菜单栏图标 → 退出，确认活动监视器里没有 WorkBuddy 进程），再到系统「终端」重新运行：fuwuqi wb-clean --yes"
+        return 1
+    fi
+    if [ -z "${BOX_WORKBUDDY_TEST_ROOT:-}" ] && ddy_workbuddy_running; then
+        rm -f "$engine_py"; ERR_FILE=""
+        say_err "WorkBuddy 退出后又重新运行，无法安全清理数据库；请完全退出 WorkBuddy 后重试。"
         return 1
     fi
     "$py_bin" "$engine_py" history-clean "$user" "$home_dir" "$os_name" "$option"
@@ -19112,6 +19228,7 @@ clean_workbuddy_history() {
         fi
     else
         say_err "WorkBuddy 历史清理遇到错误（退出码 ${rc}），请查看上方明细。"
+        say_info "若是数据库被占用/文件被重新创建：请确认 WorkBuddy 已完全退出，然后在系统「终端」重新运行 fuwuqi wb-clean --yes 即可继续清完剩余项。"
     fi
     return "$rc"
 }
